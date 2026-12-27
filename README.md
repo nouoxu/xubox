@@ -54,10 +54,18 @@ make build              # Build Linux guests + host ./xubox CLI
 make app                # Package macOS ./XuBox.app (native Draw-only GUI + bundled guest)
 make win                # Cross-compile Windows CLI (x64/arm64) + native dist/XuBox.exe
 make macos-universal-cli # Cross-compile dist/xubox-macos-arm64 & dist/xubox-macos-x64
+make package            # Package host CLI + Desktop archive with SHA256SUMS.txt
 make all                # Run check + build + app + win + macos-universal-cli
 make test               # Run offline end-to-end selftest (including hostless GUI test)
 make test-vm            # Boot real Alpine Linux micro-VM & verify end-to-end container flow
 ```
+
+## CI & Multi-Platform Artifacts
+
+GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) cross-checks 8 targets, runs native `selftest` on macOS, Linux, and Windows, and builds & packages both CLI and native zero-WebView Desktop artifacts with `SHA256SUMS.txt`:
+
+- **CLI**: `macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`, `linux-riscv64`, `linux-loongarch64`, `windows-x64`, `windows-arm64`
+- **Desktop**: `macos-arm64` (`XuBox.app`), `macos-x64` (`XuBox.app`), `linux-x64` (`xubox-desktop`), `linux-arm64` (`xubox-desktop`), `windows-x64` (`XuBox.exe`), `windows-arm64` (`XuBox.exe`)
 
 ## Quick Start
 

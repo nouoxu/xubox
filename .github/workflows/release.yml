@@ -1,0 +1,497 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.1 or v0.1.1-rc.1). Defaults to v<xu.xun version>"
+        required: false
+        type: string
+      custom_notes:
+        description: "Optional custom highlights (Markdown)"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark as pre-release (auto: true if tag contains -dev/-rc/-alpha/-beta)"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+      draft:
+        description: "Create release as draft"
+        required: false
+        default: false
+        type: boolean
+      build_only:
+        description: "Build and verify release artifacts without publishing GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xubox-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+  XU_NO_SLP: "1"
+  LLVM_MINGW_TAG: "20261215"
+  LLVM_MINGW_ASSET: "llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz"
+
+jobs:
+  release-policy:
+    name: Verify Release Tag & Policy
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      published: ${{ steps.policy.outputs.published }}
+      tag: ${{ steps.policy.outputs.tag }}
+      version: ${{ steps.policy.outputs.version }}
+      source_sha: ${{ steps.policy.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate release tag, version consistency, and publication state
+        id: policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          BUILD_ONLY: ${{ inputs.build_only }}
+        run: |
+          python3 scripts/check_version.py
+          VERSION=$(python3 -c 'import pathlib, re; t = pathlib.Path("xu.xun").read_text(encoding="utf-8"); print(re.search(r"^version:\s*!ver\s+([^\s]+)$", t, re.M).group(1))')
+          EXPECTED_TAG="v${VERSION}"
+          TAG="${REQUESTED_TAG:-$GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF_TYPE" != tag && -z "$REQUESTED_TAG" ]]; then
+            TAG="$EXPECTED_TAG"
+          fi
+          python3 - "$VERSION" "$TAG" <<'PY'
+          import re, sys
+          ver, tag = sys.argv[1], sys.argv[2]
+          pat = rf"^v{re.escape(ver)}(?:-(?:dev|rc|alpha|beta)[A-Za-z0-9.-]*)?$"
+          if not re.fullmatch(pat, tag):
+              raise SystemExit(f"Release tag {tag!r} does not match xu.xun version {ver!r}")
+          PY
+          if [[ "$BUILD_ONLY" != true ]] && [[ ! "$TAG" =~ -(dev|rc|alpha|beta) ]]; then
+            if git ls-remote --exit-code --heads origin main >/dev/null 2>&1; then
+              git fetch origin main
+              git merge-base --is-ancestor HEAD origin/main
+            fi
+          fi
+          ERROR_FILE="$RUNNER_TEMP/xubox-release-pub-err.txt"
+          if PUBLISHED=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              --jq '.draft == false and .published_at != null' 2>"$ERROR_FILE"); then
+            case "$PUBLISHED" in
+              true|false) ;;
+              *) echo "Invalid release state response" >&2; exit 1 ;;
+            esac
+          elif grep -q 'HTTP 404' "$ERROR_FILE"; then
+            PUBLISHED=false
+          else
+            cat "$ERROR_FILE" >&2
+            exit 1
+          fi
+          echo "published=$PUBLISHED" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-native:
+    name: Build & Package (${{ matrix.target }})
+    needs: release-policy
+    if: needs.release-policy.outputs.published == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-latest
+            ext: ""
+            guest: "linux-arm64"
+            build_desktop: true
+          - target: macos-x64
+            os: macos-15-intel
+            ext: ""
+            guest: "linux-x64"
+            build_desktop: true
+          - target: linux-x64
+            os: ubuntu-24.04
+            ext: ""
+            guest: ""
+            build_desktop: true
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            ext: ""
+            guest: ""
+            build_desktop: true
+          - target: windows-x64
+            os: windows-2022
+            ext: ".exe"
+            guest: "linux-x64"
+            build_desktop: true
+          - target: windows-arm64
+            os: windows-11-arm
+            ext: ".exe"
+            guest: "linux-x64"
+            build_desktop: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ endsWith(matrix.target, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config xxd libgtk-4-dev
+
+      - name: Setup Windows shell, xxd & MinGW toolchain
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_BIN="$(command -v python)"
+            cp "$PY_BIN" "$(dirname "$PY_BIN")/python3.exe"
+          fi
+          if [ -d "/c/Program Files/Git/usr/bin" ]; then
+            echo "/c/Program Files/Git/usr/bin" >> "$GITHUB_PATH"
+          fi
+          if [ "${{ matrix.target }}" = "windows-x64" ]; then
+            for cand in "/c/msys64/mingw64/bin" "/c/ProgramData/mingw64/mingw64/bin"; do
+              if [ -x "$cand/gcc.exe" ]; then
+                for tool in gcc g++ ar windres; do
+                  if [ ! -x "$cand/x86_64-w64-mingw32-${tool}.exe" ] && [ -x "$cand/${tool}.exe" ]; then
+                    cp "$cand/${tool}.exe" "$cand/x86_64-w64-mingw32-${tool}.exe"
+                  fi
+                done
+                echo "$cand" >> "$GITHUB_PATH"
+                break
+              fi
+            done
+          fi
+
+      - name: Cache Xu SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xu-sdk
+          key: xubox-xu-sdk-${{ matrix.target }}-${{ hashFiles('xu.xun') }}
+
+      - name: Install pinned Xu SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/install_xu_sdk.py --target "${{ matrix.target }}" --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Build CLI, guest, Desktop & run selftest
+        run: |
+          mkdir -p build dist/staged
+          "$XU" build . --target "${{ matrix.target }}" -o "build/xubox${{ matrix.ext }}"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - --entitlements brand/xubox.entitlements "./build/xubox"
+          fi
+          if [ -n "${{ matrix.guest }}" ]; then
+            "$XU" build . --target "${{ matrix.guest }}" -o "build/xubox-${{ matrix.guest }}"
+          fi
+          "./build/xubox${{ matrix.ext }}" version
+          "./build/xubox${{ matrix.ext }}" selftest
+
+          GUEST_ARGS=()
+          if [ -n "${{ matrix.guest }}" ]; then
+            GUEST_ARGS+=(--guest-bin "build/xubox-${{ matrix.guest }}")
+          fi
+          EXTRA_ARGS=(--cli)
+          if [ "${{ matrix.build_desktop }}" = "true" ]; then
+            if [ "$(uname -s)" = "Darwin" ]; then
+              "$XU" build . --target "${{ matrix.target }}" --desktop --no-webview -o build/XuBox.app
+              EXTRA_ARGS+=(--desktop --desktop-path build/XuBox.app)
+            elif [ "${{ runner.os }}" = "Windows" ]; then
+              "$XU" build . --target "${{ matrix.target }}" --desktop --no-webview -o build/XuBox.exe
+              EXTRA_ARGS+=(--desktop --desktop-path build/XuBox.exe)
+            else
+              "$XU" build . --target "${{ matrix.target }}" --desktop --no-webview -o build/xubox-desktop
+              EXTRA_ARGS+=(--desktop --desktop-path build/xubox-desktop)
+            fi
+          fi
+          python3 scripts/package.py \
+            --target "${{ matrix.target }}" \
+            --bin "build/xubox${{ matrix.ext }}" \
+            "${GUEST_ARGS[@]}" \
+            "${EXTRA_ARGS[@]}" \
+            --out-dir dist/staged \
+            --archive
+
+      - name: Upload staged native archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: xubox-release-staged-${{ matrix.target }}
+          path: |
+            dist/staged/*.tar.gz
+            dist/staged/*.zip
+          if-no-files-found: error
+
+  build-cross:
+    name: Cross-Build & Package (RISC-V64, LoongArch64, Windows ARM64 Desktop)
+    needs: release-policy
+    if: needs.release-policy.outputs.published == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Xu SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xu-sdk
+          key: xubox-xu-sdk-linux-x64-${{ hashFiles('xu.xun') }}
+
+      - name: Install pinned Xu SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/install_xu_sdk.py --target linux-x64 --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Install cross-desktop tools & llvm-mingw
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xxd imagemagick xz-utils
+
+      - name: Cache llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: xubox-llvm-mingw-${{ env.LLVM_MINGW_TAG }}
+
+      - name: Install llvm-mingw toolchain
+        run: |
+          DEST="${{ runner.temp }}/llvm-mingw"
+          if [ ! -x "$DEST/bin/aarch64-w64-mingw32-g++" ]; then
+            mkdir -p "$DEST"
+            curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${LLVM_MINGW_ASSET}" \
+              -o "${{ runner.temp }}/${LLVM_MINGW_ASSET}"
+            tar -xJf "${{ runner.temp }}/${LLVM_MINGW_ASSET}" -C "$DEST" --strip-components=1
+            rm -f "${{ runner.temp }}/${LLVM_MINGW_ASSET}"
+          fi
+          echo "$DEST/bin" >> "$GITHUB_PATH"
+
+      - name: Cross-build & package non-native release archives
+        run: |
+          mkdir -p build dist/staged
+          "$XU" build . --target linux-riscv64 -o build/xubox-linux-riscv64
+          "$XU" build . --target linux-loongarch64 -o build/xubox-linux-loongarch64
+          "$XU" build . --target linux-x64 -o build/xubox-linux-x64
+          "$XU" build . --target windows-arm64 -o build/xubox-windows-arm64.exe
+          "$XU" build . --target windows-arm64 --desktop --no-webview -o build/XuBox-arm64.exe
+
+          python3 scripts/package.py --target linux-riscv64 --bin build/xubox-linux-riscv64 --out-dir dist/staged --cli --archive
+          python3 scripts/package.py --target linux-loongarch64 --bin build/xubox-linux-loongarch64 --out-dir dist/staged --cli --archive
+          python3 scripts/package.py --target windows-arm64 --bin build/xubox-windows-arm64.exe --guest-bin build/xubox-linux-x64 --desktop-path build/XuBox-arm64.exe --out-dir dist/staged --desktop --archive
+
+      - name: Upload staged cross-target archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: xubox-release-staged-cross
+          path: |
+            dist/staged/*.tar.gz
+            dist/staged/*.zip
+          if-no-files-found: error
+
+  assemble-release:
+    name: Assemble Release Bundle & Checksums
+    needs: [release-policy, build-native, build-cross]
+    if: needs.release-policy.outputs.published == 'false' && needs.build-native.result == 'success' && needs.build-cross.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      artifact_id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download all staged target archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: xubox-release-staged-*
+          merge-multiple: true
+          path: staged-in
+
+      - name: Assemble SHA256SUMS.txt, release notes, and receipt
+        env:
+          CUSTOM_NOTES: ${{ inputs.custom_notes }}
+        run: |
+          EXTRA_ARGS=()
+          if [[ -n "$CUSTOM_NOTES" ]]; then
+            NOTES_FILE="$RUNNER_TEMP/xubox-custom-notes.md"
+            printf '%s\n' "$CUSTOM_NOTES" > "$NOTES_FILE"
+            EXTRA_ARGS+=(--custom-notes "$NOTES_FILE")
+          fi
+          python3 scripts/package.py \
+            --assemble \
+            --staged-dir staged-in \
+            --out-dir dist/release \
+            --tag "${{ needs.release-policy.outputs.tag }}" \
+            --commit "${{ needs.release-policy.outputs.source_sha }}" \
+            --receipt dist/validation.json \
+            "${EXTRA_ARGS[@]}"
+          cat dist/release/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified release bundle
+        id: bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: xubox-release-bundle-${{ needs.release-policy.outputs.tag }}-${{ github.run_attempt }}
+          path: |
+            dist/release/
+            dist/validation.json
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Verified GitHub Release
+    needs: [release-policy, assemble-release]
+    if: always() && !cancelled() && needs.assemble-release.result == 'success' && inputs.build_only != true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.assemble-release.outputs.artifact_id }}
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          path: verified
+
+      - name: Verify SHA-256 receipt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_SHA: ${{ needs.release-policy.outputs.source_sha }}
+          EXPECTED_TAG: ${{ needs.release-policy.outputs.tag }}
+          EXPECTED_VERSION: ${{ needs.release-policy.outputs.version }}
+          RELEASE_PRERELEASE: ${{ inputs.prerelease || 'auto' }}
+          RELEASE_DRAFT: ${{ inputs.draft }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, json, os, pathlib, re, subprocess
+          root = pathlib.Path("verified/release")
+          receipt = json.loads(pathlib.Path("verified/validation.json").read_text(encoding="utf-8"))
+          tag, version, sha = (os.environ[k] for k in ("EXPECTED_TAG", "EXPECTED_VERSION", "EXPECTED_SHA"))
+          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", tag)
+          assert receipt["tag"] == tag
+          assert receipt["version"] == version and receipt["source_commit"] == sha
+          assets = receipt["assets"]
+          actual_names = {p.name for p in root.iterdir() if p.name != "RELEASE_NOTES.md"}
+          assert actual_names == set(assets), f"{actual_names} != {set(assets)}"
+          for name, record in assets.items():
+              assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name)
+              path = root / name
+              assert path.is_file() and not path.is_symlink()
+              with path.open("rb") as src:
+                  digest = hashlib.file_digest(src, "sha256").hexdigest()
+              assert digest == record["sha256"] and path.stat().st_size == record["size"], name
+
+          def gh(*args):
+              return subprocess.check_output(["gh", *args], text=True)
+
+          def api(path, method="GET", data=None):
+              cmd = ["gh", "api", "--method", method, path]
+              if data is not None:
+                  cmd += ["--input", "-"]
+              return json.loads(subprocess.check_output(cmd, input=json.dumps(data) if data is not None else None, text=True))
+
+          repo = os.environ["GH_REPO"]
+          release, page = None, 1
+          while release is None:
+              batch = api(f"repos/{repo}/releases?per_page=100&page={page}")
+              release = next((r for r in batch if r["tag_name"] == tag), None)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          prerelease = os.environ["RELEASE_PRERELEASE"]
+          is_prerelease = prerelease == "true" or (prerelease == "auto" and bool(re.search(r"-(dev|rc|alpha|beta)", tag)))
+          notes_body = (root / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+          if release is None:
+              release = api(f"repos/{repo}/releases", "POST", {
+                  "tag_name": tag,
+                  "target_commitish": sha,
+                  "name": f"XuBox {tag}",
+                  "body": notes_body,
+                  "draft": True,
+                  "prerelease": is_prerelease,
+              })
+          release_id = release["id"]
+          assert release["target_commitish"] == sha, "existing release targets a different commit"
+          published = {a["name"]: a for a in release["assets"]}
+          assert set(published) <= set(assets), "draft has unexpected assets"
+          for name, pub in published.items():
+              assert pub["size"] == assets[name]["size"], f"draft asset size mismatch for {name}"
+
+          if not release["draft"]:
+              assert set(published) == set(assets), "published release differs from verified bundle"
+              print(f"{tag} is already published; preserving existing release")
+              raise SystemExit(0)
+
+          for name in sorted(set(assets) - set(published)):
+              uploaded = json.loads(gh(
+                  "api", "--method", "POST",
+                  f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?name={name}",
+                  "--header", "Content-Type:application/octet-stream",
+                  "--input", str(root / name),
+              ))
+              assert uploaded["size"] == assets[name]["size"], name
+
+          final = api(f"repos/{repo}/releases/{release_id}", "PATCH", {
+              "body": notes_body,
+              "prerelease": is_prerelease,
+              "draft": os.environ["RELEASE_DRAFT"] == "true",
+          })
+          assert len(final["assets"]) == len(assets)
+          print("Published XuBox Release: " + final["html_url"])
+          PYTHON

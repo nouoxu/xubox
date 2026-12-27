@@ -1,0 +1,262 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+    tags-ignore:
+      - 'v*'
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xubox-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  XU_NO_SLP: "1"
+  LLVM_MINGW_TAG: "20261215"
+  LLVM_MINGW_ASSET: "llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz"
+
+jobs:
+  check-and-cross:
+    name: Version, 8-Target Check & Cross Desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify version metadata, REFERENCES.md links, and hygiene
+        run: python3 scripts/check_version.py
+
+      - name: Cache Xu SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xu-sdk
+          key: xubox-xu-sdk-linux-x64-${{ hashFiles('xu.xun') }}
+
+      - name: Install pinned Xu SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/install_xu_sdk.py --target linux-x64 --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Cross-check all 8 targets
+        run: |
+          for target in macos-arm64 macos-x64 linux-x64 linux-arm64 linux-riscv64 linux-loongarch64 windows-x64 windows-arm64; do
+            echo "=== check ${target} ==="
+            "$XU" check --target="$target" .
+          done
+
+      - name: Install cross-desktop tools (xxd, imagemagick)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xxd imagemagick xz-utils
+
+      - name: Cache llvm-mingw (for windows-arm64 Desktop)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: xubox-llvm-mingw-${{ env.LLVM_MINGW_TAG }}
+
+      - name: Install llvm-mingw toolchain
+        run: |
+          DEST="${{ runner.temp }}/llvm-mingw"
+          if [ ! -x "$DEST/bin/aarch64-w64-mingw32-g++" ]; then
+            mkdir -p "$DEST"
+            curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${LLVM_MINGW_ASSET}" \
+              -o "${{ runner.temp }}/${LLVM_MINGW_ASSET}"
+            tar -xJf "${{ runner.temp }}/${LLVM_MINGW_ASSET}" -C "$DEST" --strip-components=1
+            rm -f "${{ runner.temp }}/${LLVM_MINGW_ASSET}"
+          fi
+          echo "$DEST/bin" >> "$GITHUB_PATH"
+          "$DEST/bin/aarch64-w64-mingw32-g++" --version | head -n 1
+
+      - name: Cross-build & package RISC-V64, LoongArch64 CLI & Windows ARM64 Desktop
+        run: |
+          mkdir -p build build/dist
+          "$XU" build . --target linux-riscv64 -o build/xubox-linux-riscv64
+          "$XU" build . --target linux-loongarch64 -o build/xubox-linux-loongarch64
+          "$XU" build . --target linux-x64 -o build/xubox-linux-x64
+          "$XU" build . --target windows-arm64 -o build/xubox-windows-arm64.exe
+          "$XU" build . --target windows-arm64 --desktop --no-webview -o build/XuBox-arm64.exe
+
+          python3 scripts/package.py --target linux-riscv64 --bin build/xubox-linux-riscv64 --out-dir build/dist --cli --archive
+          python3 scripts/package.py --target linux-loongarch64 --bin build/xubox-linux-loongarch64 --out-dir build/dist --cli --archive
+          python3 scripts/package.py --target windows-arm64 --bin build/xubox-windows-arm64.exe --guest-bin build/xubox-linux-x64 --desktop-path build/XuBox-arm64.exe --out-dir build/dist --desktop --archive
+
+      - name: Upload cross-target CI packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: xubox-ci-cross
+          path: |
+            build/dist/*.tar.gz
+            build/dist/*.zip
+            build/dist/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error
+
+  build-and-test:
+    name: Build, Test & Package (${{ matrix.target }})
+    needs: check-and-cross
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-latest
+            ext: ""
+            guest: "linux-arm64"
+            build_desktop: true
+          - target: macos-x64
+            os: macos-15-intel
+            ext: ""
+            guest: "linux-x64"
+            build_desktop: true
+          - target: linux-x64
+            os: ubuntu-24.04
+            ext: ""
+            guest: ""
+            build_desktop: true
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            ext: ""
+            guest: ""
+            build_desktop: true
+          - target: windows-x64
+            os: windows-2022
+            ext: ".exe"
+            guest: "linux-x64"
+            build_desktop: true
+          - target: windows-arm64
+            os: windows-11-arm
+            ext: ".exe"
+            guest: "linux-x64"
+            build_desktop: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ endsWith(matrix.target, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config xxd libgtk-4-dev
+
+      - name: Setup Windows shell, xxd & MinGW toolchain
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_BIN="$(command -v python)"
+            cp "$PY_BIN" "$(dirname "$PY_BIN")/python3.exe"
+          fi
+          if [ -d "/c/Program Files/Git/usr/bin" ]; then
+            echo "/c/Program Files/Git/usr/bin" >> "$GITHUB_PATH"
+          fi
+          if [ "${{ matrix.target }}" = "windows-x64" ]; then
+            for cand in "/c/msys64/mingw64/bin" "/c/ProgramData/mingw64/mingw64/bin"; do
+              if [ -x "$cand/gcc.exe" ]; then
+                for tool in gcc g++ ar windres; do
+                  if [ ! -x "$cand/x86_64-w64-mingw32-${tool}.exe" ] && [ -x "$cand/${tool}.exe" ]; then
+                    cp "$cand/${tool}.exe" "$cand/x86_64-w64-mingw32-${tool}.exe"
+                  fi
+                done
+                echo "$cand" >> "$GITHUB_PATH"
+                break
+              fi
+            done
+          fi
+
+      - name: Cache Xu SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xu-sdk
+          key: xubox-xu-sdk-${{ matrix.target }}-${{ hashFiles('xu.xun') }}
+
+      - name: Install pinned Xu SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/install_xu_sdk.py --target "${{ matrix.target }}" --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Build native CLI and micro-VM guest binary
+        run: |
+          mkdir -p build
+          "$XU" build . --target "${{ matrix.target }}" -o "build/xubox${{ matrix.ext }}"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - --entitlements brand/xubox.entitlements "./build/xubox"
+          fi
+          if [ -n "${{ matrix.guest }}" ]; then
+            "$XU" build . --target "${{ matrix.guest }}" -o "build/xubox-${{ matrix.guest }}"
+          fi
+
+      - name: Run CLI and selftest verification
+        run: |
+          "./build/xubox${{ matrix.ext }}" version
+          "./build/xubox${{ matrix.ext }}" --help >/dev/null
+          "./build/xubox${{ matrix.ext }}" selftest --dump-ui build/ui-pngs
+
+      - name: Build native Desktop program
+        if: matrix.build_desktop
+        run: |
+          if [ "$(uname -s)" = "Darwin" ]; then
+            "$XU" build . --target "${{ matrix.target }}" --desktop --no-webview -o build/XuBox.app
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            "$XU" build . --target "${{ matrix.target }}" --desktop --no-webview -o build/XuBox.exe
+          else
+            "$XU" build . --target "${{ matrix.target }}" --desktop --no-webview -o build/xubox-desktop
+          fi
+
+      - name: Package CLI and Desktop archives
+        run: |
+          GUEST_ARGS=()
+          if [ -n "${{ matrix.guest }}" ]; then
+            GUEST_ARGS+=(--guest-bin "build/xubox-${{ matrix.guest }}")
+          fi
+          EXTRA_ARGS=(--cli)
+          if [ "${{ matrix.build_desktop }}" = "true" ]; then
+            if [ "$(uname -s)" = "Darwin" ]; then
+              EXTRA_ARGS+=(--desktop --desktop-path build/XuBox.app)
+            elif [ "${{ runner.os }}" = "Windows" ]; then
+              EXTRA_ARGS+=(--desktop --desktop-path build/XuBox.exe)
+            else
+              EXTRA_ARGS+=(--desktop --desktop-path build/xubox-desktop)
+            fi
+          fi
+          python3 scripts/package.py \
+            --target "${{ matrix.target }}" \
+            --bin "build/xubox${{ matrix.ext }}" \
+            "${GUEST_ARGS[@]}" \
+            "${EXTRA_ARGS[@]}" \
+            --out-dir build/dist \
+            --archive
+
+      - name: Upload native CLI, Desktop & UI preview artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xubox-ci-${{ matrix.target }}
+          path: |
+            build/dist/*.tar.gz
+            build/dist/*.zip
+            build/dist/SHA256SUMS.txt
+            build/ui-pngs/*.png
+          retention-days: 14
+          if-no-files-found: error

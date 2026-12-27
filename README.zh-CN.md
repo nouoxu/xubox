@@ -54,10 +54,18 @@ make build              # 构建 Linux guest 与宿主机 ./xubox CLI
 make app                # 打包 macOS ./XuBox.app（原生纯 Draw GUI + 内置 guest）
 make win                # 交叉编译 Windows CLI（x64/arm64）与原生 dist/XuBox.exe
 make macos-universal-cli # 交叉编译 dist/xubox-macos-arm64 与 dist/xubox-macos-x64
+make package            # 打包当前平台 CLI 与桌面端压缩包并生成 SHA256SUMS.txt
 make all                # 执行 check + build + app + win + macos-universal-cli
 make test               # 运行离线端到端自测（含无头 GUI 测试）
 make test-vm            # 启动真实 Alpine Linux micro-VM 验证完整容器流程
 ```
+
+## CI 与多平台产物
+
+GitHub Actions（`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`）会自动对 8 个目标平台进行静态检查、在 macOS / Linux / Windows 原生 Runner 上运行 `selftest`，并编译打包各平台 CLI 与零 WebView 原生桌面程序（附 `SHA256SUMS.txt`）：
+
+- **命令行（CLI）**：`macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64`、`linux-riscv64`、`linux-loongarch64`、`windows-x64`、`windows-arm64`
+- **桌面端（Desktop）**：`macos-arm64`（`XuBox.app`）、`macos-x64`（`XuBox.app`）、`linux-x64`（`xubox-desktop`）、`linux-arm64`（`xubox-desktop`）、`windows-x64`（`XuBox.exe`）、`windows-arm64`（`XuBox.exe`）
 
 ## 快速开始
 

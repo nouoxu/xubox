@@ -40,6 +40,9 @@ pub fn store_put_blob(root &string, data &string, expected_digest &string) strin
     }
     tmp := dst + ".tmp." + strconv.itoa(os.getpid()) + "." + core.random_hex_id(4)
     _ := os.write(tmp + "", data + "") >>>
+    if const @target_os == "windows" {
+        _ := core.try_remove(&dst)
+    }
     _ := os.rename(tmp + "", dst + "") >>> (e) {
         _ := core.try_remove(&tmp)
         >> e

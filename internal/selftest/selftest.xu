@@ -222,7 +222,8 @@ fn test_store_whiteout_save_load(tmp_root &string) bool {
         eprintln(e.msg())
         << false
     }
-    dest := *tmp_root + "/mat_test"
+    mat_sub := "mat_test"
+    dest := core.path_join2(tmp_root, &mat_sub)
     $whs := []string{}
     _ := oci.unpack_oci_layer_tar(&l1_gz, &dest, true, $&whs) >>> (e) {
         eprintln(e.msg())
@@ -233,10 +234,14 @@ fn test_store_whiteout_save_load(tmp_root &string) bool {
         << false
     }
 
-    p_keep := dest + "/etc/keep.txt"
-    p_drop := dest + "/etc/drop.txt"
-    p_old := dest + "/var/old.txt"
-    p_new := dest + "/var/new.txt"
+    s_keep := "etc/keep.txt"
+    s_drop := "etc/drop.txt"
+    s_old := "var/old.txt"
+    s_new := "var/new.txt"
+    p_keep := core.path_join2(&dest, &s_keep)
+    p_drop := core.path_join2(&dest, &s_drop)
+    p_old := core.path_join2(&dest, &s_old)
+    p_new := core.path_join2(&dest, &s_new)
     keep := core.try_read_str(&p_keep)
     drop_s := core.try_read_str(&p_drop)
     old_s := core.try_read_str(&p_old)
@@ -280,7 +285,8 @@ fn test_store_whiteout_save_load(tmp_root &string) bool {
         << false
     }
 
-    tar_p := *tmp_root + "/demo_saved.tar"
+    tar_sub := "demo_saved.tar"
+    tar_p := core.path_join2(tmp_root, &tar_sub)
     _ := oci.image_save_tar(tmp_root, &im.repo_tag, &tar_p) >>> (e) {
         eprintln(e.msg())
         << false
@@ -465,7 +471,8 @@ fn test_cpio_and_daemon(tmp_root &string) bool {
 
     ready_ch := chan string{cap: 1}
     stop_ch := chan int{cap: 1}
-    xu daemon_bg_helper(*tmp_root + "/daemon", "127.0.0.1:0", ready_ch, stop_ch)
+    daemon_sub := "daemon"
+    xu daemon_bg_helper(core.path_join2(tmp_root, &daemon_sub), "127.0.0.1:0", ready_ch, stop_ch)
     bound := <- ready_ch
     $c := http.new_client()
     r1 := c.get("http://" + bound + "/_ping") >>> (e) {
@@ -524,7 +531,8 @@ fn dump_preview_ui_pngs(m $&desktop.DesktopUI, s $&widgets.Screen, dump_dir &str
 }
 
 fn test_hostless_desktop_ui(tmp_root &string, dump_ui_dir &string) bool {
-    cfg := core.default_engine_config(*tmp_root + "/ui_root")
+    ui_sub := "ui_root"
+    cfg := core.default_engine_config(core.path_join2(tmp_root, &ui_sub))
     $screen := widgets.hostless_screen(1280.0, 840.0) >>> (e) {
         eprintln(e.msg())
         << false
@@ -727,7 +735,8 @@ fn try_reg_worker(root &string, tok &string, w &cluster.ClusterNode) bool {
 }
 
 fn test_cluster_orchestrator(tmp_root &string) bool {
-    cl_root := *tmp_root + "/cluster_test"
+    cl_sub := "cluster_test"
+    cl_root := core.path_join2(tmp_root, &cl_sub)
     _ := core.ensure_store_dirs(&cl_root) >>> (e) { eprintln(e.msg())
         << false
     }
@@ -999,7 +1008,10 @@ fn test_live_microvm() bool {
 }
 
 pub fn run_selftest(with_vm bool, dump_ui_dir string) int {
-    tmp_root := "/tmp/xubox_selftest_" + strconv.itoa(os.getpid())
+    $base_tmp := os.temp_dir()
+    if base_tmp.len == 0 { base_tmp = "/tmp" }
+    sub_tmp := "xubox_selftest_" + strconv.itoa(os.getpid())
+    tmp_root := core.path_join2(&base_tmp, &sub_tmp)
     _ := core.try_remove_all(&tmp_root)
     _ := core.try_mkdir_all(&tmp_root)
 

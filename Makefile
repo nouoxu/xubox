@@ -12,7 +12,7 @@ XU ?= xu
 XU_ENV := XU_CACHE="$(XU_CACHE)" XU_NO_SLP=1
 endif
 
-.PHONY: check linux build app win linux-app macos-universal-cli all test test-vm run clean
+.PHONY: check linux build app win linux-app macos-universal-cli package all test test-vm run clean
 
 check:
 	$(XU_ENV) $(XU) check .
@@ -48,8 +48,12 @@ win:
 
 linux-app:
 	@mkdir -p dist
-	@rm -f dist/xubox-desktop-linux-x64
+	@rm -f dist/xubox-desktop-linux-x64 dist/xubox-desktop-linux-arm64
 	$(XU_ENV) $(XU) build . --target linux-x64 --desktop --no-webview -o dist/xubox-desktop-linux-x64
+	$(XU_ENV) $(XU) build . --target linux-arm64 --desktop --no-webview -o dist/xubox-desktop-linux-arm64
+
+package:
+	python3 scripts/package.py --target host --cli --desktop --archive
 
 macos-universal-cli:
 	@mkdir -p dist

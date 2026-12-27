@@ -452,6 +452,9 @@ pub fn write_text_atomic(path string, body &string) int {
     }
     tmp := path + ".tmp." + strconv.itoa(os.getpid())
     _ := os.write(tmp + "", body + "") >>>
+    if const @target_os == "windows" {
+        _ := try_remove(&path)
+    }
     _ := os.rename(tmp + "", path + "") >>> (e) {
         _ := try_remove(&tmp)
         >> e
