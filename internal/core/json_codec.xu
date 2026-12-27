@@ -1,0 +1,167 @@
+@internal/core
+
+#encoding/json
+#strconv
+#strings
+
+pub fn try_json_str(d &json.Doc, n int) string {
+    << d.as_string(n) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn try_json_bool(d &json.Doc, n int, def bool) bool {
+    << d.as_bool(n) >>> (e) {
+        _ := e.msg()
+        << def
+    }
+}
+
+pub fn try_json_int(d &json.Doc, n int, def int) int {
+    << d.as_int(n) >>> (e) {
+        _ := e.msg()
+        << def
+    }
+}
+
+// JSON encoders shared between Docker-compatible daemon API and CLI/Desktop RPC
+
+pub fn json_str_arr(items &[]string) string {
+    $s := "["
+    for i in 0:items.len {
+        if i > 0 { s = s + "," }
+        s = s + json.quote(&items[i])
+    }
+    << s + "]"
+}
+
+pub fn encode_image_summary_json(im &LocalImage) string {
+    << "{\"Id\":" + json.quote(&im.id) +
+       ",\"RepoTags\":[" + json.quote(&im.repo_tag) + "]" +
+       ",\"Digest\":" + json.quote(&im.digest) +
+       ",\"ConfigDigest\":" + json.quote(&im.config_digest) +
+       ",\"Os\":" + json.quote(&im.os_name) +
+       ",\"Architecture\":" + json.quote(&im.arch) +
+       ",\"Size\":" + strconv.itoa(im.size) +
+       ",\"Signed\":" + bool_to_str(im.signed) +
+       ",\"Created\":" + json.quote(&im.created) +
+       ",\"Layers\":" + json_str_arr(&im.layers) + "}"
+}
+
+pub fn encode_ports_json(ports &[]PortMapping) string {
+    $pts := "["
+    for i in 0:ports.len {
+        if i > 0 { pts = pts + "," }
+        pm := &ports[i]
+        $ip := pm.host_ip + ""
+        if pm.host_port > 0 && ip.len == 0 { ip = "0.0.0.0" }
+        $pr := pm.proto + ""
+        if pr.len == 0 { pr = "tcp" }
+        pts = pts + "{\"IP\":" + json.quote(&ip) +
+              ",\"PrivatePort\":" + strconv.itoa(pm.container_port) +
+              ",\"PublicPort\":" + strconv.itoa(pm.host_port) +
+              ",\"Type\":" + json.quote(&pr) + "}"
+    }
+    << pts + "]"
+}
+
+pub fn parse_ports_from_json(d &json.Doc, ctr_node int) []PortMapping {
+    $out := []PortMapping{}
+    if !d.ok() || ctr_node < 0 { << out }
+    pn := d.get(ctr_node, "Ports")
+    if pn < 0 || !d.is_list(pn) { << out }
+    for i in 0:d.count(pn) {
+        it := d.at(pn, i)
+        if !d.is_dict(it) { -> }
+        cp := json_get_int(d, it, "PrivatePort", 0)
+        if cp <= 0 { -> }
+        hp := json_get_int(d, it, "PublicPort", 0)
+        $ip := json_get_str(d, it, "IP", "")
+        if hp > 0 && ip.len == 0 { ip = "0.0.0.0" }
+        $pr := json_get_str(d, it, "Type", "tcp")
+        if pr.len == 0 { pr = "tcp" }
+        out.push(PortMapping{host_ip: ip, host_port: hp, container_port: cp, proto: pr})
+    }
+    << out
+}
+
+pub fn format_ports_display(ports &[]PortMapping) string {
+    $out := ""
+    $n := 0
+    for i in 0:ports.len {
+        pm := &ports[i]
+        if pm.container_port <= 0 { -> }
+        $pr := pm.proto + ""
+        if pr.len == 0 { pr = "tcp" }
+        $entry := strconv.itoa(pm.container_port) + "/" + pr
+        if pm.host_port > 0 {
+            $ip := pm.host_ip + ""
+            if ip.len == 0 { ip = "0.0.0.0" }
+            entry = ip + ":" + strconv.itoa(pm.host_port) + "->" + entry
+        }
+        if n > 0 { out = out + ", " }
+        out = out + entry
+        n += 1
+    }
+    << out
+}
+
+pub fn encode_container_summary_json(sp &ContainerSpec, st &ContainerState) string {
+    pts := encode_ports_json(&sp.ports)
+    $cmd_s := strings.join(clone_strings(&sp.cmd), " ")
+    $ip_s := st.ip_addr + ""
+    if ip_s.len == 0 { ip_s = sp.ip_addr + "" }
+    slash_name := "/" + sp.name
+    << "{\"Id\":" + json.quote(&sp.id) +
+       ",\"Names\":[" + json.quote(&slash_name) + "]" +
+       ",\"Name\":" + json.quote(&sp.name) +
+       ",\"Image\":" + json.quote(&sp.image) +
+       ",\"Command\":" + json.quote(&cmd_s) +
+       ",\"State\":" + json.quote(&st.status) +
+       ",\"Status\":" + json.quote(&st.status) +
+       ",\"Pid\":" + strconv.itoa(st.pid) +
+       ",\"ExitCode\":" + strconv.itoa(st.exit_code) +
+       ",\"IpAddr\":" + json.quote(&ip_s) +
+       ",\"Network\":" + json.quote(&sp.network) +
+       ",\"MemoryBytes\":" + strconv.itoa(sp.limits.memory_bytes) +
+       ",\"CpusMilli\":" + strconv.itoa(sp.limits.cpus_milli) +
+       ",\"Ports\":" + pts +
+       ",\"Created\":" + json.quote(&sp.created) + "}"
+}
+
+pub fn json_get_str(d &json.Doc, n int, key string, def string) string {
+    c := d.get(n, key)
+    if c >= 0 && d.is_string(c) { << try_json_str(d, c) }
+    << def + ""
+}
+
+pub fn json_get_int(d &json.Doc, n int, key string, def int) int {
+    c := d.get(n, key)
+    if c >= 0 && d.is_number(c) { << try_json_int(d, c, def) }
+    << def
+}
+
+pub fn json_get_bool(d &json.Doc, n int, key string, def bool) bool {
+    c := d.get(n, key)
+    if c >= 0 && d.is_bool(c) { << try_json_bool(d, c, def) }
+    << def
+}
+
+pub fn json_get_str_list(d &json.Doc, n int, key string) []string {
+    $out := []string{}
+    c := d.get(n, key)
+    if c >= 0 && d.is_list(c) {
+        for i in 0:d.count(c) {
+            it := d.at(c, i)
+            if d.is_string(it) {
+                s_v := d.as_string(it) >>> (e) {
+                    _ := e.msg()
+        << out
+                }
+                out.push(s_v)
+            }
+        }
+    }
+    << out
+}

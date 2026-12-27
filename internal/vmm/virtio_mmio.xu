@@ -1,0 +1,457 @@
+@internal/vmm
+
+#crypto/rand
+#ffi
+
+// VirtIO-MMIO v2 constants
+const VMM_VIO_MAGIC = 0x74726976
+
+const VMM_VIO_DESC_F_NEXT = 1
+
+const VMM_VIO_DESC_F_WRITE = 2
+
+const VMM_VIO_F_VERSION_1_HI = 1 // bit 32
+
+const VMM_VIO_BLK_T_IN = 0
+
+const VMM_VIO_BLK_T_GET_ID = 8
+
+const VMM_VIO_BLK_S_OK = 0
+
+const VMM_VIO_BLK_S_UNSUPP = 2
+
+// ===== Modern VirtIO-MMIO v2 Transport & Split Virtqueue =====
+
+pub struct VirtQueue {
+    pub num_max int
+    pub num int
+    pub ready int
+    pub desc_gpa int
+    pub avail_gpa int
+    pub used_gpa int
+    pub last_avail_idx int
+}
+
+pub struct VqBufSeg {
+    pub gpa int
+    pub len int
+}
+
+pub struct VqChain {
+    pub valid bool
+    pub head_idx int
+    pub reads []VqBufSeg
+    pub writes []VqBufSeg
+}
+
+pub struct VirtioMmioDev {
+    pub device_id int
+    pub irq_intid int
+    pub feat_lo int
+    pub feat_hi int
+    pub dev_feat_sel int
+    pub drv_feat_sel int
+    pub drv_feat_lo int
+    pub drv_feat_hi int
+    pub queue_sel int
+    pub int_status int
+    pub status int
+    pub config_gen int
+    pub config []int
+    pub q0 VirtQueue
+    pub q1 VirtQueue
+    pub num_queues int
+}
+
+pub fn empty_vq(num_max int) VirtQueue {
+    << VirtQueue{
+        num_max: num_max, num: 0, ready: 0,
+        desc_gpa: 0, avail_gpa: 0, used_gpa: 0, last_avail_idx: 0
+    }
+}
+
+pub fn new_virtio_mmio_dev(device_id int, irq_intid int, feat_lo int, num_queues int, cfg_bytes &[]int) VirtioMmioDev {
+    $cfg := []int{}
+    for i in 0:256 {
+        if i < cfg_bytes.len { cfg.push(cfg_bytes[i] & 255) }
+        else { cfg.push(0) }
+    }
+    << VirtioMmioDev{
+        device_id: device_id,
+        irq_intid: irq_intid,
+        feat_lo: feat_lo,
+        feat_hi: VMM_VIO_F_VERSION_1_HI,
+        dev_feat_sel: 0,
+        drv_feat_sel: 0,
+        drv_feat_lo: 0,
+        drv_feat_hi: 0,
+        queue_sel: 0,
+        int_status: 0,
+        status: 0,
+        config_gen: 0,
+        config: cfg,
+        q0: empty_vq(256),
+        q1: empty_vq(256),
+        num_queues: num_queues
+    }
+}
+
+pub fn vio_guest_ptr(ram_hva c_ptr, ram_base int, ram_size int, gpa int, sz int) c_ptr {
+    if sz < 0 || gpa < ram_base { << ffi.null() }
+    off := gpa - ram_base
+    if off < 0 || off + sz > ram_size { << ffi.null() }
+    << c_ptr(int(ram_hva) + off)
+}
+
+pub fn vio_vq_has_avail(ram_hva c_ptr, ram_base int, ram_size int, q &VirtQueue) bool {
+    if q.ready == 0 || q.num <= 0 || q.avail_gpa == 0 { << false }
+    ap := vio_guest_ptr(ram_hva, ram_base, ram_size, q.avail_gpa, 4)
+    if ffi.is_null(ap) { << false }
+    $avail_idx := 0
+    unsafe { avail_idx = int(ffi.read_u16(ap, 2)) }
+    << (avail_idx & 0xffff) != (q.last_avail_idx & 0xffff)
+}
+
+pub fn vio_vq_pop(ram_hva c_ptr, ram_base int, ram_size int, q $&VirtQueue) VqChain {
+    if !vio_vq_has_avail(ram_hva, ram_base, ram_size, &*q) {
+        << VqChain{valid: false, head_idx: 0, reads: []VqBufSeg{}, writes: []VqBufSeg{}}
+    }
+    qnum := q.num
+    if qnum <= 0 {
+        << VqChain{valid: false, head_idx: 0, reads: []VqBufSeg{}, writes: []VqBufSeg{}}
+    }
+    $head := 0
+    slot := q.last_avail_idx % qnum
+    ap := vio_guest_ptr(ram_hva, ram_base, ram_size, q.avail_gpa + 4 + slot * 2, 2)
+    if ffi.is_null(ap) {
+        << VqChain{valid: false, head_idx: 0, reads: []VqBufSeg{}, writes: []VqBufSeg{}}
+    }
+    unsafe { head = int(ffi.read_u16(ap, 0)) }
+    q.last_avail_idx = (q.last_avail_idx + 1) & 0xffff
+
+    $reads := []VqBufSeg{}
+    $writes := []VqBufSeg{}
+    $idx := head
+    $steps := 0
+    while steps < q.num && idx >= 0 && idx < q.num {
+        dp := vio_guest_ptr(ram_hva, ram_base, ram_size, q.desc_gpa + idx * 16, 16)
+        if ffi.is_null(dp) { <- }
+        $addr := 0
+        $dlen := 0
+        $flags := 0
+        $next_i := 0
+        unsafe {
+            addr = int(ffi.read_u64(dp, 0))
+            dlen = int(ffi.read_u32(dp, 8))
+            flags = int(ffi.read_u16(dp, 12))
+            next_i = int(ffi.read_u16(dp, 14))
+        }
+        if (flags & VMM_VIO_DESC_F_WRITE) != 0 {
+            writes.push(VqBufSeg{gpa: addr, len: dlen})
+        } else {
+            reads.push(VqBufSeg{gpa: addr, len: dlen})
+        }
+        if (flags & VMM_VIO_DESC_F_NEXT) == 0 { <- }
+        idx = next_i
+        steps += 1
+    }
+    << VqChain{valid: true, head_idx: head, reads: reads, writes: writes}
+}
+
+pub fn vio_vq_push_used(ram_hva c_ptr, ram_base int, ram_size int, q &VirtQueue, head_idx int, written int) {
+    qnum := q.num
+    if q.ready == 0 || qnum <= 0 || q.used_gpa == 0 { << }
+    up := vio_guest_ptr(ram_hva, ram_base, ram_size, q.used_gpa, 4 + qnum * 8)
+    if ffi.is_null(up) { << }
+    unsafe {
+        uidx := int(ffi.read_u16(up, 2))
+        slot := uidx % qnum
+        ep := c_ptr(int(up) + 4 + slot * 8)
+        ffi.write_u32(ep, 0, u32(head_idx))
+        ffi.write_u32(ep, 4, u32(written))
+        ffi.write_u16(up, 2, u16((uidx + 1) & 0xffff))
+    }
+}
+
+pub fn vio_read_chain_bytes(ram_hva c_ptr, ram_base int, ram_size int, reads &[]VqBufSeg) string {
+    $tot := 0
+    for i in 0:reads.len { tot += reads[i].len }
+    if tot <= 0 { << "" }
+    $out := make_string(tot)
+    $pos := 0
+    unsafe {
+        dst := ffi.str_ptr(&out)
+        for i in 0:reads.len {
+            seg := &reads[i]
+            if seg.len <= 0 { -> }
+            sp := vio_guest_ptr(ram_hva, ram_base, ram_size, seg.gpa, seg.len)
+            if !ffi.is_null(sp) {
+                ffi.memcpy(c_ptr(int(dst) + pos), sp, seg.len)
+            }
+            pos += seg.len
+        }
+    }
+    << out
+}
+
+pub fn vio_write_chain_bytes(ram_hva c_ptr, ram_base int, ram_size int, writes &[]VqBufSeg, data &string) int {
+    $src_off := 0
+    unsafe {
+        sp := ffi.str_ptr(data)
+        for i in 0:writes.len {
+            if src_off >= data.len { <- }
+            seg := &writes[i]
+            $n := seg.len
+            if data.len - src_off < n { n = data.len - src_off }
+            if n <= 0 { -> }
+            dp := vio_guest_ptr(ram_hva, ram_base, ram_size, seg.gpa, n)
+            if !ffi.is_null(dp) {
+                ffi.memcpy(dp, c_ptr(int(sp) + src_off), n)
+            }
+            src_off += n
+        }
+    }
+    << src_off
+}
+
+pub fn vio_write_chain_byte_at(ram_hva c_ptr, ram_base int, ram_size int, writes &[]VqBufSeg, byte_pos int, val int) {
+    $cur := 0
+    for i in 0:writes.len {
+        seg := &writes[i]
+        if byte_pos >= cur && byte_pos < cur + seg.len {
+            off := byte_pos - cur
+            dp := vio_guest_ptr(ram_hva, ram_base, ram_size, seg.gpa + off, 1)
+            if !ffi.is_null(dp) {
+                unsafe { ffi.write_u8(dp, 0, u8(val & 255)) }
+            }
+            <<
+        }
+        cur += seg.len
+    }
+}
+
+pub fn vio_mmio_read(d $&VirtioMmioDev, off int, size int) int {
+    if off >= 0x100 {
+        $coff := off - 0x100
+        $res := 0
+        for i in 0:size {
+            if coff + i < d.config.len {
+                res = res | ((d.config[coff + i] & 255) << (i * 8))
+            }
+        }
+        << res
+    }
+    if off == 0x000 { << VMM_VIO_MAGIC }
+    if off == 0x004 { << 2 } // Modern VirtIO-MMIO v2
+    if off == 0x008 { << d.device_id }
+    if off == 0x00c { << 0x58554258 } // "XUBX" vendor id
+    if off == 0x010 {
+        if d.dev_feat_sel == 0 { << d.feat_lo }
+        if d.dev_feat_sel == 1 { << d.feat_hi }
+        << 0
+    }
+    if off == 0x034 {
+        if d.queue_sel == 0 { << d.q0.num_max }
+        if d.queue_sel == 1 && d.num_queues > 1 { << d.q1.num_max }
+        << 0
+    }
+    if off == 0x044 {
+        if d.queue_sel == 0 { << d.q0.ready }
+        if d.queue_sel == 1 && d.num_queues > 1 { << d.q1.ready }
+        << 0
+    }
+    if off == 0x060 { << d.int_status }
+    if off == 0x070 { << d.status }
+    if off == 0x0fc { << d.config_gen }
+    << 0
+}
+
+// Returns >= 0 (queue index) if QUEUE_NOTIFY was written, else -1.
+pub fn vio_mmio_write(d $&VirtioMmioDev, off int, val int) int {
+    if off == 0x014 {
+        d.dev_feat_sel = val
+        << -1
+    }
+    if off == 0x020 {
+        if d.drv_feat_sel == 0 { d.drv_feat_lo = val }
+        else if d.drv_feat_sel == 1 { d.drv_feat_hi = val }
+        << -1
+    }
+    if off == 0x024 {
+        d.drv_feat_sel = val
+        << -1
+    }
+    if off == 0x030 {
+        d.queue_sel = val
+        << -1
+    }
+    if off == 0x038 {
+        if d.queue_sel == 0 { d.q0.num = val }
+        else if d.queue_sel == 1 { d.q1.num = val }
+        << -1
+    }
+    if off == 0x044 {
+        if d.queue_sel == 0 { d.q0.ready = val & 1 }
+        else if d.queue_sel == 1 { d.q1.ready = val & 1 }
+        << -1
+    }
+    if off == 0x050 {
+        << val & 0xffff
+    }
+    if off == 0x064 {
+        d.int_status = d.int_status & (val ^ 0xffffffff)
+        << -1
+    }
+    if off == 0x070 {
+        if (val & 255) == 0 {
+            d.status = 0
+            d.int_status = 0
+            d.q0.ready = 0
+            d.q0.last_avail_idx = 0
+            d.q1.ready = 0
+            d.q1.last_avail_idx = 0
+        } else {
+            d.status = val & 255
+        }
+        << -1
+    }
+    if off == 0x080 {
+        if d.queue_sel == 0 { d.q0.desc_gpa = (d.q0.desc_gpa & (-4294967296)) | (val & 0xffffffff) }
+        else if d.queue_sel == 1 { d.q1.desc_gpa = (d.q1.desc_gpa & (-4294967296)) | (val & 0xffffffff) }
+        << -1
+    }
+    if off == 0x084 {
+        if d.queue_sel == 0 { d.q0.desc_gpa = (d.q0.desc_gpa & 0xffffffff) | ((val & 0xffffffff) << 32) }
+        else if d.queue_sel == 1 { d.q1.desc_gpa = (d.q1.desc_gpa & 0xffffffff) | ((val & 0xffffffff) << 32) }
+        << -1
+    }
+    if off == 0x090 {
+        if d.queue_sel == 0 { d.q0.avail_gpa = (d.q0.avail_gpa & (-4294967296)) | (val & 0xffffffff) }
+        else if d.queue_sel == 1 { d.q1.avail_gpa = (d.q1.avail_gpa & (-4294967296)) | (val & 0xffffffff) }
+        << -1
+    }
+    if off == 0x094 {
+        if d.queue_sel == 0 { d.q0.avail_gpa = (d.q0.avail_gpa & 0xffffffff) | ((val & 0xffffffff) << 32) }
+        else if d.queue_sel == 1 { d.q1.avail_gpa = (d.q1.avail_gpa & 0xffffffff) | ((val & 0xffffffff) << 32) }
+        << -1
+    }
+    if off == 0x0a0 {
+        if d.queue_sel == 0 { d.q0.used_gpa = (d.q0.used_gpa & (-4294967296)) | (val & 0xffffffff) }
+        else if d.queue_sel == 1 { d.q1.used_gpa = (d.q1.used_gpa & (-4294967296)) | (val & 0xffffffff) }
+        << -1
+    }
+    if off == 0x0a4 {
+        if d.queue_sel == 0 { d.q0.used_gpa = (d.q0.used_gpa & 0xffffffff) | ((val & 0xffffffff) << 32) }
+        else if d.queue_sel == 1 { d.q1.used_gpa = (d.q1.used_gpa & 0xffffffff) | ((val & 0xffffffff) << 32) }
+        << -1
+    }
+    << -1
+}
+
+// ===== VirtIO-Blk (Read-Only Modloop SquashFS Backing Store) =====
+
+pub fn new_virtio_blk_dev(irq_intid int, backing_len int) VirtioMmioDev {
+    sectors := (backing_len + 511) / 512
+    $cfg := []int{}
+    for i in 0:8 {
+        cfg.push((sectors >> (i * 8)) & 255)
+    }
+    // VIRTIO_BLK_F_RO = bit 5
+    << new_virtio_mmio_dev(2, irq_intid, 32, 1, &cfg)
+}
+
+pub fn vio_blk_process(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_size int, backing_ptr c_ptr, backing_len int) {
+    $did_work := false
+    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+        ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q0)
+        if !ch.valid { <- }
+        did_work = true
+        req_hdr := vio_read_chain_bytes(ram_hva, ram_base, ram_size, &ch.reads)
+        $tot_w := 0
+        for i in 0:ch.writes.len { tot_w += ch.writes[i].len }
+        $written := 0
+        if req_hdr.len >= 16 && tot_w >= 1 {
+            rtype := vmm_u32_le(&req_hdr, 0)
+            sector := vmm_u64_le(&req_hdr, 8)
+            if rtype == VMM_VIO_BLK_T_IN {
+                $byte_off := sector * 512
+                $data_len := tot_w - 1
+                $pos := 0
+                unsafe {
+                    for wi in 0:ch.writes.len {
+                        if pos >= data_len { <- }
+                        seg := &ch.writes[wi]
+                        $n := seg.len
+                        if data_len - pos < n { n = data_len - pos }
+                        dp := vio_guest_ptr(ram_hva, ram_base, ram_size, seg.gpa, n)
+                        if !ffi.is_null(dp) {
+                            if byte_off + pos >= 0 && byte_off + pos < backing_len {
+                                $avail := backing_len - (byte_off + pos)
+                                if avail > n { avail = n }
+                                ffi.memcpy(dp, c_ptr(int(backing_ptr) + byte_off + pos), avail)
+                                if avail < n {
+                                    ffi.memset(c_ptr(int(dp) + avail), 0, n - avail)
+                                }
+                            } else {
+                                ffi.memset(dp, 0, n)
+                            }
+                        }
+                        pos += n
+                    }
+                }
+                vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, data_len, VMM_VIO_BLK_S_OK)
+                written = tot_w
+            } else if rtype == VMM_VIO_BLK_T_GET_ID {
+                id_s := "xubox-modloop"
+                _ := vio_write_chain_bytes(ram_hva, ram_base, ram_size, &ch.writes, &id_s)
+                vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_OK)
+                written = tot_w
+            } else {
+                vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_UNSUPP)
+                written = 1
+            }
+        }
+        vio_vq_push_used(ram_hva, ram_base, ram_size, &d.q0, ch.head_idx, written)
+    }
+    if did_work {
+        d.int_status = d.int_status | 1
+    }
+}
+
+// ===== VirtIO-RNG (Hardware Entropy from Xu #crypto/rand) =====
+
+pub fn new_virtio_rng_dev(irq_intid int) VirtioMmioDev {
+    cfg := []int{}
+    << new_virtio_mmio_dev(4, irq_intid, 0, 1, &cfg)
+}
+
+fn try_rand_read(n int) string {
+    << rand.read(n) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn vio_rng_process(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_size int) {
+    $did_work := false
+    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+        ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q0)
+        if !ch.valid { <- }
+        did_work = true
+        $tot_w := 0
+        for i in 0:ch.writes.len { tot_w += ch.writes[i].len }
+        $written := 0
+        if tot_w > 0 {
+            $want := tot_w
+            if want > 4096 { want = 4096 }
+            rnd := try_rand_read(want)
+            if rnd.len > 0 {
+                written = vio_write_chain_bytes(ram_hva, ram_base, ram_size, &ch.writes, &rnd)
+            }
+        }
+        vio_vq_push_used(ram_hva, ram_base, ram_size, &d.q0, ch.head_idx, written)
+    }
+    if did_work {
+        d.int_status = d.int_status | 1
+    }
+}

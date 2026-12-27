@@ -1,0 +1,120 @@
+@internal/vmm
+
+#os
+
+// ===== 16550A UART Console Emulation (ttyS0) =====
+
+pub struct Uart16550 {
+    pub ier int
+    pub lcr int
+    pub mcr int
+    pub scr int
+    pub dll int
+    pub dlm int
+    pub tx_irq_pending bool
+    pub log_fd int
+    pub log_file os.File
+    pub has_log bool
+    pub line_buf string
+}
+
+pub fn new_uart16550(log_path &string) Uart16550 {
+    $has := false
+    $lf := os.closed_file()
+    if log_path.len > 0 {
+        f := os.open_file(log_path + "", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 420) >>> (e) {
+            _ := e.msg()
+            << Uart16550{
+                ier: 0, lcr: 0, mcr: 0, scr: 0, dll: 1, dlm: 0,
+                tx_irq_pending: false, log_fd: -1, log_file: os.closed_file(),
+                has_log: false, line_buf: ""
+            }
+        }
+        lf = f
+        has = true
+    }
+    << Uart16550{
+        ier: 0, lcr: 0, mcr: 0, scr: 0, dll: 1, dlm: 0,
+        tx_irq_pending: false, log_fd: -1, log_file: lf,
+        has_log: has, line_buf: ""
+    }
+}
+
+pub fn uart_flush(u $&Uart16550) {
+    if u.has_log && u.line_buf.len > 0 {
+        chunk := u.line_buf + ""
+        u.line_buf = ""
+        _ := u.log_file.write(chunk) >>> (e) {
+            _ := e.msg()
+            <<
+        }
+    }
+}
+
+pub fn uart_mmio_read(u $&Uart16550, off int) int {
+    r := off & 7
+    if r == 0 {
+        if (u.lcr & 0x80) != 0 { << u.dll }
+        << 0
+    }
+    if r == 1 {
+        if (u.lcr & 0x80) != 0 { << u.dlm }
+        << u.ier
+    }
+    if r == 2 {
+        if u.tx_irq_pending {
+            u.tx_irq_pending = false
+            << 0x02 // THRI
+        }
+        << 0x01 // no interrupt pending
+    }
+    if r == 3 { << u.lcr }
+    if r == 4 { << u.mcr }
+    if r == 5 { << 0x60 } // THRE | TEMT
+    if r == 6 { << 0 }    // MSR
+    << u.scr
+}
+
+pub fn uart_mmio_write(u $&Uart16550, off int, val int) {
+    r := off & 7
+    b := val & 255
+    if r == 0 {
+        if (u.lcr & 0x80) != 0 {
+            u.dll = b
+            <<
+        }
+        if u.has_log {
+            u.line_buf = u.line_buf + string_from_bytes([b])
+            if b == 10 || u.line_buf.len >= 128 {
+                uart_flush(u)
+            }
+        }
+        if (u.ier & 0x02) != 0 {
+            u.tx_irq_pending = true
+        }
+        <<
+    }
+    if r == 1 {
+        if (u.lcr & 0x80) != 0 {
+            u.dlm = b
+            <<
+        }
+        u.ier = b
+        if (u.ier & 0x02) != 0 {
+            u.tx_irq_pending = true
+        }
+        <<
+    }
+    if r == 3 {
+        u.lcr = b
+        <<
+    }
+    if r == 4 {
+        u.mcr = b
+        <<
+    }
+    if r == 7 {
+        u.scr = b
+        <<
+    }
+}

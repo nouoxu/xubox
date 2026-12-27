@@ -1,0 +1,389 @@
+@internal/oci
+
+#archive/tar
+#compress/gzip
+#crypto/sha256
+#encoding/json
+#errors
+#internal/core
+#os
+#strconv
+#strings
+#time
+
+pub fn normalize_image_tag(raw &string) string {
+    s := strings.trim_space(raw)
+    if s.len == 0 { << "" }
+    if strings.contains(&s, "@sha256:") { << s }
+    // Check if tag colon appears after last slash
+    last_slash := strings.last_index_byte(&s, 47)
+    last_colon := strings.last_index_byte(&s, 58)
+    if last_colon > last_slash {
+        << s
+    }
+    << s + ":latest"
+}
+
+pub fn find_local_image(root &string, ref_in &string) core.LocalImage {
+    norm := normalize_image_tag(ref_in)
+    imgs := core.load_images_index(root)
+    for i in 0:imgs.len {
+        im := &imgs[i]
+        if im.repo_tag == norm || im.repo_tag == *ref_in || im.id == *ref_in || core.short_id(&im.id) == *ref_in || im.digest == *ref_in {
+            << core.clone_local_image(im)
+        }
+        // Match docker.io/library/alpine:latest <-> alpine:latest
+        lib_norm := "library/" + norm
+        if im.repo_tag == lib_norm || ("library/" + im.repo_tag) == norm {
+            << core.clone_local_image(im)
+        }
+    }
+    >> errors.new("image not found locally: " + *ref_in)
+}
+
+pub fn upsert_local_image(root &string, img &core.LocalImage) int {
+    sub_lock := "images/index.lock"
+    lk := core.acquire_store_lock(core.path_join2(root, &sub_lock)) >>>
+    $imgs := core.load_images_index(root)
+    $updated := false
+    for i in 0:imgs.len {
+        if imgs[i].repo_tag == img.repo_tag {
+            imgs[i] = core.clone_local_image(img)
+            updated = true
+            <-
+        }
+    }
+    if !updated {
+        imgs.push(core.clone_local_image(img))
+    }
+    _ := core.save_images_index(root, &imgs) >>> (e) {
+        lk.release()
+        >> e
+    }
+    lk.release()
+    << 0
+}
+
+pub fn remove_local_image(root &string, ref_in &string) bool {
+    norm := normalize_image_tag(ref_in)
+    sub_lock := "images/index.lock"
+    lk := core.acquire_store_lock(core.path_join2(root, &sub_lock)) >>>
+    imgs := core.load_images_index(root)
+    $kept := []core.LocalImage{}
+    $removed := false
+    for i in 0:imgs.len {
+        im := &imgs[i]
+        if !removed && (im.repo_tag == norm || im.repo_tag == *ref_in || im.id == *ref_in || core.short_id(&im.id) == *ref_in) {
+            removed = true
+        } else {
+            kept.push(core.clone_local_image(im))
+        }
+    }
+    if removed {
+        _ := core.save_images_index(root, &kept) >>> (e) {
+            lk.release()
+            >> e
+        }
+    }
+    lk.release()
+    << removed
+}
+
+pub fn tag_local_image(root &string, src_ref &string, dst_ref &string) core.LocalImage {
+    $im := find_local_image(root, src_ref) >>>
+    im.repo_tag = normalize_image_tag(dst_ref)
+    _ := upsert_local_image(root, &im) >>>
+        << im
+}
+
+// ===== Docker/OCI Archive save & load =====
+
+pub fn image_save_tar(root &string, repo_tag &string, out_tar_path &string) int {
+    im := find_local_image(root, repo_tag) >>>
+    cfg_raw := store_get_blob(root, &im.config_digest) >>>
+    cfg_hex := core.strip_sha256_prefix(&im.config_digest)
+    cfg_name := cfg_hex + ".json"
+
+    $w := tar.new_writer()
+    _ := w.write_file(&cfg_name, &cfg_raw, 420) >>>
+    $layer_names := []string{}
+    for i in 0:im.layers.len {
+        l_raw := store_get_blob(root, &im.layers[i]) >>>
+        l_uncomp := decompress_layer_auto(&l_raw) >>>
+        l_hex := core.strip_sha256_prefix(&im.layers[i])
+        lname := l_hex + "/layer.tar"
+        _ := w.write_file(&lname, &l_uncomp, 420) >>>
+        layer_names.push(lname)
+    }
+    $mb := "[{\"Config\":" + json.quote(&cfg_name) + ",\"RepoTags\":[" + json.quote(&im.repo_tag) + "],\"Layers\":["
+    for i in 0:layer_names.len {
+        if i > 0 { mb = mb + "," }
+        mb = mb + json.quote(&layer_names[i])
+    }
+    mb = mb + "]}]"
+    mf_name := "manifest.json"
+    _ := w.write_file(&mf_name, &mb, 420) >>>
+    _ := w.close() >>>
+    out_bytes := w.bytes()
+    out_len := out_bytes.len
+    _ := os.write(out_tar_path + "", out_bytes) >>>
+    << out_len
+}
+
+pub fn parse_image_config_json(raw &string) core.ImageConfig {
+    $cfg := core.empty_image_config()
+    d := json.parse(raw)
+    if !d.ok() { << cfg }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) { << cfg }
+    os_n := d.get(rt, "os")
+    if os_n >= 0 && d.is_string(os_n) { cfg.os_name = d.as_string(os_n) }
+    ar_n := d.get(rt, "architecture")
+    if ar_n >= 0 && d.is_string(ar_n) { cfg.arch = d.as_string(ar_n) }
+    cr_n := d.get(rt, "created")
+    if cr_n >= 0 && d.is_string(cr_n) { cfg.created = d.as_string(cr_n) }
+    cn := d.get(rt, "config")
+    if cn >= 0 && d.is_dict(cn) {
+        ep := d.get(cn, "Entrypoint")
+        if ep >= 0 && d.is_list(ep) {
+            cfg.entrypoint = []string{}
+            for i in 0:d.count(ep) {
+                it := d.at(ep, i)
+                if d.is_string(it) { cfg.entrypoint.push(d.as_string(it)) }
+            }
+        }
+        cm := d.get(cn, "Cmd")
+        if cm >= 0 && d.is_list(cm) {
+            cfg.cmd = []string{}
+            for i in 0:d.count(cm) {
+                it := d.at(cm, i)
+                if d.is_string(it) { cfg.cmd.push(d.as_string(it)) }
+            }
+        }
+        ev := d.get(cn, "Env")
+        if ev >= 0 && d.is_list(ev) {
+            cfg.env = []string{}
+            for i in 0:d.count(ev) {
+                it := d.at(ev, i)
+                if d.is_string(it) { cfg.env.push(d.as_string(it)) }
+            }
+        }
+        wd := d.get(cn, "WorkingDir")
+        if wd >= 0 && d.is_string(wd) {
+            s := d.as_string(wd)
+            if s.len > 0 { cfg.workdir = s }
+        }
+        us := d.get(cn, "User")
+        if us >= 0 && d.is_string(us) { cfg.user = d.as_string(us) }
+        ex := d.get(cn, "ExposedPorts")
+        if ex >= 0 && d.is_dict(ex) {
+            ks := d.dict_keys(ex)
+            cfg.exposed_ports = ks
+        }
+        lb := d.get(cn, "Labels")
+        if lb >= 0 && d.is_dict(lb) {
+            ks := d.dict_keys(lb)
+            for i in 0:ks.len {
+                vn := d.get(lb, ks[i] + "")
+                if vn >= 0 && d.is_string(vn) {
+                    cfg.labels.push(core.KeyVal{key: ks[i] + "", val: d.as_string(vn)})
+                }
+            }
+        }
+    }
+    rn := d.get(rt, "rootfs")
+    if rn >= 0 && d.is_dict(rn) {
+        dn := d.get(rn, "diff_ids")
+        if dn >= 0 && d.is_list(dn) {
+            cfg.diff_ids = []string{}
+            for i in 0:d.count(dn) {
+                it := d.at(dn, i)
+                if d.is_string(it) { cfg.diff_ids.push(d.as_string(it)) }
+            }
+        }
+    }
+    << cfg
+}
+
+pub fn encode_image_config_json(cfg &core.ImageConfig) string {
+    $s := "{\"architecture\":" + json.quote(&cfg.arch) +
+          ",\"os\":" + json.quote(&cfg.os_name)
+    if cfg.created.len > 0 {
+        s = s + ",\"created\":" + json.quote(&cfg.created)
+    }
+    s = s + ",\"config\":{"
+    s = s + "\"WorkingDir\":" + json.quote(&cfg.workdir)
+    if cfg.user.len > 0 {
+        s = s + ",\"User\":" + json.quote(&cfg.user)
+    }
+    s = s + ",\"Env\":["
+    for i in 0:cfg.env.len {
+        if i > 0 { s = s + "," }
+        s = s + json.quote(&cfg.env[i])
+    }
+    s = s + "]"
+    if cfg.entrypoint.len > 0 {
+        s = s + ",\"Entrypoint\":["
+        for i in 0:cfg.entrypoint.len {
+            if i > 0 { s = s + "," }
+            s = s + json.quote(&cfg.entrypoint[i])
+        }
+        s = s + "]"
+    }
+    if cfg.cmd.len > 0 {
+        s = s + ",\"Cmd\":["
+        for i in 0:cfg.cmd.len {
+            if i > 0 { s = s + "," }
+            s = s + json.quote(&cfg.cmd[i])
+        }
+        s = s + "]"
+    }
+    if cfg.exposed_ports.len > 0 {
+        s = s + ",\"ExposedPorts\":{"
+        for i in 0:cfg.exposed_ports.len {
+            if i > 0 { s = s + "," }
+            s = s + json.quote(&cfg.exposed_ports[i]) + ":{}"
+        }
+        s = s + "}"
+    }
+    s = s + "},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":["
+    for i in 0:cfg.diff_ids.len {
+        if i > 0 { s = s + "," }
+        s = s + json.quote(&cfg.diff_ids[i])
+    }
+    s = s + "]}}"
+    << s
+}
+
+pub fn encode_oci_manifest_json(config_digest &string, config_size int, layer_digests &[]string, layer_sizes &[]int) string {
+    $s := "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," +
+          "\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":" +
+          json.quote(config_digest) + ",\"size\":" + strconv.itoa(config_size) + "},\"layers\":["
+    for i in 0:layer_digests.len {
+        if i > 0 { s = s + "," }
+        $sz := 0
+        if i < layer_sizes.len { sz = layer_sizes[i] }
+        s = s + "{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":" +
+            json.quote(&layer_digests[i]) + ",\"size\":" + strconv.itoa(sz) + "}"
+    }
+    s = s + "]}"
+    << s
+}
+
+pub fn image_load_tar(root &string, in_tar_path &string) string {
+    raw := os.read(in_tar_path + "") >>>
+    tar_data := decompress_layer_auto(&raw) >>>
+    $r := tar.new_reader(&tar_data)
+    $names := []string{}
+    $bodies := []string{}
+    while true {
+        $f := r.next() >>> (e) {
+            msg := e.msg()
+            if msg == "EOF" || strings.contains(&msg, "EOF") { <- }
+            >> e
+        }
+        if f.name.len == 0 { <- }
+        clean := try_sanitize_tar_path(&f.name)
+        if clean.len > 0 && (f.typeflag == tar.TYPE_REG || f.typeflag == 0) {
+            names.push(clean)
+            bodies.push(f.body + "")
+        }
+    }
+    $mf_json := ""
+    for i in 0:names.len {
+        if names[i] == "manifest.json" {
+            mf_json = bodies[i] + ""
+            <-
+        }
+    }
+    if mf_json.len == 0 {
+        >> errors.new("archive missing manifest.json")
+    }
+    doc := json.parse(&mf_json)
+    if !doc.ok() || !doc.is_list(doc.root()) || doc.count(doc.root()) == 0 {
+        >> errors.new("invalid manifest.json in tar")
+    }
+    e0 := doc.at(doc.root(), 0)
+    cfg_n := doc.get(e0, "Config")
+    if cfg_n < 0 { >> errors.new("manifest.json missing Config") }
+    cfg_name := doc.as_string(cfg_n)
+    $repo_tag := "loaded:latest"
+    rt_n := doc.get(e0, "RepoTags")
+    if rt_n >= 0 && doc.is_list(rt_n) && doc.count(rt_n) > 0 {
+        repo_tag = doc.as_string(doc.at(rt_n, 0))
+    }
+    $cfg_raw := ""
+    for i in 0:names.len {
+        if names[i] == cfg_name {
+            cfg_raw = bodies[i] + ""
+            <-
+        }
+    }
+    if cfg_raw.len == 0 { >> errors.new("archive missing config blob: " + cfg_name) }
+    empty_exp := ""
+    cfg_digest := store_put_blob(root, &cfg_raw, &empty_exp) >>>
+    img_cfg := parse_image_config_json(&cfg_raw)
+
+    layers_n := doc.get(e0, "Layers")
+    if layers_n < 0 || !doc.is_list(layers_n) { >> errors.new("manifest.json missing Layers") }
+    $layer_digests := []string{}
+    $layer_sizes := []int{}
+    $chain_ids := []string{}
+    $prev_chain := ""
+    $total_sz := 0
+    for i in 0:doc.count(layers_n) {
+        lname := doc.as_string(doc.at(layers_n, i))
+        $lraw := ""
+        for k in 0:names.len {
+            if names[k] == lname {
+                lraw = bodies[k] + ""
+                <-
+            }
+        }
+        if lraw.len == 0 { >> errors.new("archive missing layer: " + lname) }
+        uncomp := decompress_layer_auto(&lraw) >>>
+        diff_id := "sha256:" + sha256.sum256(uncomp + "")
+        $gz_blob := lraw + ""
+        if !(lraw.len >= 2 && (lraw[0] & 255) == 0x1f && (lraw[1] & 255) == 0x8b) {
+            gz_blob = gzip.compress(&uncomp) >>>
+        }
+        ldig := store_put_blob(root, &gz_blob, &empty_exp) >>>
+        layer_digests.push(ldig)
+        layer_sizes.push(gz_blob.len)
+        total_sz += gz_blob.len
+        cid := compute_chain_id(&prev_chain, &diff_id)
+        chain_ids.push(strings.clone(&cid))
+        prev_chain = cid
+    }
+    mf_raw := encode_oci_manifest_json(&cfg_digest, cfg_raw.len, &layer_digests, &layer_sizes)
+    mf_digest := store_put_blob(root, &mf_raw, &empty_exp) >>>
+
+    $im := core.empty_local_image()
+    im.id = core.short_id(&cfg_digest)
+    im.repo_tag = normalize_image_tag(&repo_tag)
+    im.digest = mf_digest
+    im.config_digest = cfg_digest
+    im.os_name = img_cfg.os_name + ""
+    im.arch = img_cfg.arch + ""
+    im.size = total_sz
+    im.layers = layer_digests
+    im.chain_ids = chain_ids
+    im.created = time.now_time().format_rfc3339()
+    im.config = img_cfg
+    _ := upsert_local_image(root, &im) >>>
+        << im.repo_tag
+}
+
+pub fn try_find_local_image(root &string, ref_in &string) core.LocalImage {
+    << find_local_image(root, ref_in) >>> (e) {
+        _ := e.msg()
+        << core.empty_local_image()
+    }
+}
+
+pub fn try_remove_local_image(root &string, iref &string) bool {
+    << remove_local_image(root, iref) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+}

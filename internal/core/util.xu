@@ -1,0 +1,315 @@
+@internal/core
+
+#ffi
+#net
+#net/http
+#os
+#path/filepath
+#strconv
+#strings
+
+pub fn empty_stat_info() os.StatInfo {
+    << os.StatInfo{
+        size: 0,
+        is_dir: false,
+        mode: 0,
+        mod_time_ns: 0,
+        atime_ns: 0,
+        ino: 0,
+        uid: 0,
+        gid: 0,
+        nlink: 0
+    }
+}
+
+pub fn try_read_str(path &string) string {
+    << os.read(path + "") >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn try_write_str(path &string, data &string) int {
+    << os.write(path + "", data + "") >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_mkdir_all(path &string) int {
+    << os.mkdir_all(path + "") >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_remove(path &string) int {
+    << os.remove(path + "") >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_remove_all(path &string) int {
+    << os.remove_all(path + "") >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_lstat(path &string) os.StatInfo {
+    << os.lstat(path + "") >>> (e) {
+        _ := e.msg()
+        << empty_stat_info()
+    }
+}
+
+pub fn try_readlink(path &string) string {
+    if const @target_os == "windows" {
+        _ := path
+        << ""
+    }
+    << os.readlink(path + "") >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn try_stat_ex(path &string) os.StatInfo {
+    << os.stat_ex(path + "") >>> (e) {
+        _ := e.msg()
+        << empty_stat_info()
+    }
+}
+
+pub fn try_entries(path &string) []os.DirEntry {
+    << os.entries(path + "") >>> (e) {
+        _ := e.msg()
+        << []os.DirEntry{}
+    }
+}
+
+pub fn try_chmod(path &string, mode int) int {
+    if const @target_os == "windows" {
+        _ := path
+        _ := mode
+        << 0
+    }
+    << os.chmod(path + "", mode) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_atoi(s &string, def int) int {
+    t := strings.trim_space(s)
+    if t.len == 0 { << def }
+    << strconv.atoi(&t) >>> (e) {
+        _ := e.msg()
+        << def
+    }
+}
+
+pub fn try_net_close(fd int) {
+    _ := net.conn_close(fd) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_net_write(fd int, data &string) int {
+    << net.conn_write(fd, data) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_net_read(fd int, max_n int) string {
+    << net.conn_read(fd, max_n) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn try_net_accept(lfd int) int {
+    << net.accept(lfd) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_net_listen(addr &string) int {
+    << net.listen(addr + "") >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_net_dial_ns(addr &string, ns int) int {
+    << net.dial_ns(addr + "", ns) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_http_write(fd int, code int, ctype string, body &string) int {
+    << http.write(fd, code, ctype, body) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_file_size(path &string) int {
+    st := try_stat_ex(path)
+    if st.is_dir { << 0 }
+    << st.size
+}
+
+pub fn try_read_file_chunk(f &os.File, max_n int) string {
+    << f.read(max_n) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn try_abs_path(p &string) string {
+    << filepath.abs(p) >>> (e) {
+        _ := e.msg()
+        << p + ""
+    }
+}
+
+pub fn try_format_hex32(n int) string {
+    << strconv.format_int(n & 0xffffffff, 16) >>> (e) {
+        _ := e.msg()
+        << "0"
+    }
+}
+
+pub fn try_kill_pid(pid int, sig int) int {
+    << os.kill(pid, sig) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn is_pid_alive(pid int) bool {
+    if pid <= 0 { << false }
+    if const @target_os == "windows" {
+        << true
+    }
+    << try_kill_pid(pid, 0) == 0
+}
+
+pub fn pad_col(s string, width int) string {
+    $out := s + ""
+    while out.len < width {
+        out = out + " "
+    }
+    << out + "  "
+}
+
+extern "C" fn lx_setsid_c(fp c_ptr) c_int = dynamic
+
+pub fn detach_process_session() {
+    if const @target_os == "windows" {
+        <<
+    }
+    nm := "setsid"
+    $fn_ptr := ffi.null()
+    unsafe { fn_ptr = ffi.dlsym_default(&nm) }
+    if ffi.is_null(fn_ptr) { << }
+    unsafe {
+        _ := lx_setsid_c(fn_ptr)
+    }
+}
+
+pub fn try_close_file(f $&os.File) {
+    f.close() >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_file_descriptor(f &os.File) int {
+    << f.descriptor() >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_symlink(target string, linkpath string) int {
+    if const @target_os == "windows" {
+        _ := target
+        _ := linkpath
+        << -1
+    } else {
+        << os.symlink(target, linkpath) >>> (e) {
+            _ := e.msg()
+            << -1
+        }
+    }
+}
+
+pub fn try_hardlink(src string, dst string) bool {
+    _ := os.link(src, dst) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+pub fn wake_tcp_listener(addr &string) {
+    wfd := try_net_dial_ns(addr, 200 * 1000000)
+    if wfd >= 0 { try_net_close(wfd) }
+}
+
+// ===== M:N Coroutine Bidirectional TCP Stream Relay =====
+
+fn tcp_pipe_half(src_fd int, dst_fd int, done chan int) {
+    while true {
+        chunk := try_net_read(src_fd, 32768)
+        if chunk.len == 0 { <- }
+        nw := try_net_write(dst_fd, &chunk)
+        if nw <= 0 { <- }
+    }
+    done <- 1
+}
+
+pub fn tcp_bidirectional_relay(fd_a int, fd_b int) {
+    done := chan int{cap: 2}
+    xu.scope {
+        xu tcp_pipe_half(fd_a, fd_b, done)
+        xu tcp_pipe_half(fd_b, fd_a, done)
+    }
+    _ := <- done
+    _ := <- done
+    try_net_close(fd_a)
+    try_net_close(fd_b)
+}
+
+extern "C" fn lx_lchown_c(fp c_ptr, path c_ptr, uid u32, gid u32) c_int = dynamic
+
+pub fn linux_lchown_if_root(path &string, uid int, gid int) {
+    if const @target_os != "linux" {
+        _ := path
+        _ := uid
+        _ := gid
+        <<
+    }
+    if uid <= 0 && gid <= 0 { << }
+    if os.geteuid() != 0 { << }
+    nm := "lchown"
+    $fn_ptr := ffi.null()
+    unsafe { fn_ptr = ffi.dlsym_default(&nm) }
+    if ffi.is_null(fn_ptr) { << }
+    $u := uid
+    $g := gid
+    if u < 0 { u = 0 }
+    if g < 0 { g = 0 }
+    unsafe {
+        cp := ffi.cstring(path)
+        _ := lx_lchown_c(fn_ptr, cp, u32(u), u32(g))
+        ffi.free(cp)
+    }
+}

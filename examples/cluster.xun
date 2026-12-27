@@ -1,0 +1,57 @@
+namespace: default
+configs:
+  web-conf:
+    default.conf: |CONF-
+      server {
+        listen ${POD_IP}:8080;
+        server_name _;
+        root /usr/share/nginx/html;
+        location = /healthz {
+          add_header Content-Type text/plain;
+          return 200 "ok\n";
+        }
+        location / {
+          try_files $uri /index.html;
+        }
+      }
+    CONF
+    index.html: |HTML-
+      XuBox Pod ${POD_NAME} (${POD_IP}) on Node ${NODE_NAME}
+    HTML
+secrets:
+  web-secret:
+    CLUSTER_TOKEN_ID: xubox-pq-ready
+deployments:
+  web:
+    image: nginx:alpine-slim
+    replicas: !i 3
+    labels:
+      app: web
+    env_from:
+      - secret: web-secret
+    config_mounts:
+      - config: web-conf
+        key: default.conf
+        target: /etc/nginx/conf.d/default.conf
+      - config: web-conf
+        key: index.html
+        target: /usr/share/nginx/html/index.html
+    limits:
+      memory: !sz 128MiB
+      cpus: !f 0.5
+      pids: !i 128
+    probe:
+      type: http
+      path: /healthz
+      port: !i 8080
+      interval_sec: !i 5
+      timeout_ms: !i 1500
+      failures: !i 3
+services:
+  web-svc:
+    selector:
+      app: web
+    port: !i 18090
+    target_port: !i 8080
+    host_ip: 0.0.0.0
+    strategy: round-robin

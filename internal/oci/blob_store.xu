@@ -1,0 +1,72 @@
+@internal/oci
+
+#compress/gzip
+#compress/zstd
+#crypto/sha256
+#errors
+#internal/core
+#os
+#strconv
+#strings
+
+pub fn blob_path(root &string, digest &string) string {
+    hx := core.strip_sha256_prefix(digest)
+    sub := "blobs/sha256/" + hx
+    << core.path_join2(root, &sub)
+}
+
+pub fn store_has_blob(root &string, digest &string) bool {
+    p := blob_path(root, digest)
+    st := os.stat_ex(p) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << !st.is_dir
+}
+
+pub fn store_put_blob(root &string, data &string, expected_digest &string) string {
+    core.ensure_store_dirs(root) >>>
+    actual_hex := sha256.sum256(data + "")
+    actual_digest := "sha256:" + actual_hex
+    if expected_digest.len > 0 {
+        want := core.strip_sha256_prefix(expected_digest)
+        if strings.to_lower(&want) != actual_hex {
+            >> errors.new("blob sha256 mismatch: want=" + want + " got=" + actual_hex)
+        }
+    }
+    dst := blob_path(root, &actual_digest)
+    if store_has_blob(root, &actual_digest) {
+        << actual_digest
+    }
+    tmp := dst + ".tmp." + strconv.itoa(os.getpid()) + "." + core.random_hex_id(4)
+    _ := os.write(tmp + "", data + "") >>>
+    _ := os.rename(tmp + "", dst + "") >>> (e) {
+        _ := core.try_remove(&tmp)
+        >> e
+    }
+    << actual_digest
+}
+
+pub fn store_get_blob(root &string, digest &string) string {
+    p := blob_path(root, digest)
+    << os.read(p) >>>
+}
+
+pub fn store_get_blob_size(root &string, digest &string) int {
+    p := blob_path(root, digest)
+    st := os.stat_ex(p) >>> (e) {
+        _ := e.msg()
+        << 0
+    }
+    << st.size
+}
+
+pub fn decompress_layer_auto(raw &string) string {
+    if raw.len >= 2 && (raw[0] & 255) == 0x1f && (raw[1] & 255) == 0x8b {
+        << gzip.decompress(raw) >>>
+    }
+    if raw.len >= 4 && (raw[0] & 255) == 0x28 && (raw[1] & 255) == 0xb5 && (raw[2] & 255) == 0x2f && (raw[3] & 255) == 0xfd {
+        << zstd.decompress(raw) >>>
+    }
+    << raw + ""
+}

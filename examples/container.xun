@@ -1,0 +1,17 @@
+name: xubox-nginx
+image: nginx:alpine-slim
+hostname: nginx-web
+network: bridge
+restart: unless-stopped
+ports:
+  - "18080:80"
+env:
+  NGINX_ENTRYPOINT_QUIET_LOGS: "1"
+limits:
+  memory: !sz 128MiB
+  cpus: !f 1.0
+  pids: !i 128
+log_max_size: !sz 10MiB
+labels:
+  app: web
+  managed_by: xubox

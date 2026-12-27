@@ -1,0 +1,791 @@
+@internal/vmm
+
+#ffi
+#internal/core
+#net
+#strconv
+#strings
+#time
+
+// Pure-Xu VirtIO-Net + User-Mode L2/ARP/ICMP/UDP-DNS/TCP-NAT + hostfwd Engine
+pub const VMM_NET_GUEST_IP = 0x0a00020f // 10.0.2.15
+
+pub const VMM_NET_GW_IP = 0x0a000202    // 10.0.2.2
+
+pub const VMM_NET_DNS_IP = 0x0a000203   // 10.0.2.3
+
+const VMM_ETH_ARP = 0x0806
+
+const VMM_ETH_IPV4 = 0x0800
+
+const VMM_IP_ICMP = 1
+
+const VMM_IP_TCP = 6
+
+const VMM_IP_UDP = 17
+
+pub const VMM_TCP_FIN = 1
+
+pub const VMM_TCP_SYN = 2
+
+pub const VMM_TCP_RST = 4
+
+pub const VMM_TCP_PSH = 8
+
+pub const VMM_TCP_ACK = 16
+
+const VMM_FLOW_CONNECTING = 1
+
+const VMM_FLOW_SYN_SENT = 2
+
+const VMM_FLOW_SYN_RECV = 3
+
+const VMM_FLOW_ESTAB = 4
+
+const VMM_FLOW_CLOSED = 5
+
+pub fn new_virtio_net_dev(irq_intid int) VirtioMmioDev {
+    // MAC 52:54:00:12:34:56, VIRTIO_NET_F_MAC = bit 5
+    cfg := [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+    << new_virtio_mmio_dev(1, irq_intid, 32, 2, &cfg)
+}
+
+// Called ONLY on pinned vCPU thread (strictly non-blocking channel ops)
+pub fn vio_net_handle_tx(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_size int, tx_ch chan string) {
+    $did_work := false
+    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q1) {
+        ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q1)
+        if !ch.valid { <- }
+        did_work = true
+        raw := vio_read_chain_bytes(ram_hva, ram_base, ram_size, &ch.reads)
+        if raw.len > 12 {
+            frame := raw[12:raw.len]
+            select {
+                tx_ch <- frame { }
+                else { }
+            }
+        }
+        vio_vq_push_used(ram_hva, ram_base, ram_size, &d.q1, ch.head_idx, 0)
+    }
+    if did_work {
+        d.int_status = d.int_status | 1
+    }
+}
+
+// Called ONLY on pinned vCPU thread (strictly non-blocking channel ops)
+pub fn vio_net_drain_rx(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_size int, rx_ch chan string) bool {
+    $injected := false
+    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+        $got := false
+        $frame := ""
+        select {
+            f := <- rx_ch {
+                frame = f
+                got = true
+            }
+            else { }
+        }
+        if !got { <- }
+        ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q0)
+        if !ch.valid { <- }
+        // Prepend 12-byte virtio_net_hdr_v1 (num_buffers=1)
+        $pkt := ""
+        for _ in 0:10 { pkt.push_byte(0) }
+        pkt.push_byte(1)
+        pkt.push_byte(0)
+        pkt = pkt + frame
+        written := vio_write_chain_bytes(ram_hva, ram_base, ram_size, &ch.writes, &pkt)
+        vio_vq_push_used(ram_hva, ram_base, ram_size, &d.q0, ch.head_idx, written)
+        injected = true
+    }
+    if injected {
+        d.int_status = d.int_status | 1
+    }
+    << injected
+}
+
+// ===== Ethernet / ARP / IPv4 / ICMP / UDP / TCP Packet Builders =====
+
+fn vmm_inet_checksum(data &string, start int, length int) int {
+    $sum := 0
+    $i := start
+    end := start + length
+    while i + 1 < end {
+        sum += (((*data)[i] & 255) << 8) | ((*data)[i + 1] & 255)
+        i += 2
+    }
+    if i < end {
+        sum += ((*data)[i] & 255) << 8
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16)
+    }
+    << (sum ^ 0xffff) & 0xffff
+}
+
+fn vmm_ip4_str(ip int) string {
+    a := (ip >> 24) & 255
+    b := (ip >> 16) & 255
+    c := (ip >> 8) & 255
+    d := ip & 255
+    << strconv.itoa(a) + "." + strconv.itoa(b) + "." + strconv.itoa(c) + "." + strconv.itoa(d)
+}
+
+fn vmm_push_mac(out $&string, m &[]int) {
+    for i in 0:6 {
+        out.push_byte(m[i] & 255)
+    }
+}
+
+fn vmm_eth_wrap(dst_mac &[]int, src_mac &[]int, etype int, payload &string) string {
+    $out := ""
+    vmm_push_mac($&out, dst_mac)
+    vmm_push_mac($&out, src_mac)
+    vmm_push_u16_be($&out, etype)
+    << out + *payload
+}
+
+pub fn vmm_build_arp_reply(guest_mac &[]int, gw_mac &[]int, target_ip int, sender_ip int) string {
+    $p := ""
+    vmm_push_u16_be($&p, 1)      // HTYPE Ethernet
+    vmm_push_u16_be($&p, 0x0800) // PTYPE IPv4
+    p.push_byte(6)               // HLEN
+    p.push_byte(4)               // PLEN
+    vmm_push_u16_be($&p, 2)      // OPER Reply
+    vmm_push_mac($&p, gw_mac)
+    vmm_push_u32_be($&p, sender_ip)
+    vmm_push_mac($&p, guest_mac)
+    vmm_push_u32_be($&p, target_ip)
+    << vmm_eth_wrap(guest_mac, gw_mac, VMM_ETH_ARP, &p)
+}
+
+fn vmm_build_ipv4(dst_mac &[]int, gw_mac &[]int, src_ip int, dst_ip int, proto int, l4 &string) string {
+    tot := 20 + l4.len
+    $hdr := ""
+    hdr.push_byte(0x45)
+    hdr.push_byte(0)
+    vmm_push_u16_be($&hdr, tot)
+    vmm_push_u16_be($&hdr, 0)
+    vmm_push_u16_be($&hdr, 0x4000) // DF
+    hdr.push_byte(64)
+    hdr.push_byte(proto & 255)
+    vmm_push_u16_be($&hdr, 0)
+    vmm_push_u32_be($&hdr, src_ip)
+    vmm_push_u32_be($&hdr, dst_ip)
+    cs := vmm_inet_checksum(&hdr, 0, 20)
+    $hdr_ok := hdr[0:10]
+    vmm_push_u16_be($&hdr_ok, cs)
+    hdr_ok = hdr_ok + hdr[12:20]
+    pkt := hdr_ok + *l4
+    << vmm_eth_wrap(dst_mac, gw_mac, VMM_ETH_IPV4, &pkt)
+}
+
+pub fn vmm_build_icmp_reply(guest_mac &[]int, gw_mac &[]int, src_ip int, dst_ip int, icmp_req &string) string {
+    if icmp_req.len < 8 { << "" }
+    $rep := ""
+    rep.push_byte(0) // Echo Reply
+    rep.push_byte(0)
+    vmm_push_u16_be($&rep, 0)
+    rep = rep + (*icmp_req)[4:icmp_req.len]
+    cs := vmm_inet_checksum(&rep, 0, rep.len)
+    $rep_ok := rep[0:2]
+    vmm_push_u16_be($&rep_ok, cs)
+    rep_ok = rep_ok + rep[4:rep.len]
+    << vmm_build_ipv4(guest_mac, gw_mac, src_ip, dst_ip, VMM_IP_ICMP, &rep_ok)
+}
+
+fn vmm_build_udp_pkt(guest_mac &[]int, gw_mac &[]int, src_ip int, dst_ip int, src_port int, dst_port int, data &string) string {
+    $u := ""
+    vmm_push_u16_be($&u, src_port)
+    vmm_push_u16_be($&u, dst_port)
+    vmm_push_u16_be($&u, 8 + data.len)
+    vmm_push_u16_be($&u, 0) // checksum placeholder
+    u = u + *data
+    $cs := vmm_l4_checksum(src_ip, dst_ip, VMM_IP_UDP, &u)
+    if cs == 0 { cs = 0xffff }
+    $uok := u[0:6]
+    vmm_push_u16_be($&uok, cs)
+    uok = uok + u[8:u.len]
+    << vmm_build_ipv4(guest_mac, gw_mac, src_ip, dst_ip, VMM_IP_UDP, &uok)
+}
+
+fn vmm_l4_checksum(src_ip int, dst_ip int, proto int, l4 &string) int {
+    $pseudo := ""
+    vmm_push_u32_be($&pseudo, src_ip)
+    vmm_push_u32_be($&pseudo, dst_ip)
+    pseudo.push_byte(0)
+    pseudo.push_byte(proto & 255)
+    vmm_push_u16_be($&pseudo, l4.len)
+    full := pseudo + *l4
+    << vmm_inet_checksum(&full, 0, full.len)
+}
+
+pub fn vmm_build_tcp_pkt(
+    guest_mac &[]int,
+    gw_mac &[]int,
+    src_ip int,
+    dst_ip int,
+    src_port int,
+    dst_port int,
+    seq int,
+    ack int,
+    flags int,
+    payload &string
+) string {
+    $opt := ""
+    if (flags & VMM_TCP_SYN) != 0 {
+        // MSS = 1400
+        opt.push_byte(2)
+        opt.push_byte(4)
+        vmm_push_u16_be($&opt, 1400)
+    }
+    hlen := 20 + opt.len
+    $t := ""
+    vmm_push_u16_be($&t, src_port)
+    vmm_push_u16_be($&t, dst_port)
+    vmm_push_u32_be($&t, seq & 0xffffffff)
+    vmm_push_u32_be($&t, ack & 0xffffffff)
+    t.push_byte((hlen / 4) << 4)
+    t.push_byte(flags & 255)
+    vmm_push_u16_be($&t, 65535) // window
+    vmm_push_u16_be($&t, 0)     // checksum placeholder
+    vmm_push_u16_be($&t, 0)     // urgent
+    t = t + opt + *payload
+    cs := vmm_l4_checksum(src_ip, dst_ip, VMM_IP_TCP, &t)
+    $tok := t[0:16]
+    vmm_push_u16_be($&tok, cs)
+    tok = tok + t[18:t.len]
+    << vmm_build_ipv4(guest_mac, gw_mac, src_ip, dst_ip, VMM_IP_TCP, &tok)
+}
+
+// ===== NAT Flow Table & Async Host Socket Workers =====
+
+struct NatEvent {
+    kind string // "TCP_ACCEPT", "TCP_CONN_OK", "TCP_CONN_ERR", "TCP_HOST_DATA", "TCP_HOST_EOF", "UDP_REPLY"
+    flow_id int
+    fd int
+    data string
+    src_ip int
+    src_port int
+    dst_ip int
+    dst_port int
+}
+
+struct NatTcpFlow {
+    id int
+    active bool
+    state int
+    host_fd int
+    guest_ip int
+    guest_port int
+    remote_ip int
+    remote_port int
+    snd_una int
+    snd_nxt int
+    rcv_nxt int
+    unacked string
+    last_tx_ms int
+    fin_from_host bool
+    fin_from_guest bool
+    read_inflight bool
+}
+
+fn nat_now_ms() int {
+    << time.now() / 1000000
+}
+
+fn nat_u32_sub(a int, b int) int {
+    << ((a - b) & 0xffffffff)
+}
+
+fn nat_u32_le(a int, b int) bool {
+    diff := (b - a) & 0xffffffff
+    << diff < 0x80000000
+}
+
+fn nat_load_host_dns() string {
+    rp := "/etc/resolv.conf"
+    raw := core.try_read_str(&rp)
+    lines := strings.split(&raw, "\n")
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if strings.has_prefix(&ln, "nameserver ") {
+            ns := strings.trim_space(&ln[11:ln.len])
+            if ns.len > 0 && !strings.contains(&ns, ":") && ns != "127.0.0.1" {
+                << ns
+            }
+        }
+    }
+    << "223.5.5.5"
+}
+
+fn nat_enqueue_rx(rx_ch chan string, frame string, wake_ch chan int) {
+    select {
+        rx_ch <- frame { }
+        else { }
+    }
+    select {
+        wake_ch <- 1 { }
+        else { }
+    }
+}
+
+fn nat_accept_worker(lfd int, ev_ch chan NatEvent, stop_ch chan int) {
+    while true {
+        $quit := false
+        select {
+            _ := <- stop_ch { quit = true }
+            else { }
+        }
+        if quit { <- }
+        cfd := core.try_net_accept(lfd)
+        $quit2 := false
+        select {
+            _ := <- stop_ch { quit2 = true }
+            else { }
+        }
+        if quit2 {
+            if cfd >= 0 { core.try_net_close(cfd) }
+            <-
+        }
+        if cfd < 0 {
+            time.sleep(10 * 1000000)
+            ->
+        }
+        ev_ch <- NatEvent{kind: "TCP_ACCEPT", flow_id: 0, fd: cfd, data: "", src_ip: 0, src_port: 0, dst_ip: 0, dst_port: 0}
+    }
+}
+
+fn nat_dial_worker(flow_id int, addr string, ev_ch chan NatEvent) {
+    fd := core.try_net_dial_ns(&addr, 10 * 1000000000)
+    if fd < 0 {
+        ev_ch <- NatEvent{kind: "TCP_CONN_ERR", flow_id: flow_id, fd: -1, data: "", src_ip: 0, src_port: 0, dst_ip: 0, dst_port: 0}
+        <<
+    }
+    ev_ch <- NatEvent{kind: "TCP_CONN_OK", flow_id: flow_id, fd: fd, data: "", src_ip: 0, src_port: 0, dst_ip: 0, dst_port: 0}
+}
+
+fn nat_host_read_once(flow_id int, fd int, ev_ch chan NatEvent) {
+    chunk := core.try_net_read(fd, 1360)
+    if chunk.len == 0 {
+        ev_ch <- NatEvent{kind: "TCP_HOST_EOF", flow_id: flow_id, fd: fd, data: "", src_ip: 0, src_port: 0, dst_ip: 0, dst_port: 0}
+        <<
+    }
+    ev_ch <- NatEvent{kind: "TCP_HOST_DATA", flow_id: flow_id, fd: fd, data: chunk, src_ip: 0, src_port: 0, dst_ip: 0, dst_port: 0}
+}
+
+fn try_pc_close(pc $&net.PacketConn) {
+    _ := pc.close() >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn nat_udp_query_once(ip_str &string, dst_port int, payload &string, timeout_ns int) string {
+    raw_ip := net.parse_ip(ip_str)
+    if raw_ip.len != 4 {
+        << ""
+    }
+    laddr := net.UDPAddr{ip: "", port: 0, zone: ""}
+    raddr := net.UDPAddr{ip: raw_ip, port: dst_port, zone: ""}
+    $pc := net.dial_udp("udp4", laddr, raddr) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+    _ := pc.set_deadline(time.now() + timeout_ns) >>> (e) {
+        _ := e.msg()
+        try_pc_close($&pc)
+        << ""
+    }
+    _ := pc.write(payload) >>> (e) {
+        _ := e.msg()
+        try_pc_close($&pc)
+        << ""
+    }
+    rep := pc.read(4096) >>> (e) {
+        _ := e.msg()
+        try_pc_close($&pc)
+        << ""
+    }
+    try_pc_close($&pc)
+    << rep
+}
+
+fn nat_udp_forward_worker(dst_ip_s string, dst_port int, payload string, src_ip int, src_port int, orig_dst_ip int, ev_ch chan NatEvent) {
+    $rep := nat_udp_query_once(&dst_ip_s, dst_port, &payload, 2 * 1000000000)
+    if rep.len == 0 && orig_dst_ip == VMM_NET_DNS_IP && dst_port == 53 && dst_ip_s != "223.5.5.5" {
+        fb_ip := "223.5.5.5"
+        rep = nat_udp_query_once(&fb_ip, dst_port, &payload, 2 * 1000000000)
+    }
+    if rep.len > 0 {
+        ev_ch <- NatEvent{
+            kind: "UDP_REPLY", flow_id: 0, fd: -1, data: rep,
+            src_ip: orig_dst_ip, src_port: dst_port, dst_ip: src_ip, dst_port: src_port
+        }
+    }
+}
+
+fn nat_find_flow_by_tuple(flows &[]NatTcpFlow, gport int, rip int, rport int) int {
+    for i in 0:flows.len {
+        f := &flows[i]
+        if f.active && f.guest_port == gport && f.remote_ip == rip && f.remote_port == rport {
+            << i
+        }
+    }
+    << -1
+}
+
+fn nat_find_flow_by_id(flows &[]NatTcpFlow, fid int) int {
+    for i in 0:flows.len {
+        if flows[i].active && flows[i].id == fid { << i }
+    }
+    << -1
+}
+
+fn nat_close_flow(f $&NatTcpFlow) {
+    if f.host_fd >= 0 {
+        core.try_net_close(f.host_fd)
+        f.host_fd = -1
+    }
+    f.active = false
+    f.state = VMM_FLOW_CLOSED
+    f.unacked = ""
+}
+
+fn nat_try_send_unacked(f $&NatTcpFlow, guest_mac &[]int, gw_mac &[]int, rx_ch chan string, wake_ch chan int, force_retrans bool) {
+    if !f.active { << }
+    if f.unacked.len == 0 {
+        if f.fin_from_host && f.state == VMM_FLOW_ESTAB {
+            empty_fin := ""
+            pkt := vmm_build_tcp_pkt(guest_mac, gw_mac, f.remote_ip, f.guest_ip, f.remote_port, f.guest_port, f.snd_nxt, f.rcv_nxt, VMM_TCP_FIN | VMM_TCP_ACK, &empty_fin)
+            f.snd_nxt = (f.snd_nxt + 1) & 0xffffffff
+            f.last_tx_ms = nat_now_ms()
+            nat_enqueue_rx(rx_ch, pkt, wake_ch)
+            f.fin_from_host = false
+        }
+        <<
+    }
+    if force_retrans {
+        $n := f.unacked.len
+        if n > 1360 { n = 1360 }
+        seg := f.unacked[0:n]
+        pkt := vmm_build_tcp_pkt(guest_mac, gw_mac, f.remote_ip, f.guest_ip, f.remote_port, f.guest_port, f.snd_una, f.rcv_nxt, VMM_TCP_PSH | VMM_TCP_ACK, &seg)
+        f.last_tx_ms = nat_now_ms()
+        nat_enqueue_rx(rx_ch, pkt, wake_ch)
+    }
+}
+
+pub fn run_vmm_nat_worker(
+    api_port int,
+    guest_api_port int,
+    tx_ch chan string,
+    rx_ch chan string,
+    wake_ch chan int,
+    stop_ch chan int
+) {
+    gw_mac := [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]
+    $guest_mac := [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+    host_dns := nat_load_host_dns()
+
+    ev_ch := chan NatEvent{cap: 512}
+    acc_stop := chan int{cap: 1}
+    $lfd := -1
+    listen_addr := "127.0.0.1:" + strconv.itoa(api_port)
+    $lst := net.listen_on("tcp", listen_addr + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    lfd = lst.detach_fd()
+    xu nat_accept_worker(lfd, ev_ch, acc_stop)
+
+    $flows := []NatTcpFlow{}
+    $next_fid := 1
+    $next_ephem := 41000
+    $last_tick := nat_now_ms()
+    empty := ""
+
+    while true {
+        $stopping := false
+        select {
+            _ := <- stop_ch { stopping = true }
+            else { }
+        }
+        if stopping { <- }
+
+        $did := false
+        // 1. Process guest TX Ethernet frames
+        for _ in 0:64 {
+            $got := false
+            $frame := ""
+            select {
+                f := <- tx_ch {
+                    frame = f
+                    got = true
+                }
+                else { }
+            }
+            if !got { <- }
+            did = true
+            if frame.len < 14 { -> }
+            for k in 0:6 { guest_mac[k] = frame[6 + k] & 255 }
+            etype := vmm_u16_be(&frame, 12)
+            if etype == VMM_ETH_ARP && frame.len >= 42 {
+                oper := vmm_u16_be(&frame, 20)
+                tpa := vmm_u32_be(&frame, 38)
+                spa := vmm_u32_be(&frame, 28)
+                if oper == 1 && (tpa == VMM_NET_GW_IP || tpa == VMM_NET_DNS_IP) {
+                    rep := vmm_build_arp_reply(&guest_mac, &gw_mac, spa, tpa)
+                    nat_enqueue_rx(rx_ch, rep, wake_ch)
+                }
+                ->
+            }
+            if etype != VMM_ETH_IPV4 || frame.len < 34 { -> }
+            ihl := (frame[14] & 15) * 4
+            if ihl < 20 || 14 + ihl > frame.len { -> }
+            tot_len := vmm_u16_be(&frame, 16)
+            $ip_end := 14 + tot_len
+            if ip_end > frame.len || ip_end < 14 + ihl { ip_end = frame.len }
+            proto := frame[23] & 255
+            src_ip := vmm_u32_be(&frame, 26)
+            dst_ip := vmm_u32_be(&frame, 30)
+            l4_off := 14 + ihl
+            if proto == VMM_IP_ICMP {
+                icmp_b := frame[l4_off:ip_end]
+                if icmp_b.len >= 8 && (icmp_b[0] & 255) == 8 {
+                    rep := vmm_build_icmp_reply(&guest_mac, &gw_mac, dst_ip, src_ip, &icmp_b)
+                    if rep.len > 0 { nat_enqueue_rx(rx_ch, rep, wake_ch) }
+                }
+            } else if proto == VMM_IP_UDP && ip_end - l4_off >= 8 {
+                sport := vmm_u16_be(&frame, l4_off)
+                dport := vmm_u16_be(&frame, l4_off + 2)
+                ulen := vmm_u16_be(&frame, l4_off + 4)
+                $pay_end := l4_off + ulen
+                if pay_end > ip_end { pay_end = ip_end }
+                if pay_end >= l4_off + 8 {
+                    upay := frame[(l4_off + 8):pay_end]
+                    $tgt_ip_s := vmm_ip4_str(dst_ip)
+                    if dst_ip == VMM_NET_DNS_IP { tgt_ip_s = host_dns + "" }
+                    else if dst_ip == VMM_NET_GW_IP { tgt_ip_s = "127.0.0.1" }
+                    xu nat_udp_forward_worker(tgt_ip_s, dport, upay, src_ip, sport, dst_ip, ev_ch)
+                }
+            } else if proto == VMM_IP_TCP && ip_end - l4_off >= 20 {
+                sport := vmm_u16_be(&frame, l4_off)
+                dport := vmm_u16_be(&frame, l4_off + 2)
+                seq := vmm_u32_be(&frame, l4_off + 4)
+                ack := vmm_u32_be(&frame, l4_off + 8)
+                doff := ((frame[l4_off + 12] & 255) >> 4) * 4
+                flags := frame[l4_off + 13] & 255
+                $pay_off := l4_off + doff
+                if pay_off > ip_end { pay_off = ip_end }
+                tpay := frame[pay_off:ip_end]
+
+                idx := nat_find_flow_by_tuple(&flows, sport, dst_ip, dport)
+                if (flags & VMM_TCP_RST) != 0 {
+                    if idx >= 0 { nat_close_flow($&flows[idx]) }
+                    ->
+                }
+                if (flags & VMM_TCP_SYN) != 0 && (flags & VMM_TCP_ACK) == 0 {
+                    if idx >= 0 { nat_close_flow($&flows[idx]) }
+                    fid := next_fid
+                    next_fid += 1
+                    $tgt_ip_s := vmm_ip4_str(dst_ip)
+                    if dst_ip == VMM_NET_GW_IP { tgt_ip_s = "127.0.0.1" }
+                    else if dst_ip == VMM_NET_DNS_IP { tgt_ip_s = host_dns + "" }
+                    target := tgt_ip_s + ":" + strconv.itoa(dport)
+                    flows.push(NatTcpFlow{
+                        id: fid, active: true, state: VMM_FLOW_CONNECTING, host_fd: -1,
+                        guest_ip: src_ip, guest_port: sport, remote_ip: dst_ip, remote_port: dport,
+                        snd_una: (1000000 + fid * 65537) & 0xffffffff,
+                        snd_nxt: (1000000 + fid * 65537) & 0xffffffff,
+                        rcv_nxt: (seq + 1) & 0xffffffff,
+                        unacked: "", last_tx_ms: nat_now_ms(),
+                        fin_from_host: false, fin_from_guest: false, read_inflight: false
+                    })
+                    xu nat_dial_worker(fid, target, ev_ch)
+                    ->
+                }
+                if idx < 0 { -> }
+                // Handle SYN+ACK from guest (inbound hostfwd handshake completion)
+                if flows[idx].state == VMM_FLOW_SYN_SENT && (flags & VMM_TCP_SYN) != 0 && (flags & VMM_TCP_ACK) != 0 {
+                    flows[idx].rcv_nxt = (seq + 1) & 0xffffffff
+                    flows[idx].snd_una = flows[idx].snd_nxt
+                    flows[idx].state = VMM_FLOW_ESTAB
+                    flows[idx].last_tx_ms = nat_now_ms()
+                    apkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, flows[idx].remote_ip, flows[idx].guest_ip, flows[idx].remote_port, flows[idx].guest_port, flows[idx].snd_nxt, flows[idx].rcv_nxt, VMM_TCP_ACK, &empty)
+                    nat_enqueue_rx(rx_ch, apkt, wake_ch)
+                    if flows[idx].host_fd >= 0 && !flows[idx].read_inflight {
+                        flows[idx].read_inflight = true
+                        xu nat_host_read_once(flows[idx].id, flows[idx].host_fd, ev_ch)
+                    }
+                    ->
+                }
+                // Advance unacked window on ACK (also handles ACK of SYN+ACK)
+                if (flags & VMM_TCP_ACK) != 0 {
+                    if flows[idx].unacked.len == 0 && (ack & 0xffffffff) == (flows[idx].snd_nxt & 0xffffffff) {
+                        flows[idx].snd_una = flows[idx].snd_nxt
+                    } else if flows[idx].unacked.len > 0 {
+                        acked_n := nat_u32_sub(ack, flows[idx].snd_una)
+                        if acked_n > 0 && acked_n <= flows[idx].unacked.len {
+                            flows[idx].snd_una = ack & 0xffffffff
+                            flows[idx].unacked = flows[idx].unacked[acked_n:flows[idx].unacked.len]
+                            flows[idx].last_tx_ms = nat_now_ms()
+                        }
+                    }
+                }
+                // Guest payload -> host socket
+                if tpay.len > 0 {
+                    if (seq & 0xffffffff) == (flows[idx].rcv_nxt & 0xffffffff) {
+                        if flows[idx].host_fd >= 0 {
+                            _ := core.try_net_write(flows[idx].host_fd, &tpay)
+                        }
+                        flows[idx].rcv_nxt = (flows[idx].rcv_nxt + tpay.len) & 0xffffffff
+                    }
+                    // Always send ACK (in-order ack or dup ack for retransmit)
+                    apkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, flows[idx].remote_ip, flows[idx].guest_ip, flows[idx].remote_port, flows[idx].guest_port, flows[idx].snd_nxt, flows[idx].rcv_nxt, VMM_TCP_ACK, &empty)
+                    nat_enqueue_rx(rx_ch, apkt, wake_ch)
+                }
+                // Guest FIN
+                if (flags & VMM_TCP_FIN) != 0 {
+                    if ((seq + tpay.len) & 0xffffffff) == (flows[idx].rcv_nxt & 0xffffffff) {
+                        flows[idx].rcv_nxt = (flows[idx].rcv_nxt + 1) & 0xffffffff
+                    }
+                    fpkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, flows[idx].remote_ip, flows[idx].guest_ip, flows[idx].remote_port, flows[idx].guest_port, flows[idx].snd_nxt, flows[idx].rcv_nxt, VMM_TCP_ACK, &empty)
+                    nat_enqueue_rx(rx_ch, fpkt, wake_ch)
+                    flows[idx].fin_from_guest = true
+                    if flows[idx].host_fd >= 0 {
+                        core.try_net_close(flows[idx].host_fd)
+                        flows[idx].host_fd = -1
+                    }
+                    if flows[idx].unacked.len == 0 {
+                        fp2 := vmm_build_tcp_pkt(&guest_mac, &gw_mac, flows[idx].remote_ip, flows[idx].guest_ip, flows[idx].remote_port, flows[idx].guest_port, flows[idx].snd_nxt, flows[idx].rcv_nxt, VMM_TCP_FIN | VMM_TCP_ACK, &empty)
+                        nat_enqueue_rx(rx_ch, fp2, wake_ch)
+                        nat_close_flow($&flows[idx])
+                    }
+                }
+                // Resume host reader if buffer has room
+                if flows[idx].active && flows[idx].state == VMM_FLOW_ESTAB && flows[idx].host_fd >= 0 && !flows[idx].read_inflight && flows[idx].unacked.len < 32768 {
+                    flows[idx].read_inflight = true
+                    xu nat_host_read_once(flows[idx].id, flows[idx].host_fd, ev_ch)
+                }
+            }
+        }
+
+        // 2. Process async host socket events
+        for _ in 0:64 {
+            $got := false
+            $ev := NatEvent{kind: "", flow_id: 0, fd: -1, data: "", src_ip: 0, src_port: 0, dst_ip: 0, dst_port: 0}
+            select {
+                e := <- ev_ch {
+                    ev = e
+                    got = true
+                }
+                else { }
+            }
+            if !got { <- }
+            did = true
+            if ev.kind == "TCP_ACCEPT" {
+                fid := next_fid
+                next_fid += 1
+                ep := next_ephem
+                next_ephem += 1
+                if next_ephem > 60000 { next_ephem = 41000 }
+                isn := (2000000 + fid * 65537) & 0xffffffff
+                flows.push(NatTcpFlow{
+                    id: fid, active: true, state: VMM_FLOW_SYN_SENT, host_fd: ev.fd,
+                    guest_ip: VMM_NET_GUEST_IP, guest_port: guest_api_port,
+                    remote_ip: VMM_NET_GW_IP, remote_port: ep,
+                    snd_una: isn, snd_nxt: (isn + 1) & 0xffffffff, rcv_nxt: 0,
+                    unacked: "", last_tx_ms: nat_now_ms(),
+                    fin_from_host: false, fin_from_guest: false, read_inflight: false
+                })
+                spkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, VMM_NET_GW_IP, VMM_NET_GUEST_IP, ep, guest_api_port, isn, 0, VMM_TCP_SYN, &empty)
+                nat_enqueue_rx(rx_ch, spkt, wake_ch)
+            } else if ev.kind == "TCP_CONN_OK" {
+                idx := nat_find_flow_by_id(&flows, ev.flow_id)
+                if idx < 0 { core.try_net_close(ev.fd) -> }
+                flows[idx].host_fd = ev.fd
+                flows[idx].state = VMM_FLOW_ESTAB
+                isn := flows[idx].snd_una
+                flows[idx].snd_nxt = (isn + 1) & 0xffffffff
+                flows[idx].snd_una = (isn + 1) & 0xffffffff
+                flows[idx].last_tx_ms = nat_now_ms()
+                spkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, flows[idx].remote_ip, flows[idx].guest_ip, flows[idx].remote_port, flows[idx].guest_port, isn, flows[idx].rcv_nxt, VMM_TCP_SYN | VMM_TCP_ACK, &empty)
+                nat_enqueue_rx(rx_ch, spkt, wake_ch)
+                flows[idx].read_inflight = true
+                xu nat_host_read_once(flows[idx].id, flows[idx].host_fd, ev_ch)
+            } else if ev.kind == "TCP_CONN_ERR" {
+                idx := nat_find_flow_by_id(&flows, ev.flow_id)
+                if idx >= 0 {
+                    rpkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, flows[idx].remote_ip, flows[idx].guest_ip, flows[idx].remote_port, flows[idx].guest_port, 0, flows[idx].rcv_nxt, VMM_TCP_RST | VMM_TCP_ACK, &empty)
+                    nat_enqueue_rx(rx_ch, rpkt, wake_ch)
+                    nat_close_flow($&flows[idx])
+                }
+            } else if ev.kind == "TCP_HOST_DATA" {
+                idx := nat_find_flow_by_id(&flows, ev.flow_id)
+                if idx < 0 { -> }
+                flows[idx].read_inflight = false
+                seq := flows[idx].snd_nxt
+                flows[idx].unacked = flows[idx].unacked + ev.data
+                flows[idx].snd_nxt = (seq + ev.data.len) & 0xffffffff
+                flows[idx].last_tx_ms = nat_now_ms()
+                dpkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, flows[idx].remote_ip, flows[idx].guest_ip, flows[idx].remote_port, flows[idx].guest_port, seq, flows[idx].rcv_nxt, VMM_TCP_PSH | VMM_TCP_ACK, &ev.data)
+                nat_enqueue_rx(rx_ch, dpkt, wake_ch)
+                if flows[idx].host_fd >= 0 && flows[idx].unacked.len < 32768 {
+                    flows[idx].read_inflight = true
+                    xu nat_host_read_once(flows[idx].id, flows[idx].host_fd, ev_ch)
+                }
+            } else if ev.kind == "TCP_HOST_EOF" {
+                idx := nat_find_flow_by_id(&flows, ev.flow_id)
+                if idx >= 0 {
+                    flows[idx].read_inflight = false
+                    if flows[idx].host_fd >= 0 {
+                        core.try_net_close(flows[idx].host_fd)
+                        flows[idx].host_fd = -1
+                    }
+                    flows[idx].fin_from_host = true
+                    nat_try_send_unacked($&flows[idx], &guest_mac, &gw_mac, rx_ch, wake_ch, false)
+                }
+            } else if ev.kind == "UDP_REPLY" {
+                upkt := vmm_build_udp_pkt(&guest_mac, &gw_mac, ev.src_ip, ev.dst_ip, ev.src_port, ev.dst_port, &ev.data)
+                nat_enqueue_rx(rx_ch, upkt, wake_ch)
+            }
+        }
+
+        // 3. Periodic 50ms retransmit check & flow table compaction
+        now_ms := nat_now_ms()
+        if now_ms - last_tick >= 50 {
+            last_tick = now_ms
+            for i in 0:flows.len {
+                if !flows[i].active { -> }
+                if flows[i].state == VMM_FLOW_SYN_SENT && now_ms - flows[i].last_tx_ms >= 300 {
+                    spkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, flows[i].remote_ip, flows[i].guest_ip, flows[i].remote_port, flows[i].guest_port, flows[i].snd_una, 0, VMM_TCP_SYN, &empty)
+                    flows[i].last_tx_ms = now_ms
+                    nat_enqueue_rx(rx_ch, spkt, wake_ch)
+                } else if flows[i].unacked.len > 0 && now_ms - flows[i].last_tx_ms >= 200 {
+                    nat_try_send_unacked($&flows[i], &guest_mac, &gw_mac, rx_ch, wake_ch, true)
+                }
+            }
+            if flows.len > 128 {
+                $alive := []NatTcpFlow{}
+                for i in 0:flows.len {
+                    if flows[i].active { alive.push(flows[i]) }
+                }
+                flows = alive
+            }
+        }
+
+        if !did {
+            time.sleep(1 * 1000000)
+        }
+    }
+
+    select { acc_stop <- 1 { } else { } }
+    if lfd >= 0 {
+        wfd := core.try_net_dial_ns(&listen_addr, 100 * 1000000)
+        if wfd >= 0 { core.try_net_close(wfd) }
+        core.try_net_close(lfd)
+    }
+    for i in 0:flows.len {
+        if flows[i].active { nat_close_flow($&flows[i]) }
+    }
+}

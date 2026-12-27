@@ -1,0 +1,98 @@
+@main
+
+#os
+#strconv
+#strings
+#sync/pool
+cli #internal/cli
+core #internal/core
+daemon #internal/daemon
+desktop #internal/desktop
+xrt #internal/runtime
+selftest #internal/selftest
+vmm #internal/vmm
+
+fn main() int {
+    args := os.args()
+
+    // Check internal single-threaded child roles BEFORE touching UI or threads
+    if args.len >= 2 && args[1] == "__shim" {
+        core.detach_process_session()
+        $root := core.default_root_dir()
+        $id := ""
+        $i := 2
+        while i < args.len {
+            if args[i] == "--root" { root = cli.cli_next(&args, $&i) }
+            else if args[i] == "--id" { id = cli.cli_next(&args, $&i) }
+            i += 1
+        }
+        if id.len == 0 { << 1 }
+        _ := xrt.linux_run_container_sync(&root, &id, true) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        << 0
+    }
+    if args.len >= 2 && args[1] == "__vmm" {
+        core.detach_process_session()
+        << vmm.run_vmm_daemon(&args)
+    }
+    _ := pool.set_max_procs(8)
+    if args.len >= 2 && args[1] == "__proxy" {
+        core.detach_process_session()
+        $hip := "0.0.0.0"
+        $hp := 0
+        $ap := core.XUBOX_DEFAULT_API_PORT
+        $tgt := ""
+        $pid_f := ""
+        $i := 2
+        while i < args.len {
+            if args[i] == "--host-ip" {
+                hip = cli.cli_next(&args, $&i)
+            } else if args[i] == "--host-port" {
+                hv := cli.cli_next(&args, $&i)
+                hp = core.try_atoi(&hv, 0)
+            } else if args[i] == "--api-port" {
+                av := cli.cli_next(&args, $&i)
+                ap = core.try_atoi(&av, core.XUBOX_DEFAULT_API_PORT)
+            } else if args[i] == "--target" {
+                tgt = cli.cli_next(&args, $&i)
+            } else if args[i] == "--pid-file" {
+                pid_f = cli.cli_next(&args, $&i)
+            }
+            i += 1
+        }
+        if hp <= 0 || tgt.len == 0 { << 1 }
+        _ := daemon.run_host_tunnel_proxy(hip, hp, ap, tgt, pid_f) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        << 0
+    }
+
+    if args.len < 2 || strings.has_prefix(&args[1], "-psn_") {
+        rc := desktop.cmd_desktop(&args, true)
+        if rc == -2 {
+            cli.print_help()
+            << 0
+        }
+        << rc
+    }
+
+    sub := args[1] + ""
+    if sub == "ui" || sub == "gui" || sub == "desktop" {
+        << desktop.cmd_desktop(&args, false)
+    }
+    if sub == "selftest" {
+        $with_vm := false
+        $dump_ui := ""
+        $i := 2
+        while i < args.len {
+            if args[i] == "--with-vm" { with_vm = true }
+            else if args[i] == "--dump-ui" { dump_ui = cli.cli_next(&args, $&i) }
+            i += 1
+        }
+        << selftest.run_selftest(with_vm, dump_ui)
+    }
+    << cli.run_cli(&args)
+}

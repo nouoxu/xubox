@@ -1,0 +1,94 @@
+@internal/runtime
+
+#internal/core
+#strconv
+#strings
+
+// ===== cgroups v2 Resource Control =====
+
+pub fn cgroup_dir_for(id &string) string {
+    << "/sys/fs/cgroup/xubox/" + *id
+}
+
+pub fn cgroup_apply(id &string, limits &core.ResourceLimits, pid int) int {
+    if const @target_os != "linux" {
+        _ := id
+        _ := limits
+        _ := pid
+        << 0
+    }
+    base := "/sys/fs/cgroup/xubox"
+    _ := core.try_mkdir_all(&base)
+    // Best-effort enable controllers
+    root_sc := "/sys/fs/cgroup/cgroup.subtree_control"
+    sc_val := "+cpu +memory +pids"
+    _ := core.try_write_str(&root_sc, &sc_val)
+    base_sc := base + "/cgroup.subtree_control"
+    _ := core.try_write_str(&base_sc, &sc_val)
+
+    cg := cgroup_dir_for(id)
+    _ := core.try_mkdir_all(&cg)
+    if limits.memory_bytes > 0 {
+        p_m := cg + "/memory.max"
+        v_m := strconv.itoa(limits.memory_bytes)
+        _ := core.try_write_str(&p_m, &v_m)
+    }
+    if limits.cpus_milli > 0 {
+        quota := limits.cpus_milli * 100
+        p_c := cg + "/cpu.max"
+        v_c := strconv.itoa(quota) + " 100000"
+        _ := core.try_write_str(&p_c, &v_c)
+    }
+    if limits.pids_limit > 0 {
+        p_p := cg + "/pids.max"
+        v_p := strconv.itoa(limits.pids_limit)
+        _ := core.try_write_str(&p_p, &v_p)
+    }
+    if pid > 0 {
+        p_pr := cg + "/cgroup.procs"
+        v_pr := strconv.itoa(pid)
+        _ := core.try_write_str(&p_pr, &v_pr)
+    }
+    << 0
+}
+
+pub fn cgroup_cleanup(id &string) {
+    if const @target_os != "linux" {
+        _ := id
+        <<
+    }
+    cg := cgroup_dir_for(id)
+    _ := core.try_remove(&cg)
+}
+
+pub fn cgroup_read_stats(id &string, name &string, limits &core.ResourceLimits) core.ContainerStats {
+    $st := core.ContainerStats{
+        id: *id + "",
+        name: *name + "",
+        cpu_usec: 0,
+        mem_current: 0,
+        mem_limit: limits.memory_bytes,
+        pids_current: 0,
+        pids_limit: limits.pids_limit
+    }
+    if const @target_os != "linux" { << st }
+    cg := cgroup_dir_for(id)
+    p_mc := cg + "/memory.current"
+    mc := core.try_read_str(&p_mc)
+    st.mem_current = core.try_atoi(&mc, 0)
+    p_pc := cg + "/pids.current"
+    pc := core.try_read_str(&p_pc)
+    st.pids_current = core.try_atoi(&pc, 0)
+    p_cs := cg + "/cpu.stat"
+    cs := core.try_read_str(&p_cs)
+    lines := strings.split(&cs, "\n")
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if strings.has_prefix(&ln, "usage_usec ") {
+            uv := ln[11:ln.len]
+            st.cpu_usec = core.try_atoi(&uv, 0)
+            <-
+        }
+    }
+    << st
+}

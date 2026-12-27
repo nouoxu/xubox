@@ -1,0 +1,1191 @@
+@internal/desktop
+
+#internal/core
+#strconv
+#ui
+#ui/widgets
+
+pub struct UiStrings {
+    pub lang_code string
+    pub win_title string
+    pub menu_file string
+    pub menu_refresh string
+    pub menu_quit string
+    pub menu_view string
+    pub menu_lang string
+    pub lang_auto_opt string
+
+    // Sidebar & Status Dock
+    pub nav_ctrs string
+    pub nav_imgs string
+    pub nav_net string
+    pub nav_cluster string
+    pub nav_cfg string
+    pub badge_online string
+    pub badge_offline string
+    pub badge_run_prefix string
+    pub badge_img_prefix string
+    pub btn_start string
+    pub btn_stop string
+    pub btn_refresh string
+
+    // Tab 0: Containers
+    pub hdr_ctrs string
+    pub ph_ctr_search string
+    pub btn_run_cfg string
+    pub btn_hide_create string
+    pub btn_show_create string
+    pub lbl_fld_img string
+    pub lbl_fld_name string
+    pub lbl_fld_ports string
+    pub mem_default string
+    pub lbl_fld_vol string
+    pub btn_browse_dir string
+    pub lbl_fld_cmd string
+    pub btn_run_ctr string
+    pub ctr_cols []string
+    pub tbl_ctr_empty string
+    pub tbl_ctr_no_match_1 string
+    pub tbl_ctr_no_match_2 string
+    pub ctr_detail_hint string
+    pub btn_logs string
+    pub btn_inspect string
+    pub ph_exec_cmd string
+    pub btn_exec string
+    pub btn_delete string
+    pub ctr_console_hint string
+
+    // Tab 1: Images
+    pub hdr_imgs string
+    pub ph_img_search string
+    pub lbl_fld_img_ref string
+    pub btn_pull string
+    pub btn_build string
+    pub btn_pq_sign string
+    pub btn_verify string
+    pub img_cols []string
+    pub img_signed string
+    pub img_unsigned string
+    pub tbl_img_empty string
+    pub tbl_img_no_match_1 string
+    pub tbl_img_no_match_2 string
+    pub img_detail_hint string
+    pub btn_rm_img string
+
+    // Tab 2: Networks & Compose
+    pub hdr_net string
+    pub lbl_fld_net_name string
+    pub btn_create_net string
+    pub lbl_fld_compose string
+    pub btn_browse_file string
+    pub btn_compose_up string
+    pub btn_compose_down string
+    pub net_cols []string
+    pub tbl_net_empty string
+    pub net_status_hint string
+
+    // Tab 3: Engine & Defaults
+    pub hdr_cfg string
+    pub btn_save_cfg string
+    pub btn_start_vm string
+    pub btn_stop_vm string
+    pub btn_prune string
+    pub sec_lang string
+    pub lbl_fld_lang string
+    pub sec_vm string
+    pub vm_info_prefix string
+    pub vm_info_suffix string
+    pub lbl_fld_root string
+    pub lbl_fld_port string
+    pub lbl_fld_cpus string
+    pub lbl_fld_mem string
+    pub sw_auto_vm string
+    pub sec_mirror string
+    pub lbl_fld_mirror string
+    pub lbl_fld_proxy string
+    pub sec_ctr_policy string
+    pub lbl_fld_cnet string
+    pub lbl_fld_chip string
+    pub lbl_fld_crestart string
+    pub lbl_fld_cmem string
+    pub lbl_fld_ccpus string
+    pub lbl_fld_clog string
+    pub lbl_fld_cdns string
+
+    // Tab 4: Cluster
+    pub hdr_clu string
+    pub role_standalone string
+    pub role_worker string
+    pub role_leader_prefix string
+    pub role_nodes_unit string
+    pub btn_reconcile string
+    pub btn_init_clu string
+    pub lbl_fld_manifest string
+    pub btn_apply string
+    pub btn_del_manifest string
+    pub clu_cols []string
+    pub tbl_clu_empty string
+    pub clu_detail_hint string
+    pub btn_scale_down string
+    pub btn_scale_up string
+    pub btn_describe string
+    pub btn_join_token string
+    pub clu_console_hint string
+    pub clu_standalone_hint string
+
+    // Footer & Modal
+    pub footer_ready string
+    pub footer_saved string
+    pub footer_lang_switched string
+    pub modal_del_title string
+    pub modal_del_body string
+    pub btn_cancel string
+    pub btn_confirm_del string
+
+    // Dynamic feedback messages
+    pub msg_vm_starting string
+    pub msg_vm_stopping string
+    pub msg_vm_stopped string
+    pub msg_vm_ready string
+    pub msg_vm_start_fail string
+    pub msg_pulling string
+    pub msg_pull_ok string
+    pub msg_pull_fail string
+    pub msg_running_ctr string
+    pub msg_run_fail string
+    pub msg_run_res string
+    pub msg_need_img string
+    pub msg_cfg_launch string
+    pub msg_cfg_missing_img string
+    pub msg_no_logs string
+    pub msg_logs_loaded string
+    pub msg_no_host_cfg string
+    pub msg_cfg_file_prefix string
+    pub msg_no_output string
+    pub msg_exec_done string
+    pub msg_ctr_deleted string
+    pub msg_img_selected string
+    pub msg_build_ok string
+    pub msg_build_fail string
+    pub msg_sign_ok string
+    pub msg_sign_fail string
+    pub msg_verify_ok string
+    pub msg_verify_fail string
+    pub msg_verify_res string
+    pub msg_net_created string
+    pub msg_compose_up string
+    pub msg_compose_up_fail string
+    pub msg_compose_down string
+    pub msg_prune_done string
+    pub msg_clu_applying string
+    pub msg_clu_applied string
+    pub msg_clu_apply_fail string
+    pub msg_clu_deleted string
+    pub msg_clu_reconciled string
+    pub msg_clu_inited string
+    pub msg_clu_join_cmd string
+    pub msg_clu_select_dep string
+    pub msg_clu_scaled string
+    pub msg_clu_lbl_prefix string
+    pub dlg_pick_vol string
+    pub dlg_pick_cfg string
+    pub dlg_pick_compose string
+    pub dlg_pick_manifest string
+}
+
+pub fn lang_code_for_index(idx int) string {
+    if idx == 1 { << "zh-CN" }
+    if idx == 2 { << "zh-TW" }
+    if idx == 3 { << "en-US" }
+    if idx == 4 { << "ja-JP" }
+    << "auto"
+}
+
+pub fn lang_index_for_code(code &string) int {
+    n := core.normalize_lang_setting(code)
+    if n == "zh-CN" { << 1 }
+    if n == "zh-TW" { << 2 }
+    if n == "en-US" { << 3 }
+    if n == "ja-JP" { << 4 }
+    << 0
+}
+
+pub fn ui_lang_options(auto_label &string) []string {
+    << [auto_label + "", "简体中文", "繁體中文", "English", "日本語"]
+}
+
+fn try_loc_set(loc $&widgets.Locale, key int, txt string) {
+    _ := loc.set_text(key, txt) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn widgets_locale_for(eff_lang &string) widgets.Locale {
+    if *eff_lang == "zh-CN" { << widgets.locale_zh_cn() }
+    if *eff_lang == "ja-JP" { << widgets.locale_ja_jp() }
+    if *eff_lang == "zh-TW" {
+        $loc := widgets.locale_zh_cn()
+        try_loc_set($&loc, widgets.TEXT_DATE_PLACEHOLDER, "選擇日期")
+        try_loc_set($&loc, widgets.TEXT_TODAY, "今天")
+        try_loc_set($&loc, widgets.TEXT_CLEAR, "清空")
+        try_loc_set($&loc, widgets.TEXT_NO_OPTIONS, "暫無選項")
+        try_loc_set($&loc, widgets.TEXT_NO_MATCHES, "無符合項目")
+        try_loc_set($&loc, widgets.TEXT_CHOOSE_OPTIONS, "請選擇")
+        try_loc_set($&loc, widgets.TEXT_SELECTED_COUNT, "已選 {count} 項")
+        try_loc_set($&loc, widgets.TEXT_SELECTED_ONE, "已選 {count} 項")
+        try_loc_set($&loc, widgets.TEXT_NO_RECORDS, "暫無資料")
+        try_loc_set($&loc, widgets.TEXT_TASK_WORKING, "處理中")
+        try_loc_set($&loc, widgets.TEXT_TASK_DONE, "已完成")
+        try_loc_set($&loc, widgets.TEXT_TASK_RETRY, "重試")
+        try_loc_set($&loc, widgets.TEXT_TASK_CANCELLING, "正在取消")
+        try_loc_set($&loc, widgets.TEXT_WEB_CONTENT, "網頁內容")
+        try_loc_set($&loc, widgets.TEXT_WEB_LOADING, "正在載入網頁…")
+        try_loc_set($&loc, widgets.TEXT_WEB_UNAVAILABLE, "網頁元件不可用")
+        try_loc_set($&loc, widgets.TEXT_WEB_FAILED, "無法載入網頁")
+        try_loc_set($&loc, widgets.TEXT_PAGE_SUMMARY, "共 {total} 筆，目前 {start}–{end}")
+        try_loc_set($&loc, widgets.TEXT_ITEMS_PER_PAGE, "每頁 {count} 筆")
+        << loc
+    }
+    << widgets.locale_en_us()
+}
+
+pub fn ui_strings_for(eff_lang &string) UiStrings {
+    if *eff_lang == "en-US" {
+        << UiStrings{
+            lang_code: "en-US",
+            win_title: "XuBox — Zero-GC Cross-Platform Container Engine",
+            menu_file: "File",
+            menu_refresh: "Refresh Status",
+            menu_quit: "Quit XuBox",
+            menu_view: "View",
+            menu_lang: "Language",
+            lang_auto_opt: "Follow System",
+            nav_ctrs: "Containers",
+            nav_imgs: "Images",
+            nav_net: "Networks",
+            nav_cluster: "Cluster",
+            nav_cfg: "Settings",
+            badge_online: "Online",
+            badge_offline: "Offline",
+            badge_run_prefix: "Run ",
+            badge_img_prefix: "Img ",
+            btn_start: "Start",
+            btn_stop: "Stop",
+            btn_refresh: "Refresh",
+            hdr_ctrs: "Containers",
+            ph_ctr_search: "Search name, image, port, or status...",
+            btn_run_cfg: "Run Config (.xun)",
+            btn_hide_create: "Hide Form",
+            btn_show_create: "New Container",
+            lbl_fld_img: "Image (e.g. nginx:alpine-slim)",
+            lbl_fld_name: "Name (optional)",
+            lbl_fld_ports: "Ports (e.g. 18080:80)",
+            mem_default: "Default Mem",
+            lbl_fld_vol: "Volume (host:container)",
+            btn_browse_dir: "Browse Dir",
+            lbl_fld_cmd: "Command (optional)",
+            btn_run_ctr: "Run",
+            ctr_cols: ["ID", "Name", "Image", "Status", "IP Address", "Ports", "Command"],
+            tbl_ctr_empty: "No containers yet. Create one above or launch from container.xun.",
+            tbl_ctr_no_match_1: "No containers match \"",
+            tbl_ctr_no_match_2: "\".",
+            ctr_detail_hint: "Select a container to start/stop, view logs, inspect config.xun, or exec.",
+            btn_logs: "Logs",
+            btn_inspect: "Config",
+            ph_exec_cmd: "Command inside container, e.g. nginx -v",
+            btn_exec: "Exec",
+            btn_delete: "Delete",
+            ctr_console_hint: "Select a container above to inspect live logs, host config.xun, or run commands.",
+            hdr_imgs: "Images",
+            ph_img_search: "Filter image tag, arch, or ID...",
+            lbl_fld_img_ref: "Image tag or build dir (Boxfile.xun / Dockerfile)",
+            btn_pull: "Pull",
+            btn_build: "Build",
+            btn_pq_sign: "PQ Sign",
+            btn_verify: "Verify",
+            img_cols: ["ID", "Repository:Tag", "Platform", "Size", "Layers", "Signature"],
+            img_signed: "PQ Signed",
+            img_unsigned: "Unsigned",
+            tbl_img_empty: "No local images yet. Enter a tag and click Pull.",
+            tbl_img_no_match_1: "No images match \"",
+            tbl_img_no_match_2: "\".",
+            img_detail_hint: "OCI v1.1 parallel pull with Ed25519 + ML-DSA-65 post-quantum signatures.",
+            btn_rm_img: "Remove Image",
+            hdr_net: "Networks & Compose",
+            lbl_fld_net_name: "New bridge network name",
+            btn_create_net: "Create Net",
+            lbl_fld_compose: "compose.xun or docker-compose.yml path",
+            btn_browse_file: "Browse File",
+            btn_compose_up: "Compose Up",
+            btn_compose_down: "Down",
+            net_cols: ["Name", "Driver", "Bridge", "Subnet", "Gateway"],
+            tbl_net_empty: "No networks yet. Create one above.",
+            net_status_hint: "Built-in container DNS and M:N coroutine TCP port forwarding.",
+            hdr_cfg: "Engine & Defaults",
+            btn_save_cfg: "Save Config",
+            btn_start_vm: "Start VM",
+            btn_stop_vm: "Stop VM",
+            btn_prune: "Prune Cache",
+            sec_lang: "Interface Language",
+            lbl_fld_lang: "Display Language (config.xun -> language)",
+            sec_vm: "Micro-VM & Storage Engine",
+            vm_info_prefix: "Backend: ",
+            vm_info_suffix: " · Pure-Xu Micro-VM (HVF/WHPX/KVM) · No QEMU · No 3rd-Party",
+            lbl_fld_root: "Data Root (XUBOX_ROOT)",
+            lbl_fld_port: "Engine API Port",
+            lbl_fld_cpus: "Micro-VM vCPU",
+            lbl_fld_mem: "Micro-VM Mem (MiB)",
+            sw_auto_vm: "Auto-start Linux micro-VM when running containers or pulling images",
+            sec_mirror: "Registry Mirrors & Proxy",
+            lbl_fld_mirror: "Registry Mirrors (comma-separated, saved to config.xun)",
+            lbl_fld_proxy: "HTTP/HTTPS Proxy (optional)",
+            sec_ctr_policy: "Container Defaults (config.xun -> containers)",
+            lbl_fld_cnet: "Default Network",
+            lbl_fld_chip: "Default Bind IP",
+            lbl_fld_crestart: "Restart Policy (unless-stopped)",
+            lbl_fld_cmem: "Default Memory (e.g. 256MiB)",
+            lbl_fld_ccpus: "Default CPU (e.g. 1.0)",
+            lbl_fld_clog: "Log Limit (e.g. 10MiB)",
+            lbl_fld_cdns: "Default DNS (comma-separated, empty = host)",
+            hdr_clu: "Cluster",
+            role_standalone: "Standalone",
+            role_worker: "Worker Node",
+            role_leader_prefix: "Leader · ",
+            role_nodes_unit: " Nodes",
+            btn_reconcile: "Reconcile",
+            btn_init_clu: "Init Cluster",
+            lbl_fld_manifest: "Cluster manifest path (e.g. examples/cluster.xun)",
+            btn_apply: "Apply",
+            btn_del_manifest: "Delete",
+            clu_cols: ["Kind", "Namespace", "Name", "Image / Role", "Ready", "Endpoints / Node URL"],
+            tbl_clu_empty: "No cluster resources. Click Apply to deploy examples/cluster.xun.",
+            clu_detail_hint: "Rolling updates, L4 round-robin LB, self-healing probes, multi-node join.",
+            btn_scale_down: "Scale -1",
+            btn_scale_up: "Scale +1",
+            btn_describe: "Describe",
+            btn_join_token: "Join Token",
+            clu_console_hint: "Pick or apply examples/cluster.xun to view Pod IPs, probes, Service endpoints, and join token.",
+            clu_standalone_hint: "Standalone control plane mode. Click Init Cluster to generate a Join Token for worker nodes.",
+            footer_ready: "Ready · Config: ",
+            footer_saved: "Config saved & synced: ",
+            footer_lang_switched: "Language switched & saved: ",
+            modal_del_title: "Confirm Delete",
+            modal_del_body: "Delete the selected item? This cannot be undone.",
+            btn_cancel: "Cancel",
+            btn_confirm_del: "Delete",
+            msg_vm_starting: "Starting Linux micro-VM engine...",
+            msg_vm_stopping: "Stopping micro-VM & persisting container configs...",
+            msg_vm_stopped: "Micro-VM stopped; configs persisted on host.",
+            msg_vm_ready: "Engine ready: ",
+            msg_vm_start_fail: "Engine start failed: ",
+            msg_pulling: "Pulling image ",
+            msg_pull_ok: "Pulled image: ",
+            msg_pull_fail: "Pull failed: ",
+            msg_running_ctr: "Starting container ",
+            msg_run_fail: "Run failed: ",
+            msg_run_res: "Run result: ",
+            msg_need_img: "Please enter an image name.",
+            msg_cfg_launch: "Launching from config: ",
+            msg_cfg_missing_img: "Config file missing image field.",
+            msg_no_logs: "(No log output yet)",
+            msg_logs_loaded: "Loaded logs for: ",
+            msg_no_host_cfg: "(Host config.xun not found yet; synced after micro-VM runs.)",
+            msg_cfg_file_prefix: "Config file: ",
+            msg_no_output: "(No output)",
+            msg_exec_done: "Executed: ",
+            msg_ctr_deleted: "Container removed.",
+            msg_img_selected: "Selected image: ",
+            msg_build_ok: "Build complete: ",
+            msg_build_fail: "Build failed: ",
+            msg_sign_ok: "Signed (Ed25519 + ML-DSA-65): ",
+            msg_sign_fail: "Sign failed: ",
+            msg_verify_ok: "Signature valid (Ed25519 + ML-DSA-65): ",
+            msg_verify_fail: "Verify failed: ",
+            msg_verify_res: "Verify result: ",
+            msg_net_created: "Created network: ",
+            msg_compose_up: "Compose stack starting.",
+            msg_compose_up_fail: "Compose up failed: ",
+            msg_compose_down: "Compose stack stopped & cleaned.",
+            msg_prune_done: "Build cache pruned.",
+            msg_clu_applying: "Applying cluster manifest: ",
+            msg_clu_applied: "Applied cluster manifest: ",
+            msg_clu_apply_fail: "Apply failed: ",
+            msg_clu_deleted: "Deleted manifest resources: ",
+            msg_clu_reconciled: "Cluster reconciliation completed.",
+            msg_clu_inited: "Leader cluster initialized",
+            msg_clu_join_cmd: "Join command:",
+            msg_clu_select_dep: "Select a Deployment row first.",
+            msg_clu_scaled: "Scaled ",
+            msg_clu_lbl_prefix: "Cluster: ",
+            dlg_pick_vol: "Select Host Folder to Mount",
+            dlg_pick_cfg: "Select container.xun Config File",
+            dlg_pick_compose: "Select compose.xun / compose.yml",
+            dlg_pick_manifest: "Select cluster.xun Manifest"
+        }
+    }
+    if *eff_lang == "ja-JP" {
+        << UiStrings{
+            lang_code: "ja-JP",
+            win_title: "XuBox — ゼロ GC クロスプラットフォーム・コンテナエンジン",
+            menu_file: "ファイル",
+            menu_refresh: "状態を更新",
+            menu_quit: "XuBox を終了",
+            menu_view: "表示",
+            menu_lang: "言語",
+            lang_auto_opt: "システムに従う",
+            nav_ctrs: "コンテナ",
+            nav_imgs: "イメージ",
+            nav_net: "ネットワーク",
+            nav_cluster: "クラスタ",
+            nav_cfg: "設定",
+            badge_online: "稼働中",
+            badge_offline: "停止中",
+            badge_run_prefix: "実行 ",
+            badge_img_prefix: "像 ",
+            btn_start: "起動",
+            btn_stop: "停止",
+            btn_refresh: "更新",
+            hdr_ctrs: "コンテナ管理",
+            ph_ctr_search: "名前・イメージ・ポート・状態で検索...",
+            btn_run_cfg: "設定から起動 (.xun)",
+            btn_hide_create: "作成を隠す",
+            btn_show_create: "新規作成",
+            lbl_fld_img: "イメージ (例 nginx:alpine-slim)",
+            lbl_fld_name: "名前 (任意)",
+            lbl_fld_ports: "ポート (例 18080:80)",
+            mem_default: "既定メモリ",
+            lbl_fld_vol: "マウント (ホスト:コンテナ)",
+            btn_browse_dir: "参照",
+            lbl_fld_cmd: "起動コマンド (任意)",
+            btn_run_ctr: "起動する",
+            ctr_cols: ["ID", "名前", "イメージ", "状態", "IP アドレス", "ポート", "コマンド"],
+            tbl_ctr_empty: "コンテナがありません。上から作成するか container.xun で起動できます。",
+            tbl_ctr_no_match_1: "「",
+            tbl_ctr_no_match_2: "」に一致するコンテナはありません。",
+            ctr_detail_hint: "コンテナを選択すると起動/停止・ログ・config.xun・コマンド実行が可能です。",
+            btn_logs: "ログ",
+            btn_inspect: "設定確認",
+            ph_exec_cmd: "コンテナ内コマンド 例: nginx -v",
+            btn_exec: "実行",
+            btn_delete: "削除",
+            ctr_console_hint: "上の表からコンテナを選ぶと、ログ・config.xun・実行結果が表示されます。",
+            hdr_imgs: "イメージ",
+            ph_img_search: "タグ・アーキ・ID で絞り込み...",
+            lbl_fld_img_ref: "イメージタグ / ビルドディレクトリ (Boxfile.xun)",
+            btn_pull: "取得",
+            btn_build: "ビルド",
+            btn_pq_sign: "PQ 署名",
+            btn_verify: "検証",
+            img_cols: ["ID", "リポジトリ:タグ", "基盤", "サイズ", "層数", "署名状態"],
+            img_signed: "PQ 署名済",
+            img_unsigned: "未署名",
+            tbl_img_empty: "ローカルイメージがありません。タグを入力して「取得」を押してください。",
+            tbl_img_no_match_1: "「",
+            tbl_img_no_match_2: "」に一致するイメージはありません。",
+            img_detail_hint: "OCI v1.1 並列取得と Ed25519 + ML-DSA-65 耐量子署名に対応。",
+            btn_rm_img: "イメージ削除",
+            hdr_net: "ネットワーク / Compose",
+            lbl_fld_net_name: "新規ブリッジネットワーク名",
+            btn_create_net: "作成",
+            lbl_fld_compose: "compose.xun / docker-compose.yml のパス",
+            btn_browse_file: "ファイル",
+            btn_compose_up: "一括起動",
+            btn_compose_down: "停止整理",
+            net_cols: ["名前", "ドライバ", "ブリッジ", "サブネット", "ゲートウェイ"],
+            tbl_net_empty: "ネットワークがありません。上から作成できます。",
+            net_status_hint: "内蔵コンテナ DNS と M:N コルーチン TCP ポート転送を搭載。",
+            hdr_cfg: "エンジン設定",
+            btn_save_cfg: "設定保存",
+            btn_start_vm: "VM 起動",
+            btn_stop_vm: "VM 停止",
+            btn_prune: "キャッシュ整理",
+            sec_lang: "表示言語",
+            lbl_fld_lang: "UI 言語 (config.xun -> language)",
+            sec_vm: "マイクロ VM・ストレージ",
+            vm_info_prefix: "バックエンド: ",
+            vm_info_suffix: " · 純 Xu マイクロ VM (HVF/WHPX/KVM) · QEMU 不要",
+            lbl_fld_root: "データ保存先 (XUBOX_ROOT)",
+            lbl_fld_port: "API ポート",
+            lbl_fld_cpus: "VM vCPU",
+            lbl_fld_mem: "VM メモリ (MiB)",
+            sw_auto_vm: "コンテナ実行・イメージ取得時に Linux マイクロ VM を自動起動",
+            sec_mirror: "レジストリミラー・プロキシ",
+            lbl_fld_mirror: "ミラー URL (カンマ区切り、config.xun に保存)",
+            lbl_fld_proxy: "HTTP/HTTPS プロキシ (任意)",
+            sec_ctr_policy: "コンテナ既定ポリシー (config.xun -> containers)",
+            lbl_fld_cnet: "既定ネットワーク",
+            lbl_fld_chip: "既定バインド IP",
+            lbl_fld_crestart: "再起動ポリシー (unless-stopped)",
+            lbl_fld_cmem: "既定メモリ (例 256MiB)",
+            lbl_fld_ccpus: "既定 CPU (例 1.0)",
+            lbl_fld_clog: "ログ上限 (例 10MiB)",
+            lbl_fld_cdns: "既定 DNS (カンマ区切り、空はホスト継承)",
+            hdr_clu: "クラスタ",
+            role_standalone: "単独制御",
+            role_worker: "Worker",
+            role_leader_prefix: "Leader · ",
+            role_nodes_unit: " 台",
+            btn_reconcile: "自己修復",
+            btn_init_clu: "クラスタ初期化",
+            lbl_fld_manifest: "クラスタマニフェスト (例 examples/cluster.xun)",
+            btn_apply: "適用 Apply",
+            btn_del_manifest: "リソース削除",
+            clu_cols: ["種別", "名前空間", "名前", "イメージ / 役割", "準備", "エンドポイント / 接続先"],
+            tbl_clu_empty: "リソースがありません。「適用 Apply」で examples/cluster.xun を展開できます。",
+            clu_detail_hint: "ローリング更新・L4 負荷分散・プローブ自己修復・マルチノード参加に対応。",
+            btn_scale_down: "縮小 -1",
+            btn_scale_up: "拡張 +1",
+            btn_describe: "詳細情報",
+            btn_join_token: "参加トークン",
+            clu_console_hint: "examples/cluster.xun を適用すると Pod IP・プローブ・LB エンドポイントが表示されます。",
+            clu_standalone_hint: "単独コントロールプレーンモードです。「クラスタ初期化」で Join Token を発行できます。",
+            footer_ready: "準備完了 · 設定: ",
+            footer_saved: "設定を保存・同期しました: ",
+            footer_lang_switched: "言語を切り替え保存しました: ",
+            modal_del_title: "削除の確認",
+            modal_del_body: "選択した項目を削除しますか？元に戻せません。",
+            btn_cancel: "キャンセル",
+            btn_confirm_del: "削除する",
+            msg_vm_starting: "Linux マイクロ VM を起動中...",
+            msg_vm_stopping: "マイクロ VM を停止し設定を保存中...",
+            msg_vm_stopped: "マイクロ VM を停止しました。",
+            msg_vm_ready: "エンジン準備完了: ",
+            msg_vm_start_fail: "エンジン起動失敗: ",
+            msg_pulling: "イメージ取得中: ",
+            msg_pull_ok: "取得完了: ",
+            msg_pull_fail: "取得失敗: ",
+            msg_running_ctr: "コンテナ起動中: ",
+            msg_run_fail: "起動失敗: ",
+            msg_run_res: "実行結果: ",
+            msg_need_img: "イメージ名を入力してください。",
+            msg_cfg_launch: "設定から起動中: ",
+            msg_cfg_missing_img: "設定に image 項目がありません。",
+            msg_no_logs: "(ログはまだありません)",
+            msg_logs_loaded: "ログを読み込みました: ",
+            msg_no_host_cfg: "(ホスト側 config.xun がまだありません)",
+            msg_cfg_file_prefix: "設定ファイル: ",
+            msg_no_output: "(出力なし)",
+            msg_exec_done: "実行完了: ",
+            msg_ctr_deleted: "コンテナを削除しました。",
+            msg_img_selected: "選択中のイメージ: ",
+            msg_build_ok: "ビルド完了: ",
+            msg_build_fail: "ビルド失敗: ",
+            msg_sign_ok: "耐量子署名完了: ",
+            msg_sign_fail: "署名失敗: ",
+            msg_verify_ok: "署名検証 OK: ",
+            msg_verify_fail: "検証失敗: ",
+            msg_verify_res: "検証結果: ",
+            msg_net_created: "ネットワーク作成: ",
+            msg_compose_up: "Compose を起動しました。",
+            msg_compose_up_fail: "Compose 起動失敗: ",
+            msg_compose_down: "Compose を停止しました。",
+            msg_prune_done: "ビルドキャッシュを整理しました。",
+            msg_clu_applying: "クラスタマニフェスト適用中: ",
+            msg_clu_applied: "クラスタマニフェスト適用完了: ",
+            msg_clu_apply_fail: "適用失敗: ",
+            msg_clu_deleted: "リソースを削除しました: ",
+            msg_clu_reconciled: "自己修復チェックが完了しました。",
+            msg_clu_inited: "Leader クラスタを初期化しました",
+            msg_clu_join_cmd: "参加コマンド:",
+            msg_clu_select_dep: "先に Deployment 行を選択してください。",
+            msg_clu_scaled: "スケール変更 ",
+            msg_clu_lbl_prefix: "クラスタ: ",
+            dlg_pick_vol: "マウントするフォルダを選択",
+            dlg_pick_cfg: "container.xun を選択",
+            dlg_pick_compose: "compose.xun / compose.yml を選択",
+            dlg_pick_manifest: "cluster.xun を選択"
+        }
+    }
+    if *eff_lang == "zh-TW" {
+        << UiStrings{
+            lang_code: "zh-TW",
+            win_title: "XuBox — 零 GC 跨平台容器引擎",
+            menu_file: "檔案",
+            menu_refresh: "重新整理狀態",
+            menu_quit: "結束 XuBox",
+            menu_view: "檢視",
+            menu_lang: "語言",
+            lang_auto_opt: "跟隨系統",
+            nav_ctrs: "容器管理",
+            nav_imgs: "映像倉庫",
+            nav_net: "網路與編排",
+            nav_cluster: "叢集編排",
+            nav_cfg: "引擎設定",
+            badge_online: "引擎在線",
+            badge_offline: "引擎離線",
+            badge_run_prefix: "執行 ",
+            badge_img_prefix: "映像 ",
+            btn_start: "啟動",
+            btn_stop: "停止",
+            btn_refresh: "重新整理",
+            hdr_ctrs: "容器管理",
+            ph_ctr_search: "搜尋容器名稱、映像、連接埠或狀態...",
+            btn_run_cfg: "從設定執行 (.xun)",
+            btn_hide_create: "收合新增",
+            btn_show_create: "新增容器",
+            lbl_fld_img: "映像 (如 nginx:alpine-slim)",
+            lbl_fld_name: "容器名稱 (可選)",
+            lbl_fld_ports: "連接埠 (如 18080:80)",
+            mem_default: "預設記憶體",
+            lbl_fld_vol: "掛載磁區 (主機:容器)",
+            btn_browse_dir: "選擇目錄",
+            lbl_fld_cmd: "啟動指令 (可選)",
+            btn_run_ctr: "執行容器",
+            ctr_cols: ["ID", "名稱", "映像", "狀態", "IP 位址", "連接埠對應", "啟動指令"],
+            tbl_ctr_empty: "尚無容器，可在上方快速建立或從 container.xun 啟動。",
+            tbl_ctr_no_match_1: "沒有符合「",
+            tbl_ctr_no_match_2: "」的容器。",
+            ctr_detail_hint: "選取容器後可執行啟停、檢視日誌、檢視 config.xun 或執行容器內指令。",
+            btn_logs: "日誌",
+            btn_inspect: "設定檔",
+            ph_exec_cmd: "輸入容器內指令，如 nginx -v",
+            btn_exec: "執行",
+            btn_delete: "刪除",
+            ctr_console_hint: "點擊上方表格選取容器，即可檢視即時日誌、主機 config.xun 或執行指令。",
+            hdr_imgs: "映像倉庫",
+            ph_img_search: "篩選映像標籤、架構或 ID...",
+            lbl_fld_img_ref: "映像標籤或建置目錄 (Boxfile.xun / Dockerfile)",
+            btn_pull: "拉取",
+            btn_build: "建置",
+            btn_pq_sign: "PQ 簽章",
+            btn_verify: "驗章",
+            img_cols: ["ID", "映像標籤", "平台", "大小", "層數", "簽章狀態"],
+            img_signed: "PQ 已簽章",
+            img_unsigned: "未簽章",
+            tbl_img_empty: "尚無本機映像，可輸入標籤並點擊「拉取」。",
+            tbl_img_no_match_1: "沒有符合「",
+            tbl_img_no_match_2: "」的映像。",
+            img_detail_hint: "支援 OCI v1.1 並行拉取與 Ed25519 + ML-DSA-65 後量子混合簽章。",
+            btn_rm_img: "刪除映像",
+            hdr_net: "網路與 Compose 編排",
+            lbl_fld_net_name: "新建橋接網路名稱",
+            btn_create_net: "建立網路",
+            lbl_fld_compose: "compose.xun 或 docker-compose.yml 路徑",
+            btn_browse_file: "選擇檔案",
+            btn_compose_up: "啟動編排",
+            btn_compose_down: "停止清理",
+            net_cols: ["名稱", "驅動", "橋接", "子網路", "閘道"],
+            tbl_net_empty: "尚無網路，可點擊上方建立。",
+            net_status_hint: "內建容器名稱 DNS 解析與 M:N 協程 TCP 連接埠轉發。",
+            hdr_cfg: "引擎與預設設定",
+            btn_save_cfg: "儲存設定",
+            btn_start_vm: "啟動 VM",
+            btn_stop_vm: "停止 VM",
+            btn_prune: "清理快取",
+            sec_lang: "介面語言",
+            lbl_fld_lang: "顯示語言 (config.xun -> language)",
+            sec_vm: "微虛擬機與儲存引擎",
+            vm_info_prefix: "後端: ",
+            vm_info_suffix: " · 自研純 Xu 微虛擬機 (HVF / WHPX / KVM) · 零 QEMU",
+            lbl_fld_root: "資料儲存根目錄 (XUBOX_ROOT)",
+            lbl_fld_port: "引擎 API 連接埠",
+            lbl_fld_cpus: "微虛擬機 vCPU",
+            lbl_fld_mem: "微虛擬機記憶體 (MiB)",
+            sw_auto_vm: "執行容器或拉取映像時自動啟動 Linux 微虛擬機",
+            sec_mirror: "映像加速與網路代理",
+            lbl_fld_mirror: "映像加速網址 (逗號分隔，儲存至 config.xun)",
+            lbl_fld_proxy: "HTTP/HTTPS 代理 (可選)",
+            sec_ctr_policy: "容器管理預設策略 (config.xun -> containers)",
+            lbl_fld_cnet: "預設容器網路",
+            lbl_fld_chip: "預設綁定 IP",
+            lbl_fld_crestart: "預設重啟策略 (如 unless-stopped)",
+            lbl_fld_cmem: "預設容器記憶體 (如 256MiB)",
+            lbl_fld_ccpus: "預設容器 CPU (如 1.0)",
+            lbl_fld_clog: "容器日誌上限 (如 10MiB)",
+            lbl_fld_cdns: "預設 DNS (逗號分隔，留空繼承系統)",
+            hdr_clu: "叢集編排",
+            role_standalone: "單機控制面",
+            role_worker: "Worker 節點",
+            role_leader_prefix: "Leader · ",
+            role_nodes_unit: " 節點",
+            btn_reconcile: "自癒巡檢",
+            btn_init_clu: "初始化叢集",
+            lbl_fld_manifest: "叢集編排清單路徑 (如 examples/cluster.xun)",
+            btn_apply: "套用 Apply",
+            btn_del_manifest: "下線清單",
+            clu_cols: ["類型", "命名空間", "名稱", "映像 / 角色", "就緒", "服務端點 / 節點位址"],
+            tbl_clu_empty: "尚無編排資源，可點擊上方「套用 Apply」部署 examples/cluster.xun。",
+            clu_detail_hint: "支援多副本滾動更新、L4 輪詢負載均衡、探針自癒與多節點 join 排程。",
+            btn_scale_down: "縮容 -1",
+            btn_scale_up: "擴容 +1",
+            btn_describe: "編排詳情",
+            btn_join_token: "叢集權杖",
+            clu_console_hint: "點擊「選擇清單」或套用 examples/cluster.xun，此處顯示 Pod IP、探針與負載均衡端點。",
+            clu_standalone_hint: "目前為單機控制面模式。點擊「初始化叢集」可產生 Join Token 並支援多節點接入。",
+            footer_ready: "就緒 · 設定檔: ",
+            footer_saved: "設定已儲存並同步: ",
+            footer_lang_switched: "介面語言已切換並儲存: ",
+            modal_del_title: "確認刪除",
+            modal_del_body: "確定要刪除所選項目嗎？此操作無法復原。",
+            btn_cancel: "取消",
+            btn_confirm_del: "確認刪除",
+            msg_vm_starting: "正在啟動 Linux 微虛擬機引擎...",
+            msg_vm_stopping: "正在停止微虛擬機並寫入設定...",
+            msg_vm_stopped: "微虛擬機已停止，容器設定已保存至主機",
+            msg_vm_ready: "引擎已就緒: ",
+            msg_vm_start_fail: "啟動引擎失敗: ",
+            msg_pulling: "正在拉取映像 ",
+            msg_pull_ok: "已拉取映像: ",
+            msg_pull_fail: "拉取失敗: ",
+            msg_running_ctr: "正在啟動容器 ",
+            msg_run_fail: "執行失敗: ",
+            msg_run_res: "執行結果: ",
+            msg_need_img: "請輸入映像名稱。",
+            msg_cfg_launch: "正在從設定檔啟動: ",
+            msg_cfg_missing_img: "設定檔缺少 image 欄位",
+            msg_no_logs: "(尚無日誌輸出)",
+            msg_logs_loaded: "已載入容器日誌: ",
+            msg_no_host_cfg: "(尚未找到主機 config.xun，啟動微虛擬機後自動同步)",
+            msg_cfg_file_prefix: "設定檔: ",
+            msg_no_output: "(無輸出)",
+            msg_exec_done: "已執行指令: ",
+            msg_ctr_deleted: "容器已刪除。",
+            msg_img_selected: "已選取映像: ",
+            msg_build_ok: "建置完成: ",
+            msg_build_fail: "建置失敗: ",
+            msg_sign_ok: "已完成 Ed25519 + ML-DSA-65 簽章: ",
+            msg_sign_fail: "簽章失敗: ",
+            msg_verify_ok: "驗章通過 (Ed25519 + ML-DSA-65): ",
+            msg_verify_fail: "驗章失敗: ",
+            msg_verify_res: "驗章結果: ",
+            msg_net_created: "已建立網路: ",
+            msg_compose_up: "Compose 編排已提交啟動",
+            msg_compose_up_fail: "Compose 啟動失敗: ",
+            msg_compose_down: "Compose 編排已停止清理",
+            msg_prune_done: "已清理建置快取目錄",
+            msg_clu_applying: "正在套用叢集編排清單: ",
+            msg_clu_applied: "已套用編排清單: ",
+            msg_clu_apply_fail: "套用失敗: ",
+            msg_clu_deleted: "已下線清單資源: ",
+            msg_clu_reconciled: "已完成一次叢集自癒巡檢",
+            msg_clu_inited: "已初始化 Leader 叢集",
+            msg_clu_join_cmd: "接入指令:",
+            msg_clu_select_dep: "請先在表格中選取一個 Deployment。",
+            msg_clu_scaled: "已擴縮容 ",
+            msg_clu_lbl_prefix: "叢集: ",
+            dlg_pick_vol: "選擇掛載目錄",
+            dlg_pick_cfg: "選擇 container.xun 設定檔",
+            dlg_pick_compose: "選擇 compose.xun / compose.yml",
+            dlg_pick_manifest: "選擇 cluster.xun 編排清單"
+        }
+    }
+    // Default: Simplified Chinese (zh-CN)
+    << UiStrings{
+        lang_code: "zh-CN",
+        win_title: "XuBox — 零 GC 跨平台容器引擎",
+        menu_file: "文件",
+        menu_refresh: "刷新状态",
+        menu_quit: "退出 XuBox",
+        menu_view: "视图",
+        menu_lang: "语言",
+        lang_auto_opt: "跟随系统",
+        nav_ctrs: "容器管理",
+        nav_imgs: "镜像仓库",
+        nav_net: "网络与编排",
+        nav_cluster: "集群编排",
+        nav_cfg: "引擎设置",
+        badge_online: "引擎在线",
+        badge_offline: "引擎离线",
+        badge_run_prefix: "运行 ",
+        badge_img_prefix: "镜像 ",
+        btn_start: "启动",
+        btn_stop: "停止",
+        btn_refresh: "刷新状态",
+        hdr_ctrs: "容器管理",
+        ph_ctr_search: "搜索容器名称、镜像、端口或状态...",
+        btn_run_cfg: "从配置运行 (.xun)",
+        btn_hide_create: "收起新建",
+        btn_show_create: "新建容器",
+        lbl_fld_img: "镜像 (如 nginx:alpine-slim)",
+        lbl_fld_name: "容器名 (可选)",
+        lbl_fld_ports: "端口映射 (如 18080:80)",
+        mem_default: "默认内存",
+        lbl_fld_vol: "挂载卷 (宿主机:容器)",
+        btn_browse_dir: "选择目录",
+        lbl_fld_cmd: "启动命令 (可选)",
+        btn_run_ctr: "运行容器",
+        ctr_cols: ["ID", "名称", "镜像", "状态", "IP 地址", "端口映射", "启动命令"],
+        tbl_ctr_empty: "暂无容器，可在上方快速创建或从 container.xun 启动。",
+        tbl_ctr_no_match_1: "没有匹配「",
+        tbl_ctr_no_match_2: "」的容器。",
+        ctr_detail_hint: "选择容器后可执行启停、查看实时日志、检视 config.xun 或运行容器内命令。",
+        btn_logs: "日志",
+        btn_inspect: "配置文件",
+        ph_exec_cmd: "输入容器内命令，如 nginx -v",
+        btn_exec: "执行",
+        btn_delete: "删除",
+        ctr_console_hint: "点击上方表格选择容器，即可查看实时日志、宿主机 config.xun 配置文件或执行容器内命令。",
+        hdr_imgs: "镜像仓库",
+        ph_img_search: "过滤镜像标签、架构或 ID...",
+        lbl_fld_img_ref: "镜像标签或构建目录 (Boxfile.xun / Dockerfile)",
+        btn_pull: "拉取",
+        btn_build: "构建",
+        btn_pq_sign: "PQ 签名",
+        btn_verify: "验签",
+        img_cols: ["ID", "镜像标签", "平台", "大小", "层数", "签名状态"],
+        img_signed: "PQ 已签名",
+        img_unsigned: "未签名",
+        tbl_img_empty: "暂无本地镜像，可输入标签并点击「拉取」。",
+        tbl_img_no_match_1: "没有匹配「",
+        tbl_img_no_match_2: "」的镜像。",
+        img_detail_hint: "支持 OCI v1.1 并发拉取与 Ed25519 + ML-DSA-65 后量子混合签名。",
+        btn_rm_img: "删除镜像",
+        hdr_net: "网络与 Compose 编排",
+        lbl_fld_net_name: "新建桥接网络名称",
+        btn_create_net: "创建网络",
+        lbl_fld_compose: "compose.xun 或 docker-compose.yml 路径",
+        btn_browse_file: "选择文件",
+        btn_compose_up: "启动编排",
+        btn_compose_down: "停止清理",
+        net_cols: ["名称", "驱动", "网桥", "子网", "网关"],
+        tbl_net_empty: "暂无网络，可点击上方创建。",
+        net_status_hint: "内置容器名 DNS 解析与 M:N 协程 TCP 端口转发。",
+        hdr_cfg: "引擎与容器默认配置",
+        btn_save_cfg: "保存配置",
+        btn_start_vm: "启动 VM",
+        btn_stop_vm: "停止 VM",
+        btn_prune: "清理缓存",
+        sec_lang: "界面语言",
+        lbl_fld_lang: "显示语言 (config.xun -> language)",
+        sec_vm: "微虚拟机与存储引擎",
+        vm_info_prefix: "后端: ",
+        vm_info_suffix: " · 自研纯 Xu 微虚拟机 (HVF / WHPX / KVM) · 零 QEMU · 零第三方",
+        lbl_fld_root: "数据存储根目录 (XUBOX_ROOT)",
+        lbl_fld_port: "引擎 API 端口",
+        lbl_fld_cpus: "微虚拟机 vCPU",
+        lbl_fld_mem: "微虚拟机内存 (MiB)",
+        sw_auto_vm: "运行容器或拉取镜像时自动启动 Linux 微虚拟机",
+        sec_mirror: "镜像加速与网络代理",
+        lbl_fld_mirror: "镜像加速地址 (逗号分隔多个，保存至 config.xun)",
+        lbl_fld_proxy: "HTTP/HTTPS 代理 (可选)",
+        sec_ctr_policy: "容器管理默认策略 (config.xun -> containers)",
+        lbl_fld_cnet: "默认容器网络",
+        lbl_fld_chip: "默认端口绑定 IP",
+        lbl_fld_crestart: "默认重启策略 (如 unless-stopped)",
+        lbl_fld_cmem: "默认容器内存 (如 256MiB)",
+        lbl_fld_ccpus: "默认容器 CPU (如 1.0)",
+        lbl_fld_clog: "容器日志上限 (如 10MiB)",
+        lbl_fld_cdns: "容器默认 DNS (逗号分隔，留空继承系统)",
+        hdr_clu: "集群编排",
+        role_standalone: "单机控制面",
+        role_worker: "Worker 节点",
+        role_leader_prefix: "Leader · ",
+        role_nodes_unit: " 节点",
+        btn_reconcile: "自愈巡检",
+        btn_init_clu: "初始化集群",
+        lbl_fld_manifest: "集群编排清单路径 (如 examples/cluster.xun)",
+        btn_apply: "应用 Apply",
+        btn_del_manifest: "下线清单",
+        clu_cols: ["类型", "命名空间", "名称", "镜像 / 角色", "就绪", "服务端点 / 节点地址"],
+        tbl_clu_empty: "暂无编排资源，可点击上方「应用 Apply」部署 examples/cluster.xun。",
+        clu_detail_hint: "支持多副本滚动更新、L4 轮询负载均衡、探针自愈与多节点 join 调度。",
+        btn_scale_down: "缩容 -1",
+        btn_scale_up: "扩容 +1",
+        btn_describe: "编排详情",
+        btn_join_token: "集群令牌",
+        clu_console_hint: "点击「选择清单」或直接应用 examples/cluster.xun，此处将显示 Pod IP、探针健康状态、Service 轮询端点及多节点接入令牌。",
+        clu_standalone_hint: "当前为单机控制面模式。点击「初始化集群」可生成 Join Token 并支持多节点 worker 接入调度。",
+        footer_ready: "就绪 · 配置文件: ",
+        footer_saved: "配置已保存并同步: ",
+        footer_lang_switched: "界面语言已切换并保存: ",
+        modal_del_title: "确认删除",
+        modal_del_body: "确定要删除所选项目吗？此操作不可撤销。",
+        btn_cancel: "取消",
+        btn_confirm_del: "确认删除",
+        msg_vm_starting: "正在启动 Linux 微虚拟机引擎...",
+        msg_vm_stopping: "正在停止 Linux 微虚拟机并落盘容器配置...",
+        msg_vm_stopped: "微虚拟机已停止，容器配置已持久化至宿主机",
+        msg_vm_ready: "引擎已就绪: ",
+        msg_vm_start_fail: "启动引擎失败: ",
+        msg_pulling: "正在拉取镜像 ",
+        msg_pull_ok: "已拉取镜像: ",
+        msg_pull_fail: "拉取失败: ",
+        msg_running_ctr: "正在启动容器 ",
+        msg_run_fail: "运行失败: ",
+        msg_run_res: "运行结果: ",
+        msg_need_img: "请输入镜像名称。",
+        msg_cfg_launch: "正在从配置文件启动: ",
+        msg_cfg_missing_img: "配置文件缺少 image 字段",
+        msg_no_logs: "(暂无日志输出)",
+        msg_logs_loaded: "已加载容器日志: ",
+        msg_no_host_cfg: "(未找到宿主机 config.xun，启动微虚拟机后将自动同步落盘)",
+        msg_cfg_file_prefix: "配置文件: ",
+        msg_no_output: "(无输出)",
+        msg_exec_done: "已执行命令: ",
+        msg_ctr_deleted: "容器已删除。",
+        msg_img_selected: "已选择镜像: ",
+        msg_build_ok: "构建完成: ",
+        msg_build_fail: "构建失败: ",
+        msg_sign_ok: "已完成 Ed25519 + ML-DSA-65 后量子签名: ",
+        msg_sign_fail: "签名失败: ",
+        msg_verify_ok: "验签通过 (Ed25519 + ML-DSA-65): ",
+        msg_verify_fail: "验签失败: ",
+        msg_verify_res: "验签结果: ",
+        msg_net_created: "已创建网络: ",
+        msg_compose_up: "Compose 编排已提交启动",
+        msg_compose_up_fail: "Compose 启动失败: ",
+        msg_compose_down: "Compose 编排已停止清理",
+        msg_prune_done: "已清理构建缓存目录",
+        msg_clu_applying: "正在应用集群编排清单: ",
+        msg_clu_applied: "已应用编排清单: ",
+        msg_clu_apply_fail: "应用失败: ",
+        msg_clu_deleted: "已下线清单资源: ",
+        msg_clu_reconciled: "已完成一次集群自愈巡检",
+        msg_clu_inited: "已初始化 Leader 集群",
+        msg_clu_join_cmd: "接入命令:",
+        msg_clu_select_dep: "请先在表格中选择一个 Deployment。",
+        msg_clu_scaled: "已扩缩容 ",
+        msg_clu_lbl_prefix: "集群: ",
+        dlg_pick_vol: "选择挂载目录",
+        dlg_pick_cfg: "选择 container.xun 配置文件",
+        dlg_pick_compose: "选择 compose.xun / compose.yml",
+        dlg_pick_manifest: "选择 cluster.xun 编排清单"
+    }
+}
+
+pub fn format_cluster_role_label(tr &UiStrings, role &string, node_count int) string {
+    if *role == "leader" {
+        $n := node_count
+        if n < 1 { n = 1 }
+        << tr.role_leader_prefix + strconv.itoa(n) + tr.role_nodes_unit
+    }
+    if *role == "worker" { << tr.role_worker + "" }
+    << tr.role_standalone + ""
+}
+
+pub fn install_xubox_menu(id &ui.CanvasEvent, tr &UiStrings) {
+    win := ui.Window{
+        id: id.window_id,
+        generation: id.generation,
+        title: "",
+        width: 0,
+        height: 0,
+        content_kind: ui.CONTENT_DRAW,
+        content_backend_id: id.canvas_id,
+        closed: 0
+    }
+    $entries := []ui.MenuEntry{}
+    file_idx := entries.len
+    entries.push(ui.submenu("menu.file", tr.menu_file + "", -1))
+    $r_act := ui.menu_action("menu.refresh", tr.menu_refresh + "", file_idx)
+    r_act.key = 114
+    r_act.modifiers = ui.MENU_PRIMARY
+    entries.push(r_act)
+    entries.push(ui.menu_separator(file_idx))
+    $q_act := ui.menu_action("menu.quit", tr.menu_quit + "", file_idx)
+    q_act.key = 113
+    q_act.modifiers = ui.MENU_PRIMARY
+    entries.push(q_act)
+
+    view_idx := entries.len
+    entries.push(ui.submenu("menu.view", tr.menu_view + "", -1))
+    entries.push(ui.menu_action("menu.tab_ctrs", tr.nav_ctrs + "", view_idx))
+    entries.push(ui.menu_action("menu.tab_imgs", tr.nav_imgs + "", view_idx))
+    entries.push(ui.menu_action("menu.tab_net", tr.nav_net + "", view_idx))
+    entries.push(ui.menu_action("menu.tab_cluster", tr.nav_cluster + "", view_idx))
+    entries.push(ui.menu_action("menu.tab_cfg", tr.nav_cfg + "", view_idx))
+
+    lang_idx := entries.len
+    entries.push(ui.submenu("menu.lang", tr.menu_lang + "", -1))
+    entries.push(ui.menu_action("menu.lang_auto", tr.lang_auto_opt + "", lang_idx))
+    entries.push(ui.menu_action("menu.lang_zh_cn", "简体中文", lang_idx))
+    entries.push(ui.menu_action("menu.lang_zh_tw", "繁體中文", lang_idx))
+    entries.push(ui.menu_action("menu.lang_en_us", "English", lang_idx))
+    entries.push(ui.menu_action("menu.lang_ja_jp", "日本語", lang_idx))
+
+    _ := win.set_menu_entries(entries) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn try_native_set_title(title string) {
+    ui.native_set_title(title) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn apply_desktop_language(m $&DesktopUI, s $&widgets.Screen, setting &string, persist bool) {
+    norm := core.normalize_lang_setting(setting)
+    m.cfg.language = norm + ""
+    eff := core.resolve_effective_lang(&norm)
+    m.lang = eff + ""
+    m.tr = ui_strings_for(&eff)
+    loc := widgets_locale_for(&eff)
+    s.set_locale(&loc) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    if !m.is_hostless {
+        try_native_set_title(m.tr.win_title + "")
+        install_xubox_menu(&m.identity, &m.tr)
+    }
+
+    sel_idx := lang_index_for_code(&norm)
+    try_set_option_text(s, m.sel_sidebar_lang, 0, m.tr.lang_auto_opt + "")
+    try_set_selected(s, m.sel_sidebar_lang, sel_idx)
+    try_set_option_text(s, m.sel_cfg_lang, 0, m.tr.lang_auto_opt + "")
+    try_set_selected(s, m.sel_cfg_lang, sel_idx)
+
+    // Sidebar
+    try_set_text(s, m.btn_nav_ctrs, m.tr.nav_ctrs + "")
+    try_set_text(s, m.btn_nav_imgs, m.tr.nav_imgs + "")
+    try_set_text(s, m.btn_nav_net, m.tr.nav_net + "")
+    try_set_text(s, m.btn_nav_cluster, m.tr.nav_cluster + "")
+    try_set_text(s, m.btn_nav_cfg, m.tr.nav_cfg + "")
+    try_set_text(s, m.btn_hdr_start, m.tr.btn_start + "")
+    try_set_text(s, m.btn_hdr_stop_all, m.tr.btn_stop + "")
+    try_set_text(s, m.btn_hdr_refresh, m.tr.btn_refresh + "")
+
+    // Tab 0: Containers
+    try_set_text(s, m.lbl_hdr_ctrs, m.tr.hdr_ctrs + "")
+    d_csearch := xb_inline_dec(m.tr.ph_ctr_search + "")
+    try_set_field_decoration(s, m.fld_ctr_search, &d_csearch)
+    try_set_text(s, m.btn_run_cfg_file, m.tr.btn_run_cfg + "")
+    if m.show_create_panel {
+        try_set_text(s, m.btn_toggle_create, m.tr.btn_hide_create + "")
+    } else {
+        try_set_text(s, m.btn_toggle_create, m.tr.btn_show_create + "")
+    }
+    d_img := xb_field_dec(m.tr.lbl_fld_img + "", "")
+    try_set_field_decoration(s, m.fld_run_image, &d_img)
+    d_nm := xb_field_dec(m.tr.lbl_fld_name + "", "")
+    try_set_field_decoration(s, m.fld_run_name, &d_nm)
+    d_pt := xb_field_dec(m.tr.lbl_fld_ports + "", "")
+    try_set_field_decoration(s, m.fld_run_ports, &d_pt)
+    try_set_option_text(s, m.sel_run_mem, 0, m.tr.mem_default + "")
+    d_vl := xb_field_dec(m.tr.lbl_fld_vol + "", "")
+    try_set_field_decoration(s, m.fld_run_vol, &d_vl)
+    try_set_text(s, m.btn_pick_vol, m.tr.btn_browse_dir + "")
+    d_cmd := xb_field_dec(m.tr.lbl_fld_cmd + "", "")
+    try_set_field_decoration(s, m.fld_run_cmd, &d_cmd)
+    try_set_text(s, m.btn_run_ctr, m.tr.btn_run_ctr + "")
+    for ci in 0:m.tr.ctr_cols.len {
+        try_set_table_header(s, m.tbl_ctrs, ci, m.tr.ctr_cols[ci] + "")
+    }
+    try_set_text(s, m.lbl_ctr_detail, m.tr.ctr_detail_hint + "")
+    try_set_text(s, m.btn_ctr_start, m.tr.btn_start + "")
+    try_set_text(s, m.btn_ctr_stop, m.tr.btn_stop + "")
+    try_set_text(s, m.btn_ctr_logs, m.tr.btn_logs + "")
+    try_set_text(s, m.btn_ctr_inspect, m.tr.btn_inspect + "")
+    d_exec := xb_inline_dec(m.tr.ph_exec_cmd + "")
+    try_set_field_decoration(s, m.fld_ctr_exec_cmd, &d_exec)
+    try_set_text(s, m.btn_ctr_exec, m.tr.btn_exec + "")
+    try_set_text(s, m.btn_ctr_rm, m.tr.btn_delete + "")
+    if m.selected_ctr_id.len == 0 {
+        try_set_value(s, m.txt_ctr_output, m.tr.ctr_console_hint + "")
+    }
+
+    // Tab 1: Images
+    try_set_text(s, m.lbl_hdr_imgs, m.tr.hdr_imgs + "")
+    d_isearch := xb_inline_dec(m.tr.ph_img_search + "")
+    try_set_field_decoration(s, m.fld_img_search, &d_isearch)
+    d_iref := xb_field_dec(m.tr.lbl_fld_img_ref + "", "")
+    try_set_field_decoration(s, m.fld_img_ref, &d_iref)
+    try_set_text(s, m.btn_img_pull, m.tr.btn_pull + "")
+    try_set_text(s, m.btn_img_build, m.tr.btn_build + "")
+    try_set_text(s, m.btn_img_sign, m.tr.btn_pq_sign + "")
+    try_set_text(s, m.btn_img_verify, m.tr.btn_verify + "")
+    for ci in 0:m.tr.img_cols.len {
+        try_set_table_header(s, m.tbl_imgs, ci, m.tr.img_cols[ci] + "")
+    }
+    try_set_text(s, m.lbl_img_detail, m.tr.img_detail_hint + "")
+    try_set_text(s, m.btn_img_rm, m.tr.btn_rm_img + "")
+
+    // Tab 2: Networks & Compose
+    try_set_text(s, m.lbl_hdr_net, m.tr.hdr_net + "")
+    d_nname := xb_field_dec(m.tr.lbl_fld_net_name + "", "")
+    try_set_field_decoration(s, m.fld_net_name, &d_nname)
+    try_set_text(s, m.btn_net_create, m.tr.btn_create_net + "")
+    d_comp := xb_field_dec(m.tr.lbl_fld_compose + "", "")
+    try_set_field_decoration(s, m.fld_compose_path, &d_comp)
+    try_set_text(s, m.btn_compose_pick, m.tr.btn_browse_file + "")
+    try_set_text(s, m.btn_compose_up, m.tr.btn_compose_up + "")
+    try_set_text(s, m.btn_compose_down, m.tr.btn_compose_down + "")
+    for ci in 0:m.tr.net_cols.len {
+        try_set_table_header(s, m.tbl_nets, ci, m.tr.net_cols[ci] + "")
+    }
+    try_set_text(s, m.lbl_net_status, m.tr.net_status_hint + "")
+
+    // Tab 3: Engine Settings
+    try_set_text(s, m.lbl_hdr_cfg, m.tr.hdr_cfg + "")
+    try_set_text(s, m.btn_cfg_save, m.tr.btn_save_cfg + "")
+    try_set_text(s, m.btn_vm_start, m.tr.btn_start_vm + "")
+    try_set_text(s, m.btn_vm_stop, m.tr.btn_stop_vm + "")
+    try_set_text(s, m.btn_sys_prune, m.tr.btn_prune + "")
+    try_set_text(s, m.lbl_sec_lang, m.tr.sec_lang + "")
+    try_set_text(s, m.lbl_sec_vm, m.tr.sec_vm + "")
+    try_set_text(s, m.lbl_vm_info, m.tr.vm_info_prefix + core.current_host_backend() + m.tr.vm_info_suffix)
+    d_rt := xb_field_dec(m.tr.lbl_fld_root + "", "")
+    try_set_field_decoration(s, m.fld_cfg_root, &d_rt)
+    d_ap := xb_field_dec(m.tr.lbl_fld_port + "", "")
+    try_set_field_decoration(s, m.fld_cfg_port, &d_ap)
+    d_cp := xb_field_dec(m.tr.lbl_fld_cpus + "", "")
+    try_set_field_decoration(s, m.fld_cfg_cpus, &d_cp)
+    d_mm := xb_field_dec(m.tr.lbl_fld_mem + "", "")
+    try_set_field_decoration(s, m.fld_cfg_mem, &d_mm)
+    try_set_text(s, m.sw_auto_vm, m.tr.sw_auto_vm + "")
+    try_set_text(s, m.lbl_sec_mirror, m.tr.sec_mirror + "")
+    d_mr := xb_field_dec(m.tr.lbl_fld_mirror + "", "")
+    try_set_field_decoration(s, m.fld_cfg_mirror, &d_mr)
+    d_px := xb_field_dec(m.tr.lbl_fld_proxy + "", "")
+    try_set_field_decoration(s, m.fld_cfg_proxy, &d_px)
+    try_set_text(s, m.lbl_sec_ctr, m.tr.sec_ctr_policy + "")
+    d_cnet := xb_field_dec(m.tr.lbl_fld_cnet + "", "")
+    try_set_field_decoration(s, m.fld_cfg_net, &d_cnet)
+    d_chip := xb_field_dec(m.tr.lbl_fld_chip + "", "")
+    try_set_field_decoration(s, m.fld_cfg_hip, &d_chip)
+    d_crst := xb_field_dec(m.tr.lbl_fld_crestart + "", "")
+    try_set_field_decoration(s, m.fld_cfg_restart, &d_crst)
+    d_cmem := xb_field_dec(m.tr.lbl_fld_cmem + "", "")
+    try_set_field_decoration(s, m.fld_cfg_cmem, &d_cmem)
+    d_ccpu := xb_field_dec(m.tr.lbl_fld_ccpus + "", "")
+    try_set_field_decoration(s, m.fld_cfg_ccpus, &d_ccpu)
+    d_clog := xb_field_dec(m.tr.lbl_fld_clog + "", "")
+    try_set_field_decoration(s, m.fld_cfg_clog, &d_clog)
+    d_cdns := xb_field_dec(m.tr.lbl_fld_cdns + "", "")
+    try_set_field_decoration(s, m.fld_cfg_dns, &d_cdns)
+
+    // Tab 4: Cluster
+    try_set_text(s, m.lbl_hdr_clu, m.tr.hdr_clu + "")
+    try_set_text(s, m.btn_clu_reconcile, m.tr.btn_reconcile + "")
+    try_set_text(s, m.btn_clu_init, m.tr.btn_init_clu + "")
+    d_cmf := xb_field_dec(m.tr.lbl_fld_manifest + "", "")
+    try_set_field_decoration(s, m.fld_clu_manifest, &d_cmf)
+    try_set_text(s, m.btn_clu_pick, m.tr.btn_browse_file + "")
+    try_set_text(s, m.btn_clu_apply, m.tr.btn_apply + "")
+    try_set_text(s, m.btn_clu_delete, m.tr.btn_del_manifest + "")
+    for ci in 0:m.tr.clu_cols.len {
+        try_set_table_header(s, m.tbl_clu, ci, m.tr.clu_cols[ci] + "")
+    }
+    try_set_text(s, m.lbl_clu_detail, m.tr.clu_detail_hint + "")
+    try_set_text(s, m.btn_clu_scale_down, m.tr.btn_scale_down + "")
+    try_set_text(s, m.btn_clu_scale_up, m.tr.btn_scale_up + "")
+    try_set_text(s, m.btn_clu_describe, m.tr.btn_describe + "")
+    try_set_text(s, m.btn_clu_nodes, m.tr.btn_join_token + "")
+    if m.selected_clu_name.len == 0 {
+        try_set_value(s, m.txt_clu_output, m.tr.clu_console_hint + "")
+    }
+
+    // Footer & Modal
+    try_set_text(s, m.modal_confirm, m.tr.modal_del_title + "")
+    try_set_description(s, m.modal_confirm, m.tr.modal_del_body + "")
+    try_set_text(s, m.btn_modal_cancel, m.tr.btn_cancel + "")
+    try_set_text(s, m.btn_modal_ok, m.tr.btn_confirm_del + "")
+    if persist {
+        _ := core.try_save_engine_config(&m.root_dir, &m.cfg)
+        try_set_text(s, m.lbl_footer, m.tr.footer_lang_switched + norm + " (" + eff + ")")
+    } else {
+        try_set_text(s, m.lbl_footer, m.tr.footer_ready + core.config_path_for(&m.root_dir))
+    }
+
+    m.last_badge_sig = ""
+    m.last_ctr_cells = []string{}
+    m.last_img_cells = []string{}
+    m.last_net_cells = []string{}
+    m.last_clu_cells = []string{}
+    m.needs_layout = true
+    _ := sync_snapshot_to_ui(m, s)
+}

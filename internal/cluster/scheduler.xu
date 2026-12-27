@@ -1,0 +1,234 @@
+@internal/cluster
+
+#encoding/json
+#errors
+#internal/core
+#net/http
+#os
+#strconv
+#strings
+#time
+
+pub fn labels_match_selector(labels &[]core.KeyVal, selector &[]core.KeyVal) bool {
+    for i in 0:selector.len {
+        sk := &selector[i].key
+        sv := &selector[i].val
+        $found := false
+        for j in 0:labels.len {
+            if labels[j].key == *sk && labels[j].val == *sv {
+                found = true
+                <-
+            }
+        }
+        if !found { << false }
+    }
+    << true
+}
+
+pub fn effective_cluster_nodes(st &ClusterState) []ClusterNode {
+    now_s := time.now_time().sec
+    $local_id := st.node_id + ""
+    if local_id.len == 0 { local_id = "local" }
+    $local_name := st.node_name + ""
+    if local_name.len == 0 { local_name = "local" }
+    $local_role := st.role + ""
+    if local_role == ROLE_STANDALONE || local_role.len == 0 { local_role = ROLE_LEADER }
+    $local_pods := 0
+    for i in 0:st.replicas.len {
+        if st.replicas[i].node_addr.len == 0 && st.replicas[i].status == core.CTR_RUNNING {
+            local_pods += 1
+        }
+    }
+    $out := [ClusterNode{
+        id: local_id,
+        name: local_name,
+        role: local_role,
+        api_url: st.advertise_url + "",
+        arch: core.default_container_arch(),
+        cpus: os.num_cpu(),
+        memory_mb: 1024,
+        running_pods: local_pods,
+        status: NODE_READY,
+        last_heartbeat_sec: now_s,
+        labels: [core.KeyVal{key: "node", val: "local"}]
+    }]
+    for i in 0:st.nodes.len {
+        $n := clone_cluster_node(&st.nodes[i])
+        if n.api_url.len == 0 { -> }
+        if now_s - n.last_heartbeat_sec > 35 {
+            n.status = NODE_NOT_READY
+        } else {
+            n.status = NODE_READY
+        }
+        $npods := 0
+        for j in 0:st.replicas.len {
+            if st.replicas[j].node_id == n.id && st.replicas[j].status == core.CTR_RUNNING {
+                npods += 1
+            }
+        }
+        n.running_pods = npods
+        out.push(n)
+    }
+    << out
+}
+
+pub fn select_node_for_replica(nodes &[]ClusterNode, dep &DeploymentSpec, active_reps &[]ReplicaInfo, ordinal int) ClusterNode {
+    $cands := []int{}
+    for i in 0:nodes.len {
+        nd := &nodes[i]
+        if nd.status != NODE_READY { -> }
+        if !labels_match_selector(&nd.labels, &dep.node_selector) { -> }
+        cands.push(i)
+    }
+    if cands.len == 0 {
+        if nodes.len > 0 { << clone_cluster_node(&nodes[0]) }
+        << ClusterNode{
+            id: "local", name: "local", role: ROLE_LEADER, api_url: "",
+            arch: core.default_container_arch(), cpus: 1, memory_mb: 1024,
+            running_pods: 0, status: NODE_READY, last_heartbeat_sec: time.now_time().sec,
+            labels: []core.KeyVal{}
+        }
+    }
+    $best_idx := cands[0]
+    $best_score := 999999999
+    for ci in 0:cands.len {
+        idx := cands[ci]
+        nd := &nodes[idx]
+        $same_dep := 0
+        for r in 0:active_reps.len {
+            rp := &active_reps[r]
+            if rp.namespace == dep.namespace && rp.deployment == dep.name && rp.node_id == nd.id {
+                same_dep += 1
+            }
+        }
+        $cpus := nd.cpus
+        if cpus < 1 { cpus = 1 }
+        tie := (ordinal + ci) % cands.len
+        score := same_dep * 1000 + (nd.running_pods * 100) / cpus + tie
+        if score < best_score {
+            best_score = score
+            best_idx = idx
+        }
+    }
+    << clone_cluster_node(&nodes[best_idx])
+}
+
+pub fn init_leader_cluster(root &string, cluster_name string, advertise_url string) ClusterState {
+    $st := load_cluster_state(root)
+    st.cluster_enabled = true
+    st.role = ROLE_LEADER
+    $cn := strings.trim_space(&cluster_name)
+    if cn.len == 0 { cn = "xubox-cluster" }
+    st.cluster_name = cn
+    if st.node_id.len == 0 || st.node_id == "local" {
+        st.node_id = "leader-" + core.random_hex_id(4)
+    }
+    if st.node_name.len == 0 || st.node_name == "local" {
+        st.node_name = "leader-1"
+    }
+    if strings.trim_space(&advertise_url).len > 0 {
+        st.advertise_url = strings.trim_right(&strings.trim_space(&advertise_url), "/")
+    }
+    if st.join_token.len == 0 {
+        st.join_token = "xbt_" + core.random_hex_id(16)
+    }
+    _ := save_cluster_state(root, &st) >>>
+    << st
+}
+
+pub fn register_or_heartbeat_worker(root &string, token &string, worker &ClusterNode) ClusterNode {
+    $st := load_cluster_state(root)
+    if !st.cluster_enabled || st.role != ROLE_LEADER {
+        >> errors.new("this node is not initialized as a cluster leader")
+    }
+    if st.join_token.len == 0 || *token != st.join_token {
+        >> errors.new("invalid cluster join token")
+    }
+    now_s := time.now_time().sec
+    $w := clone_cluster_node(worker)
+    if w.id.len == 0 { w.id = "worker-" + core.random_hex_id(4) }
+    if w.name.len == 0 { w.name = w.id + "" }
+    w.role = ROLE_WORKER
+    w.status = NODE_READY
+    w.last_heartbeat_sec = now_s
+    w.api_url = strings.trim_right(&w.api_url, "/")
+    $found := false
+    for i in 0:st.nodes.len {
+        if st.nodes[i].id == w.id || (w.api_url.len > 0 && st.nodes[i].api_url == w.api_url) {
+            st.nodes[i] = clone_cluster_node(&w)
+            found = true
+            <-
+        }
+    }
+    if !found {
+        st.nodes.push(clone_cluster_node(&w))
+    }
+    _ := save_cluster_state(root, &st) >>>
+    << w
+}
+
+pub fn join_worker_to_leader(root &string, leader_url string, token string, node_name string, advertise_url string) ClusterState {
+    lurl := strings.trim_right(&strings.trim_space(&leader_url), "/")
+    tok := strings.trim_space(&token)
+    if lurl.len == 0 || tok.len == 0 {
+        >> errors.new("leader_url and token are required to join cluster")
+    }
+    wid := "worker-" + core.random_hex_id(4)
+    $wname := strings.trim_space(&node_name)
+    if wname.len == 0 { wname = wid + "" }
+    aurl := strings.trim_right(&strings.trim_space(&advertise_url), "/")
+    body := "{\"id\":" + json.quote(&wid) +
+            ",\"name\":" + json.quote(&wname) +
+            ",\"api_url\":" + json.quote(&aurl) +
+            ",\"arch\":" + json.quote(&core.default_container_arch()) +
+            ",\"cpus\":" + strconv.itoa(os.num_cpu()) +
+            ",\"memory_mb\":1024}"
+    $c := http.new_client()
+    c.set_timeout(10 * 1000000000)
+    hdrs := CLUSTER_TOKEN_HEADER + ": " + tok + "\r\nContent-Type: application/json\r\n"
+    resp := c.do_extra("POST", lurl + "/xubox/v1/cluster/register", hdrs, &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("cluster join failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    $st := load_cluster_state(root)
+    st.cluster_enabled = true
+    st.role = ROLE_WORKER
+    st.leader_url = lurl
+    st.join_token = tok
+    st.node_id = wid
+    st.node_name = wname
+    st.advertise_url = aurl
+    _ := save_cluster_state(root, &st) >>>
+    << st
+}
+
+pub fn send_worker_heartbeat_once(root &string) {
+    st := load_cluster_state(root)
+    if !st.cluster_enabled || st.role != ROLE_WORKER || st.leader_url.len == 0 || st.join_token.len == 0 {
+        <<
+    }
+    body := "{\"id\":" + json.quote(&st.node_id) +
+            ",\"name\":" + json.quote(&st.node_name) +
+            ",\"api_url\":" + json.quote(&st.advertise_url) +
+            ",\"arch\":" + json.quote(&core.default_container_arch()) +
+            ",\"cpus\":" + strconv.itoa(os.num_cpu()) +
+            ",\"memory_mb\":1024}"
+    $c := http.new_client()
+    c.set_timeout(5 * 1000000000)
+    hdrs := CLUSTER_TOKEN_HEADER + ": " + st.join_token + "\r\nContent-Type: application/json\r\n"
+    _ := c.do_extra("POST", st.leader_url + "/xubox/v1/cluster/heartbeat", hdrs, &body) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn leave_cluster(root &string) ClusterState {
+    $st := load_cluster_state(root)
+    st.cluster_enabled = false
+    st.role = ROLE_STANDALONE
+    st.leader_url = ""
+    st.join_token = ""
+    st.nodes = []ClusterNode{}
+    _ := save_cluster_state(root, &st) >>>
+    << st
+}

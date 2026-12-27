@@ -1,0 +1,460 @@
+@internal/core
+
+#encoding/xun
+#os
+#path/filepath
+#strconv
+#strings
+
+pub fn path_join2(a &string, b &string) string {
+    if a.len == 0 { << b + "" }
+    if b.len == 0 { << a + "" }
+    if const @target_os == "windows" {
+        sep := "\\"
+        $left := strings.trim_right(a, "\\/")
+        right := strings.trim_left(b, "\\/")
+        << left + sep + right
+    }
+    left := strings.trim_right(a, "/")
+    right := strings.trim_left(b, "/")
+    if left.len == 0 { << "/" + right }
+    << left + "/" + right
+}
+
+pub fn default_root_dir() string {
+    env_r := strings.trim_space(&os.getenv("XUBOX_ROOT"))
+    if env_r.len > 0 { << env_r }
+    if const @target_os == "windows" {
+        la := strings.trim_space(&os.getenv("LOCALAPPDATA"))
+        if la.len > 0 {
+            sub := "XuBox"
+            << path_join2(&la, &sub)
+        }
+        home := os.home_dir()
+        if home.len > 0 {
+            sub := ".xubox"
+            << path_join2(&home, &sub)
+        }
+        << "C:\\ProgramData\\XuBox"
+    }
+    if const @target_os == "linux" {
+        if os.geteuid() == 0 {
+            << "/var/lib/xubox"
+        }
+        home := os.home_dir()
+        if home.len > 0 {
+            << home + "/.local/share/xubox"
+        }
+        << "/tmp/xubox"
+    }
+    home := os.home_dir()
+    if home.len > 0 {
+        << home + "/.xubox"
+    }
+    << "/tmp/xubox"
+}
+
+pub fn default_engine_config(root string) EngineConfig {
+    $r := root + ""
+    if r.len == 0 { r = default_root_dir() }
+    << EngineConfig{
+        root_dir: r,
+        api_port: XUBOX_DEFAULT_API_PORT,
+        registry_mirror: "",
+        registry_mirrors: []string{},
+        alpine_mirrors: ["https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/"],
+        proxy: os.getenv("HTTPS_PROXY"),
+        vm_cpus: 2,
+        vm_memory_mb: 1024,
+        vm_disk_gb: 20,
+        default_network: "bridge",
+        auto_start_vm: true,
+        default_registry_user: "",
+        default_host_ip: "0.0.0.0",
+        container_dns: []string{},
+        default_memory_bytes: 0,
+        default_cpus_milli: 0,
+        default_pids_limit: 0,
+        default_restart: "no",
+        log_max_bytes: 10485760,
+        language: "auto"
+    }
+}
+
+pub fn normalize_lang_setting(raw &string) string {
+    t := strings.to_lower(&strings.trim_space(raw))
+    if t.len == 0 || t == "auto" || t == "system" { << "auto" }
+    if t == "zh" || t == "zh-cn" || t == "zh_cn" || t == "zh-hans" || t == "zh_hans" || t == "cn" { << "zh-CN" }
+    if t == "zh-tw" || t == "zh_tw" || t == "zh-hk" || t == "zh_hk" || t == "zh-hant" || t == "zh_hant" || t == "tw" { << "zh-TW" }
+    if t == "en" || t == "en-us" || t == "en_us" || t == "en-gb" || t == "en_gb" { << "en-US" }
+    if t == "ja" || t == "ja-jp" || t == "ja_jp" || t == "jp" { << "ja-JP" }
+    << "auto"
+}
+
+fn match_env_lang(raw &string) string {
+    t := strings.to_lower(&strings.trim_space(raw))
+    if t.len == 0 || t == "c" || t == "c.utf-8" || t == "c.utf8" || t == "posix" { << "" }
+    if strings.contains(&t, "zh_tw") || strings.contains(&t, "zh-tw") || strings.contains(&t, "zh_hk") || strings.contains(&t, "zh-hk") || strings.contains(&t, "hant") {
+        << "zh-TW"
+    }
+    if strings.has_prefix(&t, "zh") { << "zh-CN" }
+    if strings.has_prefix(&t, "ja") { << "ja-JP" }
+    if strings.has_prefix(&t, "en") { << "en-US" }
+    << ""
+}
+
+pub fn detect_system_lang() string {
+    e_keys := ["XUBOX_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+    for i in 0:e_keys.len {
+        v := os.getenv(e_keys[i] + "")
+        m := match_env_lang(&v)
+        if m.len > 0 { << m }
+    }
+    if const @target_os == "macos" {
+        cf := strings.to_lower(&os.getenv("__CF_USER_TEXT_ENCODING"))
+        if cf.len > 0 {
+            if strings.contains(&cf, ":0x19:") || strings.contains(&cf, ":25:") { << "zh-CN" }
+            if strings.contains(&cf, ":0x2:") || strings.contains(&cf, ":0x02:") || strings.contains(&cf, ":2:") { << "zh-TW" }
+            if strings.contains(&cf, ":0x1:") || strings.contains(&cf, ":0x01:") || strings.contains(&cf, ":1:") { << "ja-JP" }
+            if strings.contains(&cf, ":0x0:") || strings.contains(&cf, ":0x00:") || strings.contains(&cf, ":0:") { << "en-US" }
+        }
+    }
+    << "en-US"
+}
+
+pub fn resolve_effective_lang(setting &string) string {
+    n := normalize_lang_setting(setting)
+    if n == "auto" { << detect_system_lang() }
+    << n
+}
+
+pub fn format_bytes_config(n int) string {
+    if n <= 0 { << "" }
+    if n >= 1073741824 && (n % 1073741824) == 0 {
+        << strconv.itoa(n / 1073741824) + "GiB"
+    }
+    if n >= 1048576 && (n % 1048576) == 0 {
+        << strconv.itoa(n / 1048576) + "MiB"
+    }
+    if n >= 1024 && (n % 1024) == 0 {
+        << strconv.itoa(n / 1024) + "KiB"
+    }
+    << strconv.itoa(n) + "B"
+}
+
+pub fn format_cpus_milli(m int) string {
+    if m <= 0 { << "" }
+    whole := m / 1000
+    rem := m % 1000
+    if rem == 0 {
+        << strconv.itoa(whole) + ".0"
+    }
+    $fs := strconv.itoa(rem)
+    while fs.len < 3 { fs = "0" + fs }
+    while fs.len > 1 && strings.has_suffix(&fs, "0") {
+        fs = fs[0:(fs.len - 1)]
+    }
+    << strconv.itoa(whole) + "." + fs
+}
+
+pub fn parse_dns_csv(csv &string) []string {
+    $out := []string{}
+    $norm := strings.replace_all(csv, "\n", ",")
+    norm = strings.replace_all(&norm, "\r", ",")
+    parts := strings.split(&norm, ",")
+    for i in 0:parts.len {
+        v := strings.trim(&strings.trim_space(&parts[i]), "\"'")
+        if v.len == 0 { -> }
+        $dup := false
+        for j in 0:out.len {
+            if out[j] == v { dup = true <- }
+        }
+        if !dup { out.push(v) }
+    }
+    << out
+}
+
+pub fn normalize_mirror_url(raw &string, trailing_slash bool) string {
+    $s := strings.trim(&strings.trim_space(raw), "\"'")
+    if s.len == 0 { << "" }
+    if !strings.has_prefix(&s, "http://") && !strings.has_prefix(&s, "https://") {
+        s = "https://" + s
+    }
+    if trailing_slash {
+        s = strings.trim_right(&s, "/") + "/"
+    } else {
+        s = strings.trim_right(&s, "/")
+    }
+    << s
+}
+
+pub fn parse_mirror_csv(csv &string, trailing_slash bool) []string {
+    $out := []string{}
+    $norm := strings.replace_all(csv, "\n", ",")
+    norm = strings.replace_all(&norm, "\r", ",")
+    parts := strings.split(&norm, ",")
+    for i in 0:parts.len {
+        u := normalize_mirror_url(&parts[i], trailing_slash)
+        if u.len == 0 { -> }
+        $dup := false
+        for j in 0:out.len {
+            if out[j] == u { dup = true <- }
+        }
+        if !dup { out.push(u) }
+    }
+    << out
+}
+
+pub fn xun_get_str(d &xun.Doc, n int, key string, def string) string {
+    c := d.get(n, key)
+    if c < 0 { << def + "" }
+    << d.as_str(c)
+}
+
+pub fn xun_get_int(d &xun.Doc, n int, key string, def int) int {
+    c := d.get(n, key)
+    if c < 0 { << def }
+    txt := strings.trim_space(&d.text(c))
+    if txt.len == 0 { << def }
+    v := strconv.atoi(&txt) >>> (e) {
+        _ := e.msg()
+        << def
+    }
+    << v
+}
+
+pub fn xun_get_bool(d &xun.Doc, n int, key string, def bool) bool {
+    c := d.get(n, key)
+    if c < 0 { << def }
+    txt := strings.to_lower(&strings.trim_space(&d.text(c)))
+    if txt == "true" || txt == "1" || txt == "yes" { << true }
+    if txt == "false" || txt == "0" || txt == "no" { << false }
+    << def
+}
+
+pub fn xun_get_str_list(d &xun.Doc, n int, key string) []string {
+    $out := []string{}
+    c := d.get(n, key)
+    if c < 0 { << out }
+    if d.is_list(c) {
+        cnt := d.count(c)
+        for i in 0:cnt {
+            it := d.at(c, i)
+            out.push(d.as_str(it))
+        }
+    } else if d.is_scalar(c) {
+        v := d.as_str(c)
+        if v.len > 0 { out.push(v) }
+    }
+    << out
+}
+
+pub fn config_path_for(root &string) string {
+    sub := "config.xun"
+    << path_join2(root, &sub)
+}
+
+pub fn find_bundled_config_template() string {
+    $cands := ["config.xun"]
+    args := os.args()
+    if args.len > 0 {
+        exe_p := args[0] + ""
+        exe_dir := filepath.dir(&exe_p)
+        c_nm := "config.xun"
+        cands.push(path_join2(&exe_dir, &c_nm))
+        res_nm := "../Resources/config.xun"
+        cands.push(path_join2(&exe_dir, &res_nm))
+    }
+    cands.push("/etc/xubox/config.xun")
+    for i in 0:cands.len {
+        st := try_stat_ex(&cands[i])
+        if !st.is_dir && st.size > 0 {
+            << cands[i] + ""
+        }
+    }
+    << ""
+}
+
+pub fn parse_engine_config_doc(raw &string, base &EngineConfig) EngineConfig {
+    $cfg := clone_engine_config(base)
+    doc := xun.parse(raw)
+    if !doc.ok() { << cfg }
+    rt := doc.root()
+    if rt < 0 || !doc.is_dict(rt) { << cfg }
+    rd := xun_get_str(&doc, rt, "root_dir", "")
+    if rd.len > 0 { cfg.root_dir = rd }
+    cfg.api_port = xun_get_int(&doc, rt, "api_port", cfg.api_port)
+    if cfg.api_port <= 0 || cfg.api_port > 65535 { cfg.api_port = XUBOX_DEFAULT_API_PORT }
+    if doc.get(rt, "registry_mirrors") >= 0 {
+        raw_ms := xun_get_str_list(&doc, rt, "registry_mirrors")
+        $clean_ms := []string{}
+        for i in 0:raw_ms.len {
+            u := normalize_mirror_url(&raw_ms[i], false)
+            if u.len > 0 { clean_ms.push(u) }
+        }
+        cfg.registry_mirrors = clean_ms
+    } else if doc.get(rt, "registry_mirror") >= 0 {
+        mr_s := xun_get_str(&doc, rt, "registry_mirror", "")
+        cfg.registry_mirrors = parse_mirror_csv(&mr_s, false)
+    }
+    cfg.registry_mirror = strings.join(clone_strings(&cfg.registry_mirrors), ", ")
+    if doc.get(rt, "alpine_mirrors") >= 0 {
+        raw_am := xun_get_str_list(&doc, rt, "alpine_mirrors")
+        $clean_am := []string{}
+        for i in 0:raw_am.len {
+            u := normalize_mirror_url(&raw_am[i], true)
+            if u.len > 0 { clean_am.push(u) }
+        }
+        if clean_am.len > 0 {
+            cfg.alpine_mirrors = clone_strings(&clean_am)
+        }
+    }
+    cfg.proxy = xun_get_str(&doc, rt, "proxy", cfg.proxy + "")
+    cfg.vm_cpus = xun_get_int(&doc, rt, "vm_cpus", cfg.vm_cpus)
+    if cfg.vm_cpus < 1 { cfg.vm_cpus = 1 }
+    if cfg.vm_cpus > 16 { cfg.vm_cpus = 16 }
+    cfg.vm_memory_mb = xun_get_int(&doc, rt, "vm_memory_mb", cfg.vm_memory_mb)
+    if cfg.vm_memory_mb < 256 { cfg.vm_memory_mb = 256 }
+    cfg.vm_disk_gb = xun_get_int(&doc, rt, "vm_disk_gb", cfg.vm_disk_gb)
+    if cfg.vm_disk_gb < 1 { cfg.vm_disk_gb = 1 }
+    cfg.default_network = xun_get_str(&doc, rt, "default_network", "bridge")
+    cfg.auto_start_vm = xun_get_bool(&doc, rt, "auto_start_vm", true)
+    cfg.default_registry_user = xun_get_str(&doc, rt, "default_registry_user", "")
+    lang_raw := xun_get_str(&doc, rt, "language", cfg.language + "")
+    cfg.language = normalize_lang_setting(&lang_raw)
+
+    $src_n := rt
+    cn := doc.get(rt, "containers")
+    if cn >= 0 && doc.is_dict(cn) {
+        src_n = cn
+    }
+    hip := strings.trim_space(&xun_get_str(&doc, src_n, "default_host_ip", cfg.default_host_ip + ""))
+    if hip.len > 0 { cfg.default_host_ip = hip }
+    if doc.get(src_n, "dns") >= 0 {
+        raw_dns := xun_get_str_list(&doc, src_n, "dns")
+        $clean_dns := []string{}
+        for i in 0:raw_dns.len {
+            dv := strings.trim_space(&raw_dns[i])
+            if dv.len > 0 { clean_dns.push(dv) }
+        }
+        cfg.container_dns = clean_dns
+    }
+    if doc.get(src_n, "default_memory") >= 0 {
+        ms := strings.trim_space(&xun_get_str(&doc, src_n, "default_memory", ""))
+        if ms.len == 0 || ms == "0" { cfg.default_memory_bytes = 0 }
+        else { cfg.default_memory_bytes = try_parse_bytes(&ms, 0) }
+    }
+    if doc.get(src_n, "default_cpus") >= 0 {
+        cs := strings.trim_space(&xun_get_str(&doc, src_n, "default_cpus", ""))
+        if cs.len == 0 || cs == "0" { cfg.default_cpus_milli = 0 }
+        else { cfg.default_cpus_milli = try_parse_cpus(&cs, 0) }
+    }
+    pl := xun_get_int(&doc, src_n, "default_pids_limit", cfg.default_pids_limit)
+    if pl < 0 { cfg.default_pids_limit = 0 } else { cfg.default_pids_limit = pl }
+    rs := strings.trim_space(&xun_get_str(&doc, src_n, "default_restart", cfg.default_restart + ""))
+    if rs.len > 0 { cfg.default_restart = rs }
+    if doc.get(src_n, "log_max_size") >= 0 {
+        ls := strings.trim_space(&xun_get_str(&doc, src_n, "log_max_size", ""))
+        if ls.len == 0 || ls == "0" { cfg.log_max_bytes = 0 }
+        else { cfg.log_max_bytes = try_parse_bytes(&ls, 10485760) }
+    }
+    << cfg
+}
+
+pub fn try_save_engine_config(root &string, cfg &EngineConfig) int {
+    << save_engine_config(root, cfg) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn load_engine_config(root string) EngineConfig {
+    $r := root + ""
+    if r.len == 0 { r = default_root_dir() }
+    base := default_engine_config(r + "")
+    p := config_path_for(&r)
+    raw := try_read_str(&p)
+    if raw.len > 0 {
+        << parse_engine_config_doc(&raw, &base)
+    }
+    $seeded := clone_engine_config(&base)
+    tpl_p := find_bundled_config_template()
+    if tpl_p.len > 0 {
+        tpl_raw := try_read_str(&tpl_p)
+        if tpl_raw.len > 0 {
+            seeded = parse_engine_config_doc(&tpl_raw, &base)
+            seeded.root_dir = r + ""
+        }
+    }
+    _ := try_save_engine_config(&r, &seeded)
+    << seeded
+}
+
+pub fn save_engine_config(root &string, cfg &EngineConfig) int {
+    os.mkdir_all(root + "") >>>
+    $rmirrors := []string{}
+    if cfg.registry_mirrors.len > 0 {
+        for i in 0:cfg.registry_mirrors.len {
+            u := normalize_mirror_url(&cfg.registry_mirrors[i], false)
+            if u.len > 0 { rmirrors.push(u) }
+        }
+    } else if strings.trim_space(&cfg.registry_mirror).len > 0 {
+        rmirrors = parse_mirror_csv(&cfg.registry_mirror, false)
+    }
+    $amirrors := []string{}
+    for i in 0:cfg.alpine_mirrors.len {
+        u := normalize_mirror_url(&cfg.alpine_mirrors[i], true)
+        if u.len > 0 { amirrors.push(u) }
+    }
+    if amirrors.len == 0 {
+        def_c := default_engine_config(*root + "")
+        amirrors = clone_strings(&def_c.alpine_mirrors)
+    }
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    _ := d.add_str(rt, "root_dir", cfg.root_dir + "")
+    _ := d.add_int(rt, "api_port", cfg.api_port)
+    _ := d.add_str(rt, "language", normalize_lang_setting(&cfg.language))
+    rm_node := d.add_list(rt, "registry_mirrors")
+    for i in 0:rmirrors.len { _ := d.push_str(rm_node, rmirrors[i] + "") }
+    am_node := d.add_list(rt, "alpine_mirrors")
+    for i in 0:amirrors.len { _ := d.push_str(am_node, amirrors[i] + "") }
+    _ := d.add_str(rt, "proxy", cfg.proxy + "")
+    _ := d.add_int(rt, "vm_cpus", cfg.vm_cpus)
+    _ := d.add_int(rt, "vm_memory_mb", cfg.vm_memory_mb)
+    _ := d.add_int(rt, "vm_disk_gb", cfg.vm_disk_gb)
+    _ := d.add_str(rt, "default_network", cfg.default_network + "")
+    _ := d.add_bool(rt, "auto_start_vm", cfg.auto_start_vm)
+    _ := d.add_str(rt, "default_registry_user", cfg.default_registry_user + "")
+    cn := d.add_dict(rt, "containers")
+    $def_ip := cfg.default_host_ip + ""
+    if def_ip.len == 0 { def_ip = "0.0.0.0" }
+    _ := d.add_str(cn, "default_host_ip", def_ip)
+    dns_n := d.add_list(cn, "dns")
+    for i in 0:cfg.container_dns.len { _ := d.push_str(dns_n, cfg.container_dns[i] + "") }
+    _ := d.add_str(cn, "default_memory", format_bytes_config(cfg.default_memory_bytes))
+    _ := d.add_str(cn, "default_cpus", format_cpus_milli(cfg.default_cpus_milli))
+    _ := d.add_int(cn, "default_pids_limit", cfg.default_pids_limit)
+    $def_rs := cfg.default_restart + ""
+    if def_rs.len == 0 { def_rs = "no" }
+    _ := d.add_str(cn, "default_restart", def_rs)
+    _ := d.add_str(cn, "log_max_size", format_bytes_config(cfg.log_max_bytes))
+    p := config_path_for(root)
+    txt := d.to_xun()
+    << write_text_atomic(p, &txt) >>>
+}
+
+pub fn write_text_atomic(path string, body &string) int {
+    dir := filepath.dir(&path)
+    if dir.len > 0 && dir != "." {
+        os.mkdir_all(dir + "") >>>
+    }
+    tmp := path + ".tmp." + strconv.itoa(os.getpid())
+    _ := os.write(tmp + "", body + "") >>>
+    _ := os.rename(tmp + "", path + "") >>> (e) {
+        _ := try_remove(&tmp)
+        >> e
+    }
+    << 0
+}

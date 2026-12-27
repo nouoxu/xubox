@@ -1,0 +1,302 @@
+@internal/desktop
+
+#math
+#ui/widgets
+
+pub fn layout_desktop_ui(m $&DesktopUI, s $&widgets.Screen) int {
+    w := math.max(1080.0, s.width())
+    h := math.max(700.0, s.height())
+    sw := 240.0
+    pad := 22.0
+    gap := 12.0
+    row := 36.0
+    fh := 62.0
+
+    // ===== Left Sidebar =====
+    s.place(m.card_sidebar, 0.0, 0.0, sw, h) >>>
+    s.place(m.ic_brand, 20.0, 22.0, 22.0, 22.0) >>>
+    s.place(m.lbl_brand, 48.0, 18.0, sw - 64.0, 30.0) >>>
+    s.place(m.lbl_subtitle, 20.0, 50.0, sw - 36.0, 22.0) >>>
+
+    nav_x := 14.0
+    nav_w := sw - 28.0
+    s.place(m.btn_nav_ctrs, nav_x, 88.0, nav_w, 38.0) >>>
+    s.place(m.btn_nav_imgs, nav_x, 132.0, nav_w, 38.0) >>>
+    s.place(m.btn_nav_net, nav_x, 176.0, nav_w, 38.0) >>>
+    s.place(m.btn_nav_cluster, nav_x, 220.0, nav_w, 38.0) >>>
+    s.place(m.btn_nav_cfg, nav_x, 264.0, nav_w, 38.0) >>>
+
+    // Bottom Language Selector & Engine Status Dock inside Sidebar
+    dock_y := h - 196.0
+    s.place(m.ic_lang, 18.0, dock_y - 36.0, 16.0, 16.0) >>>
+    s.place(m.sel_sidebar_lang, 40.0, dock_y - 45.0, sw - 56.0, 34.0) >>>
+    s.place(m.div_top, 14.0, dock_y, sw - 28.0, 2.0) >>>
+    b1 := cjk_aware_badge_size(s, m.badge_engine, &m.badge_eng_txt, m.is_hostless)
+    b2 := cjk_aware_badge_size(s, m.badge_ctrs, &m.badge_ctrs_txt, m.is_hostless)
+    b3 := cjk_aware_badge_size(s, m.badge_imgs, &m.badge_imgs_txt, m.is_hostless)
+    s.place(m.badge_engine, 16.0, dock_y + 14.0, b1.width, b1.height) >>>
+    s.place(m.badge_ctrs, 16.0, dock_y + 44.0, b2.width, b2.height) >>>
+    s.place(m.badge_imgs, 16.0 + b2.width + 8.0, dock_y + 44.0, b3.width, b3.height) >>>
+    s.place(m.lbl_api_info, 16.0, dock_y + 76.0, sw - 32.0, 22.0) >>>
+    half_bw := (sw - 32.0 - 8.0) * 0.5
+    s.place(m.btn_hdr_start, 16.0, dock_y + 104.0, half_bw, row) >>>
+    s.place(m.btn_hdr_stop_all, 16.0 + half_bw + 8.0, dock_y + 104.0, half_bw, row) >>>
+    s.place(m.btn_hdr_refresh, 16.0, dock_y + 146.0, sw - 32.0, row) >>>
+
+    // ===== Main Right Workspace =====
+    cx := sw + pad
+    cw := math.max(780.0, w - cx - pad)
+    body_y := 18.0
+    body_h := math.max(480.0, h - body_y - 44.0)
+
+    s.set_visible(m.grp_ctrs, m.active_tab == UI_TAB_CONTAINERS) >>>
+    s.set_visible(m.grp_imgs, m.active_tab == UI_TAB_IMAGES) >>>
+    s.set_visible(m.grp_net, m.active_tab == UI_TAB_NET_COMPOSE) >>>
+    s.set_visible(m.grp_cluster, m.active_tab == UI_TAB_CLUSTER) >>>
+    s.set_visible(m.grp_cfg, m.active_tab == UI_TAB_MACHINE) >>>
+
+    if m.active_tab == UI_TAB_CONTAINERS {
+        s.place(m.grp_ctrs, cx, body_y, cw, body_h) >>>
+        s.place(m.lbl_hdr_ctrs, 0.0, 2.0, 136.0, 32.0) >>>
+        w_tog := 134.0
+        w_cfg_run := 198.0
+        w_srch := math.max(180.0, cw - 142.0 - w_cfg_run - w_tog - 20.0)
+        s.place(m.fld_ctr_search, 142.0, 1.0, w_srch, row) >>>
+        s.place(m.btn_run_cfg_file, cw - w_tog - 10.0 - w_cfg_run, 1.0, w_cfg_run, row) >>>
+        s.place(m.btn_toggle_create, cw - w_tog, 1.0, w_tog, row) >>>
+
+        $tbl_y := 48.0
+        s.set_visible(m.card_run, m.show_create_panel) >>>
+        s.set_visible(m.fld_run_image, m.show_create_panel) >>>
+        s.set_visible(m.fld_run_name, m.show_create_panel) >>>
+        s.set_visible(m.fld_run_ports, m.show_create_panel) >>>
+        s.set_visible(m.sel_run_mem, m.show_create_panel) >>>
+        s.set_visible(m.fld_run_vol, m.show_create_panel) >>>
+        s.set_visible(m.btn_pick_vol, m.show_create_panel) >>>
+        s.set_visible(m.fld_run_cmd, m.show_create_panel) >>>
+        s.set_visible(m.btn_run_ctr, m.show_create_panel) >>>
+        if m.show_create_panel {
+            card_h := 168.0
+            s.place(m.card_run, 0.0, 48.0, cw, card_h) >>>
+            ip := 16.0
+            iw := cw - ip * 2.0
+            w_img := iw * 0.34
+            w_nm := iw * 0.19
+            w_pt := iw * 0.24
+            w_mem := math.max(132.0, iw - w_img - w_nm - w_pt - gap * 3.0)
+            s.place(m.fld_run_image, ip, 58.0, w_img, fh) >>>
+            s.place(m.fld_run_name, ip + w_img + gap, 58.0, w_nm, fh) >>>
+            s.place(m.fld_run_ports, ip + w_img + w_nm + gap * 2.0, 58.0, w_pt, fh) >>>
+            s.place(m.sel_run_mem, ip + w_img + w_nm + w_pt + gap * 3.0, 84.0, w_mem, row) >>>
+
+            r2 := 138.0
+            w_btn_run := 132.0
+            w_pick := 132.0
+            w_vol := iw * 0.33
+            w_cmd := math.max(140.0, iw - w_vol - w_pick - w_btn_run - gap * 3.0)
+            s.place(m.fld_run_vol, ip, r2, w_vol, fh) >>>
+            s.place(m.btn_pick_vol, ip + w_vol + gap, r2 + 26.0, w_pick, row) >>>
+            s.place(m.fld_run_cmd, ip + w_vol + w_pick + gap * 2.0, r2, w_cmd, fh) >>>
+            s.place(m.btn_run_ctr, ip + iw - w_btn_run, r2 + 26.0, w_btn_run, row) >>>
+            tbl_y = 48.0 + card_h + 12.0
+        }
+
+        det_h := 236.0
+        dy := body_h - det_h
+        tbl_h := math.max(140.0, dy - tbl_y - 12.0)
+        s.place(m.tbl_ctrs, 0.0, tbl_y, cw, tbl_h) >>>
+        tw := math.max(600.0, cw - 16.0)
+        s.set_table_column(m.tbl_ctrs, 0, tw * 0.13, 0.0) >>>
+        s.set_table_column(m.tbl_ctrs, 1, tw * 0.15, 0.0) >>>
+        s.set_table_column(m.tbl_ctrs, 2, tw * 0.18, 0.0) >>>
+        s.set_table_column(m.tbl_ctrs, 3, tw * 0.09, 0.0) >>>
+        s.set_table_column(m.tbl_ctrs, 4, tw * 0.12, 0.0) >>>
+        s.set_table_column(m.tbl_ctrs, 5, tw * 0.18, 0.0) >>>
+        s.set_table_column(m.tbl_ctrs, 6, tw * 0.15, 0.0) >>>
+
+        s.place(m.card_ctr_detail, 0.0, dy, cw, det_h) >>>
+        s.place(m.lbl_ctr_detail, 16.0, dy + 12.0, cw - 32.0, 22.0) >>>
+        ay := dy + 40.0
+        ah := 36.0
+        $dx := 16.0
+        s.place(m.btn_ctr_start, dx, ay, 94.0, ah) >>> dx += 102.0
+        s.place(m.btn_ctr_stop, dx, ay, 94.0, ah) >>> dx += 102.0
+        s.place(m.btn_ctr_logs, dx, ay, 94.0, ah) >>> dx += 102.0
+        s.place(m.btn_ctr_inspect, dx, ay, 128.0, ah) >>> dx += 136.0
+        w_rm := 96.0
+        w_exec := 94.0
+        w_ecmd := math.max(120.0, cw - 16.0 - dx - w_exec - w_rm - 16.0)
+        s.place(m.fld_ctr_exec_cmd, dx, ay, w_ecmd, ah) >>>
+        s.place(m.btn_ctr_exec, dx + w_ecmd + 8.0, ay, w_exec, ah) >>>
+        s.place(m.btn_ctr_rm, cw - 16.0 - w_rm, ay, w_rm, ah) >>>
+        s.place(m.txt_ctr_output, 16.0, dy + 86.0, cw - 32.0, det_h - 100.0) >>>
+    }
+
+    if m.active_tab == UI_TAB_IMAGES {
+        s.place(m.grp_imgs, cx, body_y, cw, body_h) >>>
+        s.place(m.lbl_hdr_imgs, 0.0, 2.0, 136.0, 32.0) >>>
+        s.place(m.fld_img_search, 142.0, 1.0, cw - 142.0, row) >>>
+
+        card_h := 94.0
+        s.place(m.card_img_ops, 0.0, 48.0, cw, card_h) >>>
+        w_pull := 96.0
+        w_bld := 98.0
+        w_sgn := 122.0
+        w_vfy := 100.0
+        f_w := math.max(180.0, cw - 32.0 - w_pull - w_bld - w_sgn - w_vfy - 24.0 - 12.0)
+        s.place(m.fld_img_ref, 16.0, 60.0, f_w, fh) >>>
+        $ix := 16.0 + f_w + 12.0
+        s.place(m.btn_img_pull, ix, 86.0, w_pull, row) >>> ix += w_pull + 8.0
+        s.place(m.btn_img_build, ix, 86.0, w_bld, row) >>> ix += w_bld + 8.0
+        s.place(m.btn_img_sign, ix, 86.0, w_sgn, row) >>> ix += w_sgn + 8.0
+        s.place(m.btn_img_verify, ix, 86.0, w_vfy, row) >>>
+
+        det_h := 68.0
+        tbl_y := 48.0 + card_h + 12.0
+        tbl_h := math.max(140.0, body_h - tbl_y - det_h - 12.0)
+        s.place(m.tbl_imgs, 0.0, tbl_y, cw, tbl_h) >>>
+        tw := math.max(600.0, cw - 16.0)
+        s.set_table_column(m.tbl_imgs, 0, tw * 0.14, 0.0) >>>
+        s.set_table_column(m.tbl_imgs, 1, tw * 0.34, 0.0) >>>
+        s.set_table_column(m.tbl_imgs, 2, tw * 0.14, 0.0) >>>
+        s.set_table_column(m.tbl_imgs, 3, tw * 0.14, 0.0) >>>
+        s.set_table_column(m.tbl_imgs, 4, tw * 0.10, 0.0) >>>
+        s.set_table_column(m.tbl_imgs, 5, tw * 0.14, 0.0) >>>
+
+        dy := body_h - det_h
+        s.place(m.card_img_detail, 0.0, dy, cw, det_h) >>>
+        s.place(m.lbl_img_detail, 16.0, dy + 22.0, cw - 170.0, 24.0) >>>
+        s.place(m.btn_img_rm, cw - 148.0, dy + 16.0, 132.0, row) >>>
+    }
+
+    if m.active_tab == UI_TAB_NET_COMPOSE {
+        s.place(m.grp_net, cx, body_y, cw, body_h) >>>
+        s.place(m.lbl_hdr_net, 0.0, 2.0, 340.0, 32.0) >>>
+
+        card_h := 168.0
+        s.place(m.card_net_ops, 0.0, 48.0, cw, card_h) >>>
+        s.place(m.fld_net_name, 16.0, 58.0, cw - 182.0, fh) >>>
+        s.place(m.btn_net_create, cw - 154.0, 84.0, 138.0, row) >>>
+
+        s.place(m.fld_compose_path, 16.0, 138.0, cw - 456.0, fh) >>>
+        s.place(m.btn_compose_pick, cw - 428.0, 164.0, 130.0, row) >>>
+        s.place(m.btn_compose_up, cw - 290.0, 164.0, 130.0, row) >>>
+        s.place(m.btn_compose_down, cw - 152.0, 164.0, 136.0, row) >>>
+
+        tbl_y := 48.0 + card_h + 12.0
+        tbl_h := math.max(140.0, body_h - tbl_y - 36.0)
+        s.place(m.tbl_nets, 0.0, tbl_y, cw, tbl_h) >>>
+        tw := math.max(600.0, cw - 16.0)
+        s.set_table_column(m.tbl_nets, 0, tw * 0.22, 0.0) >>>
+        s.set_table_column(m.tbl_nets, 1, tw * 0.14, 0.0) >>>
+        s.set_table_column(m.tbl_nets, 2, tw * 0.16, 0.0) >>>
+        s.set_table_column(m.tbl_nets, 3, tw * 0.26, 0.0) >>>
+        s.set_table_column(m.tbl_nets, 4, tw * 0.22, 0.0) >>>
+        s.place(m.lbl_net_status, 2.0, body_h - 26.0, cw - 4.0, 24.0) >>>
+    }
+
+    if m.active_tab == UI_TAB_MACHINE {
+        s.place(m.grp_cfg, cx, body_y, cw, body_h) >>>
+        s.place(m.lbl_hdr_cfg, 0.0, 2.0, 264.0, 32.0) >>>
+        b_save := 128.0
+        b_vm := 118.0
+        b_prune := 142.0
+        $rx := cw
+        rx -= b_prune
+        s.place(m.btn_sys_prune, rx, 1.0, b_prune, row) >>> rx -= 8.0 + b_vm
+        s.place(m.btn_vm_stop, rx, 1.0, b_vm, row) >>> rx -= 8.0 + b_vm
+        s.place(m.btn_vm_start, rx, 1.0, b_vm, row) >>> rx -= 8.0 + b_save
+        s.place(m.btn_cfg_save, rx, 1.0, b_save, row) >>>
+
+        s.place(m.scr_cfg, 0.0, 48.0, cw, body_h - 48.0) >>>
+        fw := math.max(360.0, cw - 28.0)
+        third_w := (fw - gap * 2.0) / 3.0
+        $y := 8.0
+        s.place(m.lbl_sec_lang, 4.0, y, fw, 26.0) >>> y += 30.0
+        s.place(m.sel_cfg_lang, 4.0, y, math.min(280.0, third_w), row) >>> y += 52.0
+
+        s.place(m.lbl_sec_vm, 4.0, y, fw, 26.0) >>> y += 30.0
+        s.place(m.lbl_vm_info, 4.0, y, fw, 22.0) >>> y += 30.0
+        s.place(m.fld_cfg_root, 4.0, y, fw, fh) >>> y += 72.0
+        s.place(m.fld_cfg_port, 4.0, y, third_w, fh) >>>
+        s.place(m.fld_cfg_cpus, 4.0 + third_w + gap, y, third_w, fh) >>>
+        s.place(m.fld_cfg_mem, 4.0 + (third_w + gap) * 2.0, y, third_w, fh) >>> y += 72.0
+        s.place(m.sw_auto_vm, 4.0, y, fw, 34.0) >>> y += 46.0
+
+        s.place(m.div_cfg_1, 4.0, y, fw, 2.0) >>> y += 16.0
+        s.place(m.lbl_sec_mirror, 4.0, y, fw, 26.0) >>> y += 30.0
+        s.place(m.fld_cfg_mirror, 4.0, y, fw, fh) >>> y += 72.0
+        s.place(m.fld_cfg_proxy, 4.0, y, fw, fh) >>> y += 72.0
+
+        s.place(m.div_cfg_2, 4.0, y, fw, 2.0) >>> y += 16.0
+        s.place(m.lbl_sec_ctr, 4.0, y, fw, 26.0) >>> y += 30.0
+        s.place(m.fld_cfg_net, 4.0, y, third_w, fh) >>>
+        s.place(m.fld_cfg_hip, 4.0 + third_w + gap, y, third_w, fh) >>>
+        s.place(m.fld_cfg_restart, 4.0 + (third_w + gap) * 2.0, y, third_w, fh) >>> y += 72.0
+        s.place(m.fld_cfg_cmem, 4.0, y, third_w, fh) >>>
+        s.place(m.fld_cfg_ccpus, 4.0 + third_w + gap, y, third_w, fh) >>>
+        s.place(m.fld_cfg_clog, 4.0 + (third_w + gap) * 2.0, y, third_w, fh) >>> y += 72.0
+        s.place(m.fld_cfg_dns, 4.0, y, fw, fh) >>>
+    }
+
+    if m.active_tab == UI_TAB_CLUSTER {
+        s.place(m.grp_cluster, cx, body_y, cw, body_h) >>>
+        s.place(m.lbl_hdr_clu, 0.0, 2.0, 152.0, 32.0) >>>
+        bc := cjk_aware_badge_size(s, m.badge_clu_role, &m.badge_clu_txt, m.is_hostless)
+        s.place(m.badge_clu_role, 158.0, 6.0, bc.width, bc.height) >>>
+        s.place(m.btn_clu_init, cw - 158.0, 1.0, 158.0, row) >>>
+        s.place(m.btn_clu_reconcile, cw - 158.0 - 8.0 - 132.0, 1.0, 132.0, row) >>>
+
+        card_h := 94.0
+        s.place(m.card_clu_ops, 0.0, 48.0, cw, card_h) >>>
+        bw_pick := 130.0
+        bw_app := 144.0
+        bw_del := 130.0
+        f_w := math.max(200.0, cw - 32.0 - bw_pick - bw_app - bw_del - 16.0 - 12.0)
+        s.place(m.fld_clu_manifest, 16.0, 60.0, f_w, fh) >>>
+        $mx := 16.0 + f_w + 12.0
+        s.place(m.btn_clu_pick, mx, 86.0, bw_pick, row) >>> mx += bw_pick + 8.0
+        s.place(m.btn_clu_apply, mx, 86.0, bw_app, row) >>> mx += bw_app + 8.0
+        s.place(m.btn_clu_delete, mx, 86.0, bw_del, row) >>>
+
+        det_h := 236.0
+        tbl_y := 48.0 + card_h + 12.0
+        dy := body_h - det_h
+        tbl_h := math.max(140.0, dy - tbl_y - 12.0)
+        s.place(m.tbl_clu, 0.0, tbl_y, cw, tbl_h) >>>
+        tw := math.max(600.0, cw - 16.0)
+        s.set_table_column(m.tbl_clu, 0, tw * 0.11, 0.0) >>>
+        s.set_table_column(m.tbl_clu, 1, tw * 0.09, 0.0) >>>
+        s.set_table_column(m.tbl_clu, 2, tw * 0.11, 0.0) >>>
+        s.set_table_column(m.tbl_clu, 3, tw * 0.15, 0.0) >>>
+        s.set_table_column(m.tbl_clu, 4, tw * 0.06, 0.0) >>>
+        s.set_table_column(m.tbl_clu, 5, tw * 0.48, 0.0) >>>
+
+        s.place(m.card_clu_detail, 0.0, dy, cw, det_h) >>>
+        s.place(m.lbl_clu_detail, 16.0, dy + 12.0, cw - 32.0, 22.0) >>>
+        ay := dy + 40.0
+        ah := 36.0
+        $bx_c := 16.0
+        s.place(m.btn_clu_scale_down, bx_c, ay, 122.0, ah) >>> bx_c += 130.0
+        s.place(m.btn_clu_scale_up, bx_c, ay, 122.0, ah) >>> bx_c += 130.0
+        s.place(m.btn_clu_describe, bx_c, ay, 130.0, ah) >>> bx_c += 138.0
+        s.place(m.btn_clu_nodes, bx_c, ay, 138.0, ah) >>>
+        s.place(m.txt_clu_output, 16.0, dy + 86.0, cw - 32.0, det_h - 100.0) >>>
+    }
+
+    // ===== Workspace Footer =====
+    s.place(m.div_bottom, cx, h - 36.0, cw, 2.0) >>>
+    s.place(m.lbl_footer, cx, h - 28.0, cw, 22.0) >>>
+
+    // ===== Modal Centered =====
+    mw := 420.0
+    mh := 168.0
+    s.place(m.modal_confirm, (w - mw) * 0.5, (h - mh) * 0.5, mw, mh) >>>
+    s.place(m.btn_modal_cancel, mw - 244.0, mh - 52.0, 104.0, row) >>>
+    s.place(m.btn_modal_ok, mw - 132.0, mh - 52.0, 124.0, row) >>>
+
+    m.last_w = s.width()
+    m.last_h = s.height()
+    m.needs_layout = false
+    << 0
+}

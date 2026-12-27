@@ -1,0 +1,160 @@
+@internal/oci
+
+#crypto/ed25519
+#crypto/mldsa
+#crypto/sha256
+#encoding/hex
+#encoding/xun
+#errors
+#internal/core
+#os
+#strings
+#time
+
+const PQ_SIGN_CTX = "xubox-oci-v1"
+
+pub struct SignatureRecord {
+    pub repo_tag string
+    pub manifest_digest string
+    pub config_digest string
+    pub ed25519_pk_hex string
+    pub ed25519_sig_hex string
+    pub mldsa65_pk_hex string
+    pub mldsa65_sig_hex string
+    pub signed_at string
+}
+
+// ===== Hybrid Post-Quantum Image Signing (Ed25519 + ML-DSA-65) =====
+
+pub fn pq_canonical_payload(im &core.LocalImage) string {
+    $s := "XUBOX-PQ-SIG-v1\n" + im.digest + "\n" + im.config_digest + "\n"
+    for i in 0:im.layers.len {
+        s = s + im.layers[i] + "\n"
+    }
+    << s
+}
+
+fn ensure_pq_keys(root &string) int {
+    core.ensure_store_dirs(root) >>>
+    s_ed_sk := "keys/ed25519.sk"
+    s_ed_pk := "keys/ed25519.pk"
+    s_ml_sd := "keys/mldsa65.seed"
+    s_ml_pk := "keys/mldsa65.pk"
+    p_ed_sk := core.path_join2(root, &s_ed_sk)
+    p_ml_sd := core.path_join2(root, &s_ml_sd)
+    $need := false
+    if core.try_stat_ex(&p_ed_sk).size <= 0 { need = true }
+    if core.try_stat_ex(&p_ml_sd).size <= 0 { need = true }
+    if !need { << 0 }
+    ed_priv := ed25519.generate_key()
+    ed_pub := ed25519.public(&ed_priv)
+    ml_priv := mldsa.generate_key()
+    ml_pub := ml_priv.public_key()
+    ml_seed := ml_priv.seed_bytes()
+    ml_pub_b := ml_pub.bytes()
+
+    h1 := hex.encode_to_string(ed_priv)
+    h2 := hex.encode_to_string(ed_pub)
+    h3 := hex.encode_to_string(ml_seed)
+    h4 := hex.encode_to_string(ml_pub_b)
+    _ := core.write_text_atomic(p_ed_sk, &h1) >>>
+    _ := core.write_text_atomic(core.path_join2(root, &s_ed_pk), &h2) >>>
+    _ := core.write_text_atomic(p_ml_sd, &h3) >>>
+    _ := core.write_text_atomic(core.path_join2(root, &s_ml_pk), &h4) >>>
+        << 0
+}
+
+pub fn sig_file_for_digest(root &string, manifest_digest &string) string {
+    sub := "signatures/" + core.strip_sha256_prefix(manifest_digest) + ".xun"
+    << core.path_join2(root, &sub)
+}
+
+pub fn xubox_sign_image(root &string, repo_tag &string) SignatureRecord {
+    ensure_pq_keys(root) >>>
+    $im := find_local_image(root, repo_tag) >>>
+    // Verify blobs intact before signing
+    mf_raw := store_get_blob(root, &im.digest) >>>
+    if "sha256:" + sha256.sum256(mf_raw + "") != im.digest {
+        >> errors.new("refusing to sign: manifest blob hash mismatch")
+    }
+    cfg_raw := store_get_blob(root, &im.config_digest) >>>
+    if "sha256:" + sha256.sum256(cfg_raw + "") != im.config_digest {
+        >> errors.new("refusing to sign: config blob hash mismatch")
+    }
+    payload := pq_canonical_payload(&im)
+    s_ed_sk := "keys/ed25519.sk"
+    s_ml_sd := "keys/mldsa65.seed"
+    ed_priv := hex.decode_string(strings.trim_space(&os.read(core.path_join2(root, &s_ed_sk)) >>>)) >>>
+    ed_pub := ed25519.public(&ed_priv)
+    ed_sig := ed25519.sign(&ed_priv, &payload)
+
+    ml_seed := hex.decode_string(strings.trim_space(&os.read(core.path_join2(root, &s_ml_sd)) >>>)) >>>
+    ml_priv := mldsa.new_private_key_from_seed(&ml_seed) >>>
+    ml_pub := ml_priv.public_key()
+    ctx := PQ_SIGN_CTX
+    ml_sig := ml_priv.sign_with_context(&payload, &ctx) >>>
+
+    rec := SignatureRecord{
+        repo_tag: im.repo_tag + "",
+        manifest_digest: im.digest + "",
+        config_digest: im.config_digest + "",
+        ed25519_pk_hex: hex.encode_to_string(ed_pub),
+        ed25519_sig_hex: hex.encode_to_string(ed_sig),
+        mldsa65_pk_hex: hex.encode_to_string(ml_pub.bytes()),
+        mldsa65_sig_hex: hex.encode_to_string(ml_sig),
+        signed_at: time.now_time().format_rfc3339()
+    }
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    _ := d.add_str(rt, "scheme", "ed25519+mldsa65")
+    _ := d.add_str(rt, "repo_tag", rec.repo_tag + "")
+    _ := d.add_str(rt, "manifest_digest", rec.manifest_digest + "")
+    _ := d.add_str(rt, "config_digest", rec.config_digest + "")
+    _ := d.add_str(rt, "ed25519_pk", rec.ed25519_pk_hex + "")
+    _ := d.add_str(rt, "ed25519_sig", rec.ed25519_sig_hex + "")
+    _ := d.add_str(rt, "mldsa65_pk", rec.mldsa65_pk_hex + "")
+    _ := d.add_str(rt, "mldsa65_sig", rec.mldsa65_sig_hex + "")
+    _ := d.add_str(rt, "signed_at", rec.signed_at + "")
+    txt := d.to_xun()
+    _ := core.write_text_atomic(sig_file_for_digest(root, &im.digest), &txt) >>>
+    im.signed = true
+    _ := upsert_local_image(root, &im) >>>
+        << rec
+}
+
+pub fn xubox_verify_image(root &string, repo_tag &string) bool {
+    im := find_local_image(root, repo_tag) >>>
+    sp := sig_file_for_digest(root, &im.digest)
+    raw := os.read(sp) >>>
+    d := xun.parse(&raw)
+    if !d.ok() { >> errors.new("corrupt signature record") }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) { >> errors.new("invalid signature record") }
+
+    // 1. Re-hash stored manifest and config blobs to detect disk tampering
+    mf_raw := store_get_blob(root, &im.digest) >>>
+    if "sha256:" + sha256.sum256(mf_raw + "") != im.digest {
+        >> errors.new("verification failed: manifest blob tampered on disk")
+    }
+    cfg_raw := store_get_blob(root, &im.config_digest) >>>
+    if "sha256:" + sha256.sum256(cfg_raw + "") != im.config_digest {
+        >> errors.new("verification failed: config blob tampered on disk")
+    }
+
+    // 2. Verify Ed25519 (RFC 8032) + ML-DSA-65 (NIST FIPS 204) hybrid signatures
+    payload := pq_canonical_payload(&im)
+    ed_pk := hex.decode_string(core.xun_get_str(&d, rt, "ed25519_pk", "")) >>>
+    ed_sig := hex.decode_string(core.xun_get_str(&d, rt, "ed25519_sig", "")) >>>
+    if !ed25519.verify(&ed_pk, &payload, &ed_sig) {
+        >> errors.new("verification failed: Ed25519 signature invalid")
+    }
+    ml_pk_b := hex.decode_string(core.xun_get_str(&d, rt, "mldsa65_pk", "")) >>>
+    ml_sig := hex.decode_string(core.xun_get_str(&d, rt, "mldsa65_sig", "")) >>>
+    ml_pk := mldsa.new_public_key(&ml_pk_b) >>>
+    ctx := PQ_SIGN_CTX
+    if !mldsa.verify_with_context(&ml_pk, &payload, &ctx, &ml_sig) {
+        >> errors.new("verification failed: ML-DSA-65 post-quantum signature invalid")
+    }
+    << true
+}

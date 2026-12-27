@@ -1,0 +1,686 @@
+@internal/vmm
+
+#ffi
+#internal/core
+#os
+#path/filepath
+#strings
+
+// Pure-Xu VirtIO-9P (9P2000.L) Server for Zero-Dependency Host Directory Sharing
+const P9_TLERROR = 6
+
+const P9_RLERROR = 7
+
+const P9_TSTATFS = 8
+
+const P9_RSTATFS = 9
+
+const P9_TLOPEN = 12
+
+const P9_RLOPEN = 13
+
+const P9_TLCREATE = 14
+
+const P9_RLCREATE = 15
+
+const P9_TSYMLINK = 16
+
+const P9_RSYMLINK = 17
+
+const P9_TRENAME = 20
+
+const P9_RRENAME = 21
+
+const P9_TREADLINK = 22
+
+const P9_RREADLINK = 23
+
+const P9_TGETATTR = 24
+
+const P9_RGETATTR = 25
+
+const P9_TSETATTR = 26
+
+const P9_RSETATTR = 27
+
+const P9_TREADDIR = 40
+
+const P9_RREADDIR = 41
+
+const P9_TFSYNC = 50
+
+const P9_RFSYNC = 51
+
+const P9_TMKDIR = 72
+
+const P9_RMKDIR = 73
+
+const P9_TRENAMEAT = 74
+
+const P9_RRENAMEAT = 75
+
+const P9_TUNLINKAT = 76
+
+const P9_RUNLINKAT = 77
+
+const P9_TVERSION = 100
+
+const P9_RVERSION = 101
+
+const P9_TAUTH = 102
+
+const P9_TATTACH = 104
+
+const P9_RATTACH = 105
+
+const P9_TWALK = 110
+
+const P9_RWALK = 111
+
+const P9_TREAD = 116
+
+const P9_RREAD = 117
+
+const P9_TWRITE = 118
+
+const P9_RWRITE = 119
+
+const P9_TCLUNK = 120
+
+const P9_RCLUNK = 121
+
+const P9_TREMOVE = 122
+
+const P9_RREMOVE = 123
+
+const P9_QTDIR = 0x80
+
+const P9_QTSYMLINK = 0x02
+
+const P9_QTFILE = 0x00
+
+const P9_ENOENT = 2
+
+const P9_EIO = 5
+
+const P9_EBADF = 9
+
+const P9_EEXIST = 17
+
+const P9_ENOTDIR = 20
+
+const P9_EISDIR = 21
+
+const P9_EINVAL = 22
+
+const P9_EOPNOTSUPP = 95
+
+const P9_S_IFDIR = 16384
+
+const P9_S_IFREG = 32768
+
+const P9_S_IFLNK = 40960
+
+pub struct P9Fid {
+    pub fid int
+    pub path string
+}
+
+pub struct P9State {
+    pub root_dir string
+    pub msize int
+    pub fids []P9Fid
+}
+
+pub fn new_virtio_9p_dev(irq_intid int, tag string) VirtioMmioDev {
+    $cfg := []int{}
+    cfg.push(tag.len & 255)
+    cfg.push((tag.len >> 8) & 255)
+    for i in 0:tag.len {
+        cfg.push(tag[i] & 255)
+    }
+    // VIRTIO_9P_MOUNT_TAG = bit 0
+    << new_virtio_mmio_dev(9, irq_intid, 1, 1, &cfg)
+}
+
+pub fn new_p9_state(root_dir string) P9State {
+    $r := strings.trim_right(&root_dir, "/\\")
+    if r.len == 0 {
+        if const @target_os == "windows" { r = "C:\\" }
+        else { r = "/" }
+    }
+    << P9State{root_dir: r, msize: 65536, fids: []P9Fid{}}
+}
+
+fn p9_find_fid(st &P9State, fid int) int {
+    for i in 0:st.fids.len {
+        if st.fids[i].fid == fid { << i }
+    }
+    << -1
+}
+
+fn p9_set_fid(st $&P9State, fid int, path string) {
+    idx := p9_find_fid(&*st, fid)
+    if idx >= 0 {
+        st.fids[idx].path = path
+        <<
+    }
+    st.fids.push(P9Fid{fid: fid, path: path})
+}
+
+fn p9_del_fid(st $&P9State, fid int) {
+    idx := p9_find_fid(&*st, fid)
+    if idx < 0 { << }
+    $kept := []P9Fid{}
+    for i in 0:st.fids.len {
+        if i != idx {
+            kept.push(P9Fid{fid: st.fids[i].fid, path: st.fids[i].path + ""})
+        }
+    }
+    st.fids = kept
+}
+
+fn p9_fid_path(st &P9State, fid int) string {
+    idx := p9_find_fid(st, fid)
+    if idx < 0 { << "" }
+    << st.fids[idx].path + ""
+}
+
+fn p9_join_safe(root &string, base &string, name &string) string {
+    if *name == "." || name.len == 0 { << *base + "" }
+    if *name == ".." {
+        if *base == *root { << *root + "" }
+        parent := filepath.dir(base)
+        if !strings.has_prefix(&parent, *root) { << *root + "" }
+        << parent
+    }
+    if strings.contains(name, "/") || strings.contains(name, "\\") {
+        << ""
+    }
+    sub := *name + ""
+    joined := core.path_join2(base, &sub)
+    if !strings.has_prefix(&joined, *root) {
+        << ""
+    }
+    << joined
+}
+
+fn p9_read_str(req &string, off $&int) string {
+    if *off + 2 > req.len { << "" }
+    n := vmm_u16_le(req, *off)
+    *off += 2
+    if *off + n > req.len { << "" }
+    s := (*req)[(*off):(*off + n)]
+    *off += n
+    << s
+}
+
+fn p9_push_str(out $&string, s &string) {
+    vmm_push_u16_le(out, s.len)
+    for i in 0:s.len {
+        out.push_byte((*s)[i] & 255)
+    }
+}
+
+fn p9_hash_path_id(p &string) int {
+    $h := 1469598103934665603
+    for i in 0:p.len {
+        h = (h ^ ((*p)[i] & 255)) * 1099511628211
+    }
+    << h
+}
+
+fn p9_qid_from_stat(st &os.StatInfo, path &string) string {
+    $qtype := P9_QTFILE
+    if st.is_dir { qtype = P9_QTDIR }
+    else if (st.mode & 61440) == P9_S_IFLNK { qtype = P9_QTSYMLINK }
+    $qid_path := st.ino
+    if qid_path == 0 { qid_path = p9_hash_path_id(path) }
+    $out := ""
+    out.push_byte(qtype)
+    vmm_push_u32_le($&out, 0)
+    vmm_push_u64_le($&out, qid_path)
+    << out
+}
+
+fn p9_stat_mode_linux(st &os.StatInfo) int {
+    perm := st.mode & 4095
+    if st.is_dir {
+        $p := perm
+        if p == 0 { p = 493 } // 0755
+        << P9_S_IFDIR | p
+    }
+    if (st.mode & 61440) == P9_S_IFLNK {
+        << P9_S_IFLNK | 511 // 0777
+    }
+    $p := perm
+    if p == 0 { p = 420 } // 0644
+    << P9_S_IFREG | p
+}
+
+fn p9_wrap_msg(mtype int, tag int, payload &string) string {
+    $out := ""
+    vmm_push_u32_le($&out, 7 + payload.len)
+    out.push_byte(mtype & 255)
+    vmm_push_u16_le($&out, tag)
+    << out + *payload
+}
+
+fn p9_err(tag int, errno int) string {
+    $p := ""
+    vmm_push_u32_le($&p, errno)
+    << p9_wrap_msg(P9_RLERROR, tag, &p)
+}
+
+fn p9_try_stat(path &string) os.StatInfo {
+    << os.lstat(path + "") >>> (e) {
+        _ := e.msg()
+        << core.empty_stat_info()
+    }
+}
+
+fn p9_exists(path &string) bool {
+    _ := os.lstat(path + "") >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn p9_handle_request(st $&P9State, req &string) string {
+    if req.len < 7 { << "" }
+    mtype := (*req)[4] & 255
+    tag := vmm_u16_le(req, 5)
+    $off := 7
+
+    if mtype == P9_TVERSION {
+        $msz := vmm_u32_le(req, off)
+        off += 4
+        if msz > 65536 || msz < 4096 { msz = 65536 }
+        st.msize = msz
+        ver := "9P2000.L"
+        $p := ""
+        vmm_push_u32_le($&p, msz)
+        p9_push_str($&p, &ver)
+        << p9_wrap_msg(P9_RVERSION, tag, &p)
+    }
+    if mtype == P9_TAUTH {
+        << p9_err(tag, P9_EOPNOTSUPP)
+    }
+    if mtype == P9_TATTACH {
+        fid := vmm_u32_le(req, off)
+        p9_set_fid(st, fid, st.root_dir + "")
+        si := p9_try_stat(&st.root_dir)
+        qid := p9_qid_from_stat(&si, &st.root_dir)
+        << p9_wrap_msg(P9_RATTACH, tag, &qid)
+    }
+    if mtype == P9_TCLUNK || mtype == P9_TFSYNC {
+        fid := vmm_u32_le(req, off)
+        if mtype == P9_TCLUNK {
+            p9_del_fid(st, fid)
+            empty := ""
+            << p9_wrap_msg(P9_RCLUNK, tag, &empty)
+        }
+        empty := ""
+        << p9_wrap_msg(P9_RFSYNC, tag, &empty)
+    }
+    if mtype == P9_TWALK {
+        fid := vmm_u32_le(req, off)
+        off += 4
+        newfid := vmm_u32_le(req, off)
+        off += 4
+        nwname := vmm_u16_le(req, off)
+        off += 2
+        base := p9_fid_path(&*st, fid)
+        if base.len == 0 { << p9_err(tag, P9_EBADF) }
+        if nwname == 0 {
+            p9_set_fid(st, newfid, base)
+            $p := ""
+            vmm_push_u16_le($&p, 0)
+            << p9_wrap_msg(P9_RWALK, tag, &p)
+        }
+        $cur := base + ""
+        $qids := ""
+        $nwqid := 0
+        for _ in 0:nwname {
+            name := p9_read_str(req, $&off)
+            nxt := p9_join_safe(&st.root_dir, &cur, &name)
+            if nxt.len == 0 || !p9_exists(&nxt) {
+                <-
+            }
+            si := p9_try_stat(&nxt)
+            qids = qids + p9_qid_from_stat(&si, &nxt)
+            cur = nxt
+            nwqid += 1
+        }
+        if nwqid == 0 {
+            << p9_err(tag, P9_ENOENT)
+        }
+        if nwqid == nwname {
+            p9_set_fid(st, newfid, cur)
+        }
+        $p := ""
+        vmm_push_u16_le($&p, nwqid)
+        p = p + qids
+        << p9_wrap_msg(P9_RWALK, tag, &p)
+    }
+    if mtype == P9_TGETATTR {
+        fid := vmm_u32_le(req, off)
+        path := p9_fid_path(&*st, fid)
+        if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_exists(&path) { << p9_err(tag, P9_ENOENT) }
+        si := p9_try_stat(&path)
+        qid := p9_qid_from_stat(&si, &path)
+        mode := p9_stat_mode_linux(&si)
+        nlink := si.nlink
+        $nl := nlink
+        if nl <= 0 { nl = 1 }
+        $p := ""
+        vmm_push_u64_le($&p, 0x7ff) // valid mask: BASIC
+        p = p + qid
+        vmm_push_u32_le($&p, mode)
+        vmm_push_u32_le($&p, 0) // uid mapped to root inside container
+        vmm_push_u32_le($&p, 0) // gid mapped to root inside container
+        vmm_push_u64_le($&p, nl)
+        vmm_push_u64_le($&p, 0) // rdev
+        vmm_push_u64_le($&p, si.size)
+        vmm_push_u64_le($&p, 4096) // blksize
+        vmm_push_u64_le($&p, (si.size + 511) / 512)
+        sec := si.mod_time_ns / 1000000000
+        nsec := si.mod_time_ns % 1000000000
+        // atime, mtime, ctime (sec, nsec)
+        for _ in 0:3 {
+            vmm_push_u64_le($&p, sec)
+            vmm_push_u64_le($&p, nsec)
+        }
+        // btime, gen, data_version (0)
+        for _ in 0:4 {
+            vmm_push_u64_le($&p, 0)
+        }
+        << p9_wrap_msg(P9_RGETATTR, tag, &p)
+    }
+    if mtype == P9_TSETATTR {
+        fid := vmm_u32_le(req, off)
+        off += 4
+        valid := vmm_u32_le(req, off)
+        off += 4
+        mode := vmm_u32_le(req, off)
+        off += 12 // mode(4) + uid(4) + gid(4)
+        size := vmm_u64_le(req, off)
+        path := p9_fid_path(&*st, fid)
+        if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if (valid & 1) != 0 {
+            _ := core.try_chmod(&path, mode & 4095)
+        }
+        if (valid & 8) != 0 {
+            _ := os.truncate_file(path + "", size) >>> (e) {
+                _ := e.msg()
+                << p9_err(tag, P9_EIO)
+            }
+        }
+        empty := ""
+        << p9_wrap_msg(P9_RSETATTR, tag, &empty)
+    }
+    if mtype == P9_TLOPEN {
+        fid := vmm_u32_le(req, off)
+        off += 4
+        flags := vmm_u32_le(req, off)
+        path := p9_fid_path(&*st, fid)
+        if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_exists(&path) { << p9_err(tag, P9_ENOENT) }
+        if (flags & 512) != 0 { // O_TRUNC
+            si0 := p9_try_stat(&path)
+            if !si0.is_dir {
+                empty := ""
+                _ := core.try_write_str(&path, &empty)
+            }
+        }
+        si := p9_try_stat(&path)
+        $p := p9_qid_from_stat(&si, &path)
+        vmm_push_u32_le($&p, st.msize - 24)
+        << p9_wrap_msg(P9_RLOPEN, tag, &p)
+    }
+    if mtype == P9_TLCREATE {
+        fid := vmm_u32_le(req, off)
+        off += 4
+        name := p9_read_str(req, $&off)
+        off += 4 // flags
+        mode := vmm_u32_le(req, off)
+        dir_p := p9_fid_path(&*st, fid)
+        if dir_p.len == 0 { << p9_err(tag, P9_EBADF) }
+        full := p9_join_safe(&st.root_dir, &dir_p, &name)
+        if full.len == 0 { << p9_err(tag, P9_EINVAL) }
+        $f := os.open_file(full + "", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode & 511) >>> (e) {
+            _ := e.msg()
+            << p9_err(tag, P9_EIO)
+        }
+        core.try_close_file($&f)
+        p9_set_fid(st, fid, full + "")
+        si := p9_try_stat(&full)
+        $p := p9_qid_from_stat(&si, &full)
+        vmm_push_u32_le($&p, st.msize - 24)
+        << p9_wrap_msg(P9_RLCREATE, tag, &p)
+    }
+    if mtype == P9_TMKDIR {
+        dfid := vmm_u32_le(req, off)
+        off += 4
+        name := p9_read_str(req, $&off)
+        dir_p := p9_fid_path(&*st, dfid)
+        if dir_p.len == 0 { << p9_err(tag, P9_EBADF) }
+        full := p9_join_safe(&st.root_dir, &dir_p, &name)
+        if full.len == 0 { << p9_err(tag, P9_EINVAL) }
+        if p9_exists(&full) { << p9_err(tag, P9_EEXIST) }
+        _ := os.mkdir(full + "") >>> (e) {
+            _ := e.msg()
+            << p9_err(tag, P9_EIO)
+        }
+        si := p9_try_stat(&full)
+        qid := p9_qid_from_stat(&si, &full)
+        << p9_wrap_msg(P9_RMKDIR, tag, &qid)
+    }
+    if mtype == P9_TREADDIR {
+        fid := vmm_u32_le(req, off)
+        off += 4
+        dir_off := vmm_u64_le(req, off)
+        off += 8
+        count := vmm_u32_le(req, off)
+        dir_p := p9_fid_path(&*st, fid)
+        if dir_p.len == 0 { << p9_err(tag, P9_EBADF) }
+        entries := core.try_entries(&dir_p)
+        $all_names := [".", ".."]
+        $all_types := [4, 4]
+        for i in 0:entries.len {
+            nm := entries[i].name + ""
+            all_names.push(nm)
+            if entries[i].is_dir { all_types.push(4) }
+            else { all_types.push(8) }
+        }
+        $data := ""
+        for i in dir_off:all_names.len {
+            nm := all_names[i] + ""
+            full := p9_join_safe(&st.root_dir, &dir_p, &nm)
+            si := p9_try_stat(&full)
+            qid := p9_qid_from_stat(&si, &full)
+            entry_len := 13 + 8 + 1 + 2 + nm.len
+            if data.len + entry_len > count && data.len > 0 { <- }
+            if data.len + entry_len > count { <- }
+            data = data + qid
+            vmm_push_u64_le($&data, i + 1)
+            data.push_byte(all_types[i])
+            p9_push_str($&data, &nm)
+        }
+        $p := ""
+        vmm_push_u32_le($&p, data.len)
+        p = p + data
+        << p9_wrap_msg(P9_RREADDIR, tag, &p)
+    }
+    if mtype == P9_TREAD {
+        fid := vmm_u32_le(req, off)
+        off += 4
+        foff := vmm_u64_le(req, off)
+        off += 8
+        $count := vmm_u32_le(req, off)
+        path := p9_fid_path(&*st, fid)
+        if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_exists(&path) { << p9_err(tag, P9_ENOENT) }
+        if count > st.msize - 24 { count = st.msize - 24 }
+        $f := os.open_file(path + "", os.O_RDONLY, 0) >>> (e) {
+            _ := e.msg()
+            << p9_err(tag, P9_EIO)
+        }
+        _ := f.seek(foff, 0) >>> (e) {
+            _ := e.msg()
+            core.try_close_file($&f)
+            << p9_err(tag, P9_EIO)
+        }
+        chunk := core.try_read_file_chunk(&f, count)
+        core.try_close_file($&f)
+        $p := ""
+        vmm_push_u32_le($&p, chunk.len)
+        p = p + chunk
+        << p9_wrap_msg(P9_RREAD, tag, &p)
+    }
+    if mtype == P9_TWRITE {
+        fid := vmm_u32_le(req, off)
+        off += 4
+        foff := vmm_u64_le(req, off)
+        off += 8
+        count := vmm_u32_le(req, off)
+        off += 4
+        path := p9_fid_path(&*st, fid)
+        if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if off + count > req.len { << p9_err(tag, P9_EINVAL) }
+        data := (*req)[off:(off + count)]
+        $f := os.open_file(path + "", os.O_WRONLY | os.O_CREAT, 420) >>> (e) {
+            _ := e.msg()
+            << p9_err(tag, P9_EIO)
+        }
+        _ := f.seek(foff, 0) >>> (e) {
+            _ := e.msg()
+            core.try_close_file($&f)
+            << p9_err(tag, P9_EIO)
+        }
+        n := f.write(data) >>> (e) {
+            _ := e.msg()
+            core.try_close_file($&f)
+            << p9_err(tag, P9_EIO)
+        }
+        core.try_close_file($&f)
+        $p := ""
+        vmm_push_u32_le($&p, n)
+        << p9_wrap_msg(P9_RWRITE, tag, &p)
+    }
+    if mtype == P9_TUNLINKAT {
+        dfid := vmm_u32_le(req, off)
+        off += 4
+        name := p9_read_str(req, $&off)
+        dir_p := p9_fid_path(&*st, dfid)
+        if dir_p.len == 0 { << p9_err(tag, P9_EBADF) }
+        full := p9_join_safe(&st.root_dir, &dir_p, &name)
+        if full.len == 0 || !p9_exists(&full) { << p9_err(tag, P9_ENOENT) }
+        _ := core.try_remove_all(&full)
+        empty := ""
+        << p9_wrap_msg(P9_RUNLINKAT, tag, &empty)
+    }
+    if mtype == P9_TREMOVE {
+        fid := vmm_u32_le(req, off)
+        path := p9_fid_path(&*st, fid)
+        p9_del_fid(st, fid)
+        if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        _ := core.try_remove_all(&path)
+        empty := ""
+        << p9_wrap_msg(P9_RREMOVE, tag, &empty)
+    }
+    if mtype == P9_TRENAME {
+        fid := vmm_u32_le(req, off)
+        off += 4
+        dfid := vmm_u32_le(req, off)
+        off += 4
+        name := p9_read_str(req, $&off)
+        src := p9_fid_path(&*st, fid)
+        ddir := p9_fid_path(&*st, dfid)
+        dst := p9_join_safe(&st.root_dir, &ddir, &name)
+        if src.len == 0 || dst.len == 0 { << p9_err(tag, P9_EINVAL) }
+        _ := os.rename(src + "", dst + "") >>> (e) {
+            _ := e.msg()
+            << p9_err(tag, P9_EIO)
+        }
+        p9_set_fid(st, fid, dst)
+        empty := ""
+        << p9_wrap_msg(P9_RRENAME, tag, &empty)
+    }
+    if mtype == P9_TRENAMEAT {
+        old_dfid := vmm_u32_le(req, off)
+        off += 4
+        old_name := p9_read_str(req, $&off)
+        new_dfid := vmm_u32_le(req, off)
+        off += 4
+        new_name := p9_read_str(req, $&off)
+        od := p9_fid_path(&*st, old_dfid)
+        nd := p9_fid_path(&*st, new_dfid)
+        src := p9_join_safe(&st.root_dir, &od, &old_name)
+        dst := p9_join_safe(&st.root_dir, &nd, &new_name)
+        if src.len == 0 || dst.len == 0 { << p9_err(tag, P9_EINVAL) }
+        _ := os.rename(src + "", dst + "") >>> (e) {
+            _ := e.msg()
+            << p9_err(tag, P9_EIO)
+        }
+        empty := ""
+        << p9_wrap_msg(P9_RRENAMEAT, tag, &empty)
+    }
+    if mtype == P9_TREADLINK {
+        fid := vmm_u32_le(req, off)
+        path := p9_fid_path(&*st, fid)
+        if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        tgt := core.try_readlink(&path)
+        $p := ""
+        p9_push_str($&p, &tgt)
+        << p9_wrap_msg(P9_RREADLINK, tag, &p)
+    }
+    if mtype == P9_TSYMLINK {
+        dfid := vmm_u32_le(req, off)
+        off += 4
+        name := p9_read_str(req, $&off)
+        symtgt := p9_read_str(req, $&off)
+        dir_p := p9_fid_path(&*st, dfid)
+        full := p9_join_safe(&st.root_dir, &dir_p, &name)
+        if full.len == 0 { << p9_err(tag, P9_EINVAL) }
+        _ := core.try_symlink(symtgt, full + "")
+        si := p9_try_stat(&full)
+        qid := p9_qid_from_stat(&si, &full)
+        << p9_wrap_msg(P9_RSYMLINK, tag, &qid)
+    }
+    if mtype == P9_TSTATFS {
+        $p := ""
+        vmm_push_u32_le($&p, 0x01021997) // V9FS_MAGIC
+        vmm_push_u32_le($&p, 4096)
+        vmm_push_u64_le($&p, 10000000)
+        vmm_push_u64_le($&p, 5000000)
+        vmm_push_u64_le($&p, 5000000)
+        vmm_push_u64_le($&p, 1000000)
+        vmm_push_u64_le($&p, 500000)
+        vmm_push_u64_le($&p, 0)
+        vmm_push_u32_le($&p, 255)
+        << p9_wrap_msg(P9_RSTATFS, tag, &p)
+    }
+    << p9_err(tag, P9_EOPNOTSUPP)
+}
+
+pub fn vio_9p_process(d $&VirtioMmioDev, st $&P9State, ram_hva c_ptr, ram_base int, ram_size int) {
+    $did_work := false
+    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+        ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q0)
+        if !ch.valid { <- }
+        did_work = true
+        req := vio_read_chain_bytes(ram_hva, ram_base, ram_size, &ch.reads)
+        resp := p9_handle_request(st, &req)
+        $written := 0
+        if resp.len > 0 {
+            written = vio_write_chain_bytes(ram_hva, ram_base, ram_size, &ch.writes, &resp)
+        }
+        vio_vq_push_used(ram_hva, ram_base, ram_size, &d.q0, ch.head_idx, written)
+    }
+    if did_work {
+        d.int_status = d.int_status | 1
+    }
+}

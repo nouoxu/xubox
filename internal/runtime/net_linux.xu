@@ -1,0 +1,394 @@
+@internal/runtime
+
+#errors
+#ffi
+#internal/core
+#os
+#strconv
+#strings
+#time
+
+const LX_AF_INET = 2
+
+const LX_SOCK_DGRAM = 2
+
+const LX_SIOCGIFFLAGS = 0x8913
+
+const LX_SIOCSIFFLAGS = 0x8914
+
+const LX_SIOCSIFADDR = 0x8916
+
+const LX_SIOCSIFNETMASK = 0x891c
+
+const LX_SIOCBRADDBR = 0x89a0
+
+const LX_IFF_UP = 1
+
+const LX_IFF_RUNNING = 64
+
+extern "C" fn nl_socket(fp c_ptr, domain c_int, stype c_int, proto c_int) c_int = dynamic
+
+extern "C" fn nl_ioctl(fp c_ptr, fd c_int, req u64, arg c_ptr) c_int = dynamic
+
+extern "C" fn nl_close(fp c_ptr, fd c_int) c_int = dynamic
+
+fn parse_ipv4_octets(ip_s &string) []int {
+    parts := strings.split(ip_s, ".")
+    if parts.len != 4 { << [172, 20, 0, 1] }
+    $out := []int{}
+    for i in 0:4 {
+        v := core.try_atoi(&parts[i], 0)
+        if v < 0 { out.push(0) }
+        else if v > 255 { out.push(255) }
+        else { out.push(v) }
+    }
+    << out
+}
+
+fn fill_ifreq_name(ifr c_ptr, name &string) {
+    $n := name.len
+    if n > 15 { n = 15 }
+    unsafe {
+        for i in 0:n {
+            ffi.write_u8(ifr, i, u8((*name)[i] & 255))
+        }
+        ffi.write_u8(ifr, n, u8(0))
+    }
+}
+
+pub fn setup_linux_loopback_up() {
+    if const @target_os != "linux" { << }
+    s_sock := "socket"
+    s_ioctl := "ioctl"
+    s_close := "close"
+    $sock_fn := ffi.null()
+    $ioctl_fn := ffi.null()
+    $close_fn := ffi.null()
+    unsafe {
+        sock_fn = ffi.dlsym_default(&s_sock)
+        ioctl_fn = ffi.dlsym_default(&s_ioctl)
+        close_fn = ffi.dlsym_default(&s_close)
+    }
+    if ffi.is_null(sock_fn) || ffi.is_null(ioctl_fn) || ffi.is_null(close_fn) { << }
+    unsafe {
+        fd := int(nl_socket(sock_fn, i32(LX_AF_INET), i32(LX_SOCK_DGRAM), i32(0)))
+        if fd < 0 { << }
+        ifr := ffi.calloc(48)
+        lo_name := "lo"
+        fill_ifreq_name(ifr, &lo_name)
+        if int(nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCGIFFLAGS), ifr)) == 0 {
+            fl := int(ffi.read_i16(ifr, 16))
+            ffi.write_i16(ifr, 16, i16(fl | LX_IFF_UP | LX_IFF_RUNNING))
+            _ := nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCSIFFLAGS), ifr)
+        }
+        ffi.free(ifr)
+        _ := nl_close(close_fn, i32(fd))
+    }
+}
+
+pub fn setup_linux_ip_alias(ip_s &string) {
+    if const @target_os != "linux" {
+        _ := ip_s
+        <<
+    }
+    if ip_s.len == 0 || *ip_s == "127.0.0.1" { << }
+    if os.geteuid() != 0 { << }
+    oct := parse_ipv4_octets(ip_s)
+    alias := "lo:" + strconv.itoa(oct[2]) + "_" + strconv.itoa(oct[3])
+    s_sock := "socket"
+    s_ioctl := "ioctl"
+    s_close := "close"
+    $sock_fn := ffi.null()
+    $ioctl_fn := ffi.null()
+    $close_fn := ffi.null()
+    unsafe {
+        sock_fn = ffi.dlsym_default(&s_sock)
+        ioctl_fn = ffi.dlsym_default(&s_ioctl)
+        close_fn = ffi.dlsym_default(&s_close)
+    }
+    if ffi.is_null(sock_fn) || ffi.is_null(ioctl_fn) || ffi.is_null(close_fn) { << }
+    unsafe {
+        fd := int(nl_socket(sock_fn, i32(LX_AF_INET), i32(LX_SOCK_DGRAM), i32(0)))
+        if fd < 0 { << }
+        ifr := ffi.calloc(48)
+        fill_ifreq_name(ifr, &alias)
+        ffi.write_u16(ifr, 16, u16(LX_AF_INET))
+        ffi.write_u16(ifr, 18, u16(0))
+        ffi.write_u8(ifr, 20, u8(oct[0]))
+        ffi.write_u8(ifr, 21, u8(oct[1]))
+        ffi.write_u8(ifr, 22, u8(oct[2]))
+        ffi.write_u8(ifr, 23, u8(oct[3]))
+        _ := nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCSIFADDR), ifr)
+
+        ffi.memset(ifr, 0, 48)
+        fill_ifreq_name(ifr, &alias)
+        ffi.write_u16(ifr, 16, u16(LX_AF_INET))
+        ffi.write_u8(ifr, 20, u8(255))
+        ffi.write_u8(ifr, 21, u8(255))
+        ffi.write_u8(ifr, 22, u8(255))
+        ffi.write_u8(ifr, 23, u8(255))
+        _ := nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCSIFNETMASK), ifr)
+
+        ffi.memset(ifr, 0, 48)
+        fill_ifreq_name(ifr, &alias)
+        if int(nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCGIFFLAGS), ifr)) == 0 {
+            fl := int(ffi.read_i16(ifr, 16))
+            ffi.write_i16(ifr, 16, i16(fl | LX_IFF_UP | LX_IFF_RUNNING))
+            _ := nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCSIFFLAGS), ifr)
+        }
+        ffi.free(ifr)
+        _ := nl_close(close_fn, i32(fd))
+    }
+}
+
+// Allocate next IPv4 address from network subnet under StoreLock.
+pub fn ipam_alloc(root &string, net_name &string) core.IpAlloc {
+    core.ensure_default_network_and_volumes(root) >>>
+    lk_sub := "networks/ipam.lock"
+    lk := core.acquire_store_lock(core.path_join2(root, &lk_sub)) >>>
+    $nets := core.load_networks_index(root)
+    $idx := -1
+    for i in 0:nets.len {
+        if nets[i].name == *net_name {
+            idx = i
+            <-
+        }
+    }
+    if idx < 0 {
+        lk.release()
+        >> errors.new("network not found: " + *net_name)
+    }
+    $n := nets[idx].next_ip
+    if n < 2 || n > 250 { n = 2 }
+    nets[idx].next_ip = n + 1
+    gw := nets[idx].gateway + ""
+    dot := strings.last_index_byte(&gw, 46)
+    $prefix := "172.20.0"
+    if dot > 0 { prefix = gw[0:dot] }
+    ip := prefix + "." + strconv.itoa(n)
+    _ := core.save_networks_index(root, &nets) >>> (e) {
+        lk.release()
+        >> e
+    }
+    lk.release()
+    << core.IpAlloc{ip: ip, gateway: gw}
+}
+
+pub fn create_user_network(root &string, name &string, subnet_in &string) core.NetworkInfo {
+    core.ensure_default_network_and_volumes(root) >>>
+    lk_sub := "networks/ipam.lock"
+    lk := core.acquire_store_lock(core.path_join2(root, &lk_sub)) >>>
+    $nets := core.load_networks_index(root)
+    for i in 0:nets.len {
+        if nets[i].name == *name {
+            ni := core.NetworkInfo{
+                name: nets[i].name + "",
+                driver: nets[i].driver + "",
+                bridge: nets[i].bridge + "",
+                subnet: nets[i].subnet + "",
+                gateway: nets[i].gateway + "",
+                next_ip: nets[i].next_ip,
+                created: nets[i].created + ""
+            }
+            lk.release()
+            << ni
+        }
+    }
+    octet := 20 + nets.len
+    $subnet := subnet_in + ""
+    if subnet.len == 0 {
+        subnet = "172." + strconv.itoa(octet) + ".0.0/16"
+    }
+    $gw := "172." + strconv.itoa(octet) + ".0.1"
+    sl := strings.index_byte(&subnet, 47)
+    if sl > 0 {
+        base := subnet[0:sl]
+        ld := strings.last_index_byte(&base, 46)
+        if ld > 0 { gw = base[0:ld] + ".1" }
+    }
+    br := "xubr" + strconv.itoa(nets.len)
+    ni := core.NetworkInfo{
+        name: *name + "",
+        driver: "bridge",
+        bridge: br,
+        subnet: subnet,
+        gateway: gw,
+        next_ip: 2,
+        created: time.now_time().format_rfc3339()
+    }
+    nets.push(core.NetworkInfo{
+        name: ni.name + "",
+        driver: ni.driver + "",
+        bridge: ni.bridge + "",
+        subnet: ni.subnet + "",
+        gateway: ni.gateway + "",
+        next_ip: ni.next_ip,
+        created: ni.created + ""
+    })
+    _ := core.save_networks_index(root, &nets) >>> (e) { lk.release()
+        >> e }
+    lk.release()
+    if const @target_os == "linux" {
+        if os.geteuid() == 0 {
+            _ := setup_linux_bridge(&ni.bridge, &ni.gateway)
+        }
+    }
+    << ni
+}
+
+pub fn remove_user_network(root &string, name &string) bool {
+    if *name == "bridge" {
+        >> errors.new("cannot remove default bridge network")
+    }
+    lk_sub := "networks/ipam.lock"
+    lk := core.acquire_store_lock(core.path_join2(root, &lk_sub)) >>>
+    nets := core.load_networks_index(root)
+    $kept := []core.NetworkInfo{}
+    $removed := false
+    for i in 0:nets.len {
+        if nets[i].name == *name {
+            removed = true
+        } else {
+            kept.push(core.NetworkInfo{
+                name: nets[i].name + "",
+                driver: nets[i].driver + "",
+                bridge: nets[i].bridge + "",
+                subnet: nets[i].subnet + "",
+                gateway: nets[i].gateway + "",
+                next_ip: nets[i].next_ip,
+                created: nets[i].created + ""
+            })
+        }
+    }
+    if removed {
+        _ := core.save_networks_index(root, &kept) >>> (e) { lk.release()
+        >> e }
+    }
+    lk.release()
+    << removed
+}
+
+pub fn setup_linux_bridge(bridge &string, gateway &string) int {
+    if const @target_os != "linux" {
+        _ := bridge
+        _ := gateway
+        << 0
+    }
+    s_sock := "socket"
+    s_ioctl := "ioctl"
+    s_close := "close"
+    $sock_fn := ffi.null()
+    $ioctl_fn := ffi.null()
+    $close_fn := ffi.null()
+    unsafe {
+        sock_fn = ffi.dlsym_default(&s_sock)
+        ioctl_fn = ffi.dlsym_default(&s_ioctl)
+        close_fn = ffi.dlsym_default(&s_close)
+    }
+    if ffi.is_null(sock_fn) || ffi.is_null(ioctl_fn) || ffi.is_null(close_fn) {
+        << 0
+    }
+    oct := parse_ipv4_octets(gateway)
+    unsafe {
+        fd := int(nl_socket(sock_fn, i32(LX_AF_INET), i32(LX_SOCK_DGRAM), i32(0)))
+        if fd >= 0 {
+            // 1. Create bridge device via SIOCBRADDBR
+            cname := ffi.cstring(bridge)
+            _ := nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCBRADDBR), cname)
+            ffi.free(cname)
+
+            // 2. Assign gateway IPv4 address via SIOCSIFADDR
+            ifr := ffi.calloc(48)
+            fill_ifreq_name(ifr, bridge)
+            ffi.write_u16(ifr, 16, u16(LX_AF_INET))
+            ffi.write_u16(ifr, 18, u16(0))
+            ffi.write_u8(ifr, 20, u8(oct[0]))
+            ffi.write_u8(ifr, 21, u8(oct[1]))
+            ffi.write_u8(ifr, 22, u8(oct[2]))
+            ffi.write_u8(ifr, 23, u8(oct[3]))
+            _ := nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCSIFADDR), ifr)
+
+            // 3. Assign /16 netmask (255.255.0.0) via SIOCSIFNETMASK
+            ffi.memset(ifr, 0, 48)
+            fill_ifreq_name(ifr, bridge)
+            ffi.write_u16(ifr, 16, u16(LX_AF_INET))
+            ffi.write_u8(ifr, 20, u8(255))
+            ffi.write_u8(ifr, 21, u8(255))
+            ffi.write_u8(ifr, 22, u8(0))
+            ffi.write_u8(ifr, 23, u8(0))
+            _ := nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCSIFNETMASK), ifr)
+
+            // 4. Bring bridge interface UP via SIOCGIFFLAGS + SIOCSIFFLAGS
+            ffi.memset(ifr, 0, 48)
+            fill_ifreq_name(ifr, bridge)
+            if int(nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCGIFFLAGS), ifr)) == 0 {
+                fl := int(ffi.read_i16(ifr, 16))
+                ffi.write_i16(ifr, 16, i16(fl | LX_IFF_UP | LX_IFF_RUNNING))
+                _ := nl_ioctl(ioctl_fn, i32(fd), u64(LX_SIOCSIFFLAGS), ifr)
+            }
+            ffi.free(ifr)
+            _ := nl_close(close_fn, i32(fd))
+        }
+    }
+    ipf_p := "/proc/sys/net/ipv4/ip_forward"
+    ipf_v := "1"
+    _ := core.try_write_str(&ipf_p, &ipf_v)
+    << 0
+}
+
+fn handle_proxy_client(client_fd int, target_addr string) {
+    up_fd := core.try_net_dial_ns(&target_addr, 5 * 1000000000)
+    if up_fd < 0 {
+        core.try_net_close(client_fd)
+        <<
+    }
+    core.tcp_bidirectional_relay(client_fd, up_fd)
+}
+
+pub fn run_tcp_forwarder(listen_addr string, target_addr string, stop_ch chan int) int {
+    lfd := core.try_net_listen(&listen_addr)
+    if lfd < 0 {
+        >> errors.new("failed to listen for port forward on " + listen_addr)
+    }
+    while true {
+        $should_stop := false
+        select {
+            _ := <- stop_ch { should_stop = true }
+            else { }
+        }
+        if should_stop { <- }
+        cfd := core.try_net_accept(lfd)
+        if cfd < 0 {
+            time.sleep(20 * 1000000)
+            ->
+        }
+        xu handle_proxy_client(cfd, target_addr + "")
+    }
+    core.try_net_close(lfd)
+        << 0
+}
+
+// ===== Built-in Container Name DNS Lookup Helper (RFC 1035) =====
+
+pub fn resolve_container_dns_name(root &string, hostname &string) string {
+    q := strings.to_lower(&strings.trim_right(hostname, "."))
+    ids := core.list_container_ids(root)
+    for i in 0:ids.len {
+        id := ids[i] + ""
+        sp := core.load_container_spec(root, &id) >>> (e) { _ := e.msg()
+        -> }
+        if strings.to_lower(&sp.name) == q || strings.to_lower(&sp.hostname) == q {
+            st := core.load_container_state(root, &id)
+            if st.ip_addr.len > 0 { << st.ip_addr }
+            if sp.ip_addr.len > 0 { << sp.ip_addr }
+        }
+    }
+    << ""
+}
+
+pub fn try_ipam_alloc(root &string, net_name &string) core.IpAlloc {
+    << ipam_alloc(root, net_name) >>> (e) {
+        _ := e.msg()
+        << core.IpAlloc{ip: "", gateway: ""}
+    }
+}

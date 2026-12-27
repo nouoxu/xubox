@@ -1,0 +1,31 @@
+name: webstack
+networks:
+  - appnet
+volumes:
+  - webdata
+services:
+  nginx:
+    image: nginx:alpine-slim
+    container_name: webstack-nginx
+    ports:
+      - "18080:80"
+    env:
+      NGINX_ENTRYPOINT_QUIET_LOGS: "1"
+    networks:
+      - appnet
+    memory: 128m
+    cpus: "1.0"
+    restart: unless-stopped
+  worker:
+    image: alpine:latest
+    container_name: webstack-worker
+    command:
+      - sh
+      - -c
+      - echo worker ready && sleep 30
+    depends_on:
+      - nginx
+    networks:
+      - appnet
+    memory: 64m
+    cpus: "0.5"

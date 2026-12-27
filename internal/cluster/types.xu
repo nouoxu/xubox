@@ -1,0 +1,310 @@
+@internal/cluster
+
+#internal/core
+#strconv
+#strings
+
+pub const NODE_READY = "Ready"
+
+pub const NODE_NOT_READY = "NotReady"
+
+pub const ROLE_STANDALONE = "standalone"
+
+pub const ROLE_LEADER = "leader"
+
+pub const ROLE_WORKER = "worker"
+
+pub const PROBE_HTTP = "http"
+
+pub const PROBE_TCP = "tcp"
+
+pub const PROBE_EXEC = "exec"
+
+pub const CLUSTER_TOKEN_HEADER = "X-XuBox-Cluster-Token"
+
+pub struct ConfigItem {
+    pub namespace string
+    pub name string
+    pub is_secret bool
+    pub data []core.KeyVal
+    pub updated_at string
+}
+
+pub struct EnvRef {
+    pub name string
+    pub is_secret bool
+}
+
+pub struct ConfigMount {
+    pub name string
+    pub is_secret bool
+    pub key string
+    pub target string
+}
+
+pub struct ProbeSpec {
+    pub kind string
+    pub path string
+    pub port int
+    pub cmd []string
+    pub interval_sec int
+    pub timeout_ms int
+    pub failure_threshold int
+}
+
+pub struct DeploymentSpec {
+    pub namespace string
+    pub name string
+    pub image string
+    pub replicas int
+    pub labels []core.KeyVal
+    pub node_selector []core.KeyVal
+    pub entrypoint []string
+    pub cmd []string
+    pub env []string
+    pub env_from []EnvRef
+    pub config_mounts []ConfigMount
+    pub volumes []core.VolumeMount
+    pub ports []core.PortMapping
+    pub network string
+    pub workdir string
+    pub user string
+    pub dns []string
+    pub limits core.ResourceLimits
+    pub probe ProbeSpec
+    pub template_hash string
+    pub created_at string
+}
+
+pub struct ReplicaInfo {
+    pub pod_name string
+    pub namespace string
+    pub deployment string
+    pub ordinal int
+    pub container_id string
+    pub node_id string
+    pub node_name string
+    pub node_addr string
+    pub pod_ip string
+    pub pod_port int
+    pub template_hash string
+    pub status string
+    pub ready bool
+    pub fail_count int
+    pub restarts int
+    pub last_probe string
+}
+
+pub struct ServiceSpec {
+    pub namespace string
+    pub name string
+    pub selector []core.KeyVal
+    pub host_ip string
+    pub port int
+    pub target_port int
+    pub strategy string
+    pub endpoints []string
+}
+
+pub struct ClusterNode {
+    pub id string
+    pub name string
+    pub role string
+    pub api_url string
+    pub arch string
+    pub cpus int
+    pub memory_mb int
+    pub running_pods int
+    pub status string
+    pub last_heartbeat_sec int
+    pub labels []core.KeyVal
+}
+
+pub struct ClusterState {
+    pub cluster_enabled bool
+    pub role string
+    pub cluster_name string
+    pub node_id string
+    pub node_name string
+    pub advertise_url string
+    pub leader_url string
+    pub join_token string
+    pub namespaces []string
+    pub configs []ConfigItem
+    pub deployments []DeploymentSpec
+    pub replicas []ReplicaInfo
+    pub services []ServiceSpec
+    pub nodes []ClusterNode
+}
+
+pub struct ClusterManifest {
+    pub namespace string
+    pub configs []ConfigItem
+    pub deployments []DeploymentSpec
+    pub services []ServiceSpec
+}
+
+pub fn empty_probe_spec() ProbeSpec {
+    << ProbeSpec{
+        kind: "",
+        path: "/healthz",
+        port: 0,
+        cmd: []string{},
+        interval_sec: 5,
+        timeout_ms: 1500,
+        failure_threshold: 3
+    }
+}
+
+pub fn empty_cluster_state() ClusterState {
+    << ClusterState{
+        cluster_enabled: false,
+        role: ROLE_STANDALONE,
+        cluster_name: "local",
+        node_id: "local",
+        node_name: "local",
+        advertise_url: "",
+        leader_url: "",
+        join_token: "",
+        namespaces: ["default"],
+        configs: []ConfigItem{},
+        deployments: []DeploymentSpec{},
+        replicas: []ReplicaInfo{},
+        services: []ServiceSpec{},
+        nodes: []ClusterNode{}
+    }
+}
+
+pub fn clone_env_refs(src &[]EnvRef) []EnvRef {
+    $out := []EnvRef{}
+    for i in 0:src.len {
+        out.push(EnvRef{name: src[i].name + "", is_secret: src[i].is_secret})
+    }
+    << out
+}
+
+pub fn clone_config_mounts(src &[]ConfigMount) []ConfigMount {
+    $out := []ConfigMount{}
+    for i in 0:src.len {
+        m := &src[i]
+        out.push(ConfigMount{
+            name: m.name + "",
+            is_secret: m.is_secret,
+            key: m.key + "",
+            target: m.target + ""
+        })
+    }
+    << out
+}
+
+pub fn clone_probe_spec(p &ProbeSpec) ProbeSpec {
+    << ProbeSpec{
+        kind: p.kind + "",
+        path: p.path + "",
+        port: p.port,
+        cmd: core.clone_strings(&p.cmd),
+        interval_sec: p.interval_sec,
+        timeout_ms: p.timeout_ms,
+        failure_threshold: p.failure_threshold
+    }
+}
+
+pub fn clone_config_item(c &ConfigItem) ConfigItem {
+    << ConfigItem{
+        namespace: c.namespace + "",
+        name: c.name + "",
+        is_secret: c.is_secret,
+        data: core.clone_kvs(&c.data),
+        updated_at: c.updated_at + ""
+    }
+}
+
+pub fn clone_deployment_spec(d &DeploymentSpec) DeploymentSpec {
+    << DeploymentSpec{
+        namespace: d.namespace + "",
+        name: d.name + "",
+        image: d.image + "",
+        replicas: d.replicas,
+        labels: core.clone_kvs(&d.labels),
+        node_selector: core.clone_kvs(&d.node_selector),
+        entrypoint: core.clone_strings(&d.entrypoint),
+        cmd: core.clone_strings(&d.cmd),
+        env: core.clone_strings(&d.env),
+        env_from: clone_env_refs(&d.env_from),
+        config_mounts: clone_config_mounts(&d.config_mounts),
+        volumes: core.clone_volumes(&d.volumes),
+        ports: core.clone_ports(&d.ports),
+        network: d.network + "",
+        workdir: d.workdir + "",
+        user: d.user + "",
+        dns: core.clone_strings(&d.dns),
+        limits: core.ResourceLimits{
+            memory_bytes: d.limits.memory_bytes,
+            cpus_milli: d.limits.cpus_milli,
+            pids_limit: d.limits.pids_limit
+        },
+        probe: clone_probe_spec(&d.probe),
+        template_hash: d.template_hash + "",
+        created_at: d.created_at + ""
+    }
+}
+
+pub fn clone_replica_info(r &ReplicaInfo) ReplicaInfo {
+    << ReplicaInfo{
+        pod_name: r.pod_name + "",
+        namespace: r.namespace + "",
+        deployment: r.deployment + "",
+        ordinal: r.ordinal,
+        container_id: r.container_id + "",
+        node_id: r.node_id + "",
+        node_name: r.node_name + "",
+        node_addr: r.node_addr + "",
+        pod_ip: r.pod_ip + "",
+        pod_port: r.pod_port,
+        template_hash: r.template_hash + "",
+        status: r.status + "",
+        ready: r.ready,
+        fail_count: r.fail_count,
+        restarts: r.restarts,
+        last_probe: r.last_probe + ""
+    }
+}
+
+pub fn clone_service_spec(s &ServiceSpec) ServiceSpec {
+    << ServiceSpec{
+        namespace: s.namespace + "",
+        name: s.name + "",
+        selector: core.clone_kvs(&s.selector),
+        host_ip: s.host_ip + "",
+        port: s.port,
+        target_port: s.target_port,
+        strategy: s.strategy + "",
+        endpoints: core.clone_strings(&s.endpoints)
+    }
+}
+
+pub fn clone_cluster_node(n &ClusterNode) ClusterNode {
+    << ClusterNode{
+        id: n.id + "",
+        name: n.name + "",
+        role: n.role + "",
+        api_url: n.api_url + "",
+        arch: n.arch + "",
+        cpus: n.cpus,
+        memory_mb: n.memory_mb,
+        running_pods: n.running_pods,
+        status: n.status + "",
+        last_heartbeat_sec: n.last_heartbeat_sec,
+        labels: core.clone_kvs(&n.labels)
+    }
+}
+
+pub fn normalize_ns(ns &string) string {
+    t := strings.trim_space(ns)
+    if t.len == 0 { << "default" }
+    << t
+}
+
+pub fn pod_container_name(ns &string, dep_name &string, ordinal int) string {
+    << "xb-" + *ns + "-" + *dep_name + "-" + strconv.itoa(ordinal)
+}

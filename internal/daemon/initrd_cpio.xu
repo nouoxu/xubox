@@ -1,0 +1,162 @@
+@internal/daemon
+
+#compress/gzip
+#internal/core
+#strings
+
+// ===== Pure-Xu SVR4 newc cpio (070701) + gzip Initramfs Overlay Builder =====
+
+fn hex8_pad(n int) string {
+    h := core.try_format_hex32(n)
+    $out := h
+    while out.len < 8 { out = "0" + out }
+    << out
+}
+
+fn pad4_zeros(len_now int) string {
+    rem := len_now % 4
+    if rem == 0 { << "" }
+    need := 4 - rem
+    $b := []int{}
+    for _ in 0:need { b.push(0) }
+    << string_from_bytes(b)
+}
+
+fn append_cpio_entry(out $&strings.Builder, ino int, mode int, name string, body &string) {
+    namesize := name.len + 1
+    hdr := "070701" +
+           hex8_pad(ino) +
+           hex8_pad(mode) +
+           hex8_pad(0) + // uid
+           hex8_pad(0) + // gid
+           hex8_pad(1) + // nlink
+           hex8_pad(0) + // mtime
+           hex8_pad(body.len) +
+           hex8_pad(0) + // devmajor
+           hex8_pad(0) + // devminor
+           hex8_pad(0) + // rdevmajor
+           hex8_pad(0) + // rdevminor
+           hex8_pad(namesize) +
+           hex8_pad(0)   // check
+    nul_b := [0]
+    nul := string_from_bytes(nul_b)
+    _ := out.write_str(hdr)
+    _ := out.write_str(name)
+    _ := out.write_str(nul)
+    _ := out.write_str(pad4_zeros(110 + namesize))
+    if body.len > 0 {
+        _ := out.write_string(body)
+        _ := out.write_str(pad4_zeros(body.len))
+    }
+}
+
+pub fn build_xubox_cpio_gz(init_script &string, linux_bin_bytes &string) string {
+    $b := strings.builder()
+    empty := ""
+    append_cpio_entry($&b, 1, 16877, "sbin", &empty)
+    append_cpio_entry($&b, 2, 33261, "init", init_script)
+    append_cpio_entry($&b, 3, 33261, "sbin/xubox", linux_bin_bytes)
+    ca_p1 := "/etc/ssl/cert.pem"
+    $ca_pem := core.try_read_str(&ca_p1)
+    if ca_pem.len == 0 {
+        ca_p2 := "/etc/ssl/certs/ca-certificates.crt"
+        ca_pem = core.try_read_str(&ca_p2)
+    }
+    hroot := core.default_root_dir()
+    hcfg_p := core.config_path_for(&hroot)
+    hcfg_raw := core.try_read_str(&hcfg_p)
+    if ca_pem.len > 0 || hcfg_raw.len > 0 {
+        append_cpio_entry($&b, 4, 16877, "etc", &empty)
+    }
+    if ca_pem.len > 0 {
+        append_cpio_entry($&b, 5, 16877, "etc/ssl", &empty)
+        append_cpio_entry($&b, 6, 33188, "etc/ssl/cert.pem", &ca_pem)
+    }
+    if hcfg_raw.len > 0 {
+        append_cpio_entry($&b, 7, 33188, "etc/xubox.xun", &hcfg_raw)
+    }
+    append_cpio_entry($&b, 0, 0, "TRAILER!!!", &empty)
+    // Pad final archive to 512-byte block boundary for Linux initramfs unpacker
+    rem := b.length() % 512
+    if rem > 0 {
+        need := 512 - rem
+        $zb := []int{}
+        for _ in 0:need { zb.push(0) }
+        _ := b.write_str(string_from_bytes(zb))
+    }
+    raw_cpio := b.text()
+    << gzip.compress(&raw_cpio) >>>
+}
+
+pub fn microvm_init_script() string {
+    << "#!/bin/sh\n" +
+       "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n" +
+       "/bin/busybox --install -s 2>/dev/null || true\n" +
+       "mkdir -p /proc /sys /dev /dev/pts /dev/shm /sys/fs/cgroup /var/lib/xubox /host /.modloop /etc\n" +
+       "mount -t proc proc /proc\n" +
+       "XT=$(sed -n 's/.*xubox_epoch=\\([0-9][0-9]*\\).*/\\1/p' /proc/cmdline 2>/dev/null)\n" +
+       "if [ -n \"$XT\" ]; then date -u -s \"@$XT\" >/dev/null 2>&1 || true; echo \"[xubox-vm] clock synced: $(date -u)\"; fi\n" +
+       "mount -t sysfs sysfs /sys\n" +
+       "mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev\n" +
+       "mkdir -p /dev/pts /dev/shm\n" +
+       "mount -t devpts devpts /dev/pts\n" +
+       "mount -t tmpfs tmpfs /dev/shm\n" +
+       "mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true\n" +
+       "mount -t tmpfs -o size=75% tmpfs /var/lib/xubox\n" +
+       "if [ -f /etc/xubox.xun ]; then cp /etc/xubox.xun /var/lib/xubox/config.xun; fi\n" +
+       "# 1. Load boot block/fs drivers from initial initramfs BEFORE mounting modloop\n" +
+       "for m in virtio_pci virtio_mmio virtio_blk squashfs loop; do modprobe \"$m\" 2>/dev/null || true; done\n" +
+       "# 2. Mount Alpine modloop-virt squashfs and replace /lib/modules directory with symlink\n" +
+       "i=0; while [ $i -lt 20 ] && [ ! -b /dev/vda ]; do sleep 0.1; i=$((i+1)); done\n" +
+       "if [ -b /dev/vda ] && mount -t squashfs -o ro /dev/vda /.modloop 2>/dev/null; then\n" +
+       "  rm -rf /lib/modules\n" +
+       "  ln -s /.modloop/modules /lib/modules\n" +
+       "fi\n" +
+       "# 3. Load container/network/9p drivers\n" +
+       "for m in virtio_net overlay veth bridge af_packet 9pnet_virtio 9p; do modprobe \"$m\" 2>/dev/null || true; done\n" +
+       "# 4. Mount macOS /Users host share over Virtio-9p\n" +
+       "mount -t 9p -o trans=virtio,version=9p2000.L,msize=65536 hostshare /host 2>/dev/null || true\n" +
+       "# 5. glibc-to-musl dynamic loader compatibility links for Xu Linux ELF64 PIE binary\n" +
+       "MUSL=$(ls /lib/ld-musl-*.so.1 2>/dev/null | head -n 1)\n" +
+       "mkdir -p /lib /lib64\n" +
+       "if [ -n \"$MUSL\" ]; then\n" +
+       "  ln -sf \"$MUSL\" /lib/ld-linux-aarch64.so.1\n" +
+       "  ln -sf \"$MUSL\" /lib64/ld-linux-x86-64.so.2\n" +
+       "  ln -sf \"$MUSL\" /lib/libc.so.6\n" +
+       "  ln -sf \"$MUSL\" /lib/libdl.so.2\n" +
+       "  ln -sf \"$MUSL\" /lib64/libc.so.6\n" +
+       "  ln -sf \"$MUSL\" /lib64/libdl.so.2\n" +
+       "fi\n" +
+       "# 6. Configure SLIRP networking & DNS\n" +
+       "ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true\n" +
+       "ip link set eth0 up 2>/dev/null || ifconfig eth0 up 2>/dev/null || true\n" +
+       "ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up 2>/dev/null || true\n" +
+       "ip route add default via 10.0.2.2 2>/dev/null || route add default gw 10.0.2.2 2>/dev/null || true\n" +
+       "echo 'nameserver 10.0.2.3' > /etc/resolv.conf\n" +
+       "echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true\n" +
+       "echo '[xubox-vm] starting xubox daemon on 0.0.0.0:23750'\n" +
+       "exec /sbin/xubox serve --listen 0.0.0.0:23750 --root /var/lib/xubox --in-vm\n"
+}
+
+// Translate host volume mount path to guest Linux path
+pub fn translate_volume_for_vm(vol_spec &string) string {
+    if const @target_os == "macos" {
+        if strings.has_prefix(vol_spec, "/Users/") {
+            << "/host/" + (*vol_spec)[7:vol_spec.len]
+        }
+    }
+    if const @target_os == "windows" {
+        // C:\foo\bar:/work -> /host/c/foo/bar:/work (VirtIO-9P share)
+        if vol_spec.len >= 3 {
+            c0 := vol_spec[0] & 255
+            if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) && (vol_spec[1] & 255) == 58 {
+                drv_s := (*vol_spec)[0:1]
+                rest_s := (*vol_spec)[2:vol_spec.len]
+                drive := strings.to_lower(&drv_s)
+                rest := strings.replace_all(&rest_s, "\\", "/")
+                << "/host/" + drive + rest
+            }
+        }
+    }
+    << vol_spec + ""
+}

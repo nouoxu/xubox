@@ -1,0 +1,748 @@
+@internal/desktop
+
+#internal/core
+#strconv
+#strings
+#ui
+#ui/draw
+#ui/widgets
+
+pub const UI_TAB_CONTAINERS = 0
+
+pub const UI_TAB_IMAGES = 1
+
+pub const UI_TAB_NET_COMPOSE = 2
+
+pub const UI_TAB_MACHINE = 3
+
+pub const UI_TAB_CLUSTER = 4
+
+pub const UI_DEL_NONE = 0
+
+pub const UI_DEL_CTR = 1
+
+pub const UI_DEL_IMG = 2
+
+pub fn ui_clean_line(s &string) string {
+    $out := strings.replace_all(s, "\r", " ")
+    out = strings.replace_all(&out, "\n", " ")
+    out = strings.replace_all(&out, "\t", " ")
+    out = strings.trim_space(&out)
+    if out.len > 260 {
+        << out[0:257] + "..."
+    }
+    << out
+}
+
+pub fn ui_mem_options() []string {
+    << ["默认内存", "64m", "128m", "256m", "512m", "1g", "2g"]
+}
+
+pub fn ui_mem_bytes_for_idx(idx int) int {
+    if idx == 1 { << 67108864 }
+    if idx == 2 { << 134217728 }
+    if idx == 3 { << 268435456 }
+    if idx == 4 { << 536870912 }
+    if idx == 5 { << 1073741824 }
+    if idx == 6 { << 2147483648 }
+    << 0
+}
+
+pub struct DesktopUI {
+    pub root_dir string
+    pub cfg core.EngineConfig
+    pub snap core.EngineSnapshot
+    pub identity ui.CanvasEvent
+    pub is_hostless bool
+    pub lang string
+    pub tr UiStrings
+
+    pub async_ch chan string
+    pub snap_res_ch chan core.EngineSnapshot
+    pub action_out_ch chan string
+
+    pub active_tab int
+    pub show_create_panel bool
+    pub ctr_filter string
+    pub img_filter string
+    pub filtered_ctr_indices []int
+    pub filtered_img_indices []int
+    pub selected_ctr_id string
+    pub selected_img_tag string
+    pub selected_clu_kind string
+    pub selected_clu_ns string
+    pub selected_clu_name string
+    pub busy bool
+    pub quit_requested bool
+    pub needs_layout bool
+    pub needs_sync bool
+    pub last_w f64
+    pub last_h f64
+    pub last_badge_sig string
+    pub badge_eng_txt string
+    pub badge_ctrs_txt string
+    pub badge_imgs_txt string
+    pub badge_clu_txt string
+    pub last_action_sig string
+    pub last_ctr_cells []string
+    pub last_img_cells []string
+    pub last_net_cells []string
+    pub last_clu_cells []string
+
+    pub pending_del_kind int
+    pub pending_del_target string
+    pub folder_req_active bool
+    pub folder_req ui.Request
+    pub folder_req_target int
+
+    // Left Sidebar & Global Status Dock
+    pub card_sidebar int
+    pub ic_brand int
+    pub lbl_brand int
+    pub lbl_subtitle int
+    pub btn_nav_ctrs int
+    pub btn_nav_imgs int
+    pub btn_nav_net int
+    pub btn_nav_cluster int
+    pub btn_nav_cfg int
+    pub ic_lang int
+    pub sel_sidebar_lang int
+    pub div_top int
+    pub badge_engine int
+    pub badge_ctrs int
+    pub badge_imgs int
+    pub lbl_api_info int
+    pub btn_hdr_start int
+    pub btn_hdr_stop_all int
+    pub btn_hdr_refresh int
+
+    // Tab 0: Containers
+    pub grp_ctrs int
+    pub lbl_hdr_ctrs int
+    pub fld_ctr_search int
+    pub btn_run_cfg_file int
+    pub btn_toggle_create int
+    pub card_run int
+    pub fld_run_image int
+    pub fld_run_name int
+    pub fld_run_ports int
+    pub fld_run_vol int
+    pub btn_pick_vol int
+    pub sel_run_mem int
+    pub fld_run_cmd int
+    pub btn_run_ctr int
+    pub tbl_ctrs int
+    pub card_ctr_detail int
+    pub lbl_ctr_detail int
+    pub btn_ctr_start int
+    pub btn_ctr_stop int
+    pub btn_ctr_logs int
+    pub btn_ctr_inspect int
+    pub fld_ctr_exec_cmd int
+    pub btn_ctr_exec int
+    pub btn_ctr_rm int
+    pub txt_ctr_output int
+
+    // Tab 1: Images
+    pub grp_imgs int
+    pub lbl_hdr_imgs int
+    pub fld_img_search int
+    pub card_img_ops int
+    pub fld_img_ref int
+    pub btn_img_pull int
+    pub btn_img_build int
+    pub btn_img_sign int
+    pub btn_img_verify int
+    pub tbl_imgs int
+    pub card_img_detail int
+    pub lbl_img_detail int
+    pub btn_img_rm int
+
+    // Tab 2: Networks, Volumes & Compose
+    pub grp_net int
+    pub lbl_hdr_net int
+    pub card_net_ops int
+    pub fld_net_name int
+    pub btn_net_create int
+    pub fld_compose_path int
+    pub btn_compose_pick int
+    pub btn_compose_up int
+    pub btn_compose_down int
+    pub tbl_nets int
+    pub lbl_net_status int
+
+    // Tab 3: Machine & Settings
+    pub grp_cfg int
+    pub lbl_hdr_cfg int
+    pub btn_cfg_save int
+    pub btn_vm_start int
+    pub btn_vm_stop int
+    pub btn_sys_prune int
+    pub scr_cfg int
+    pub lbl_sec_lang int
+    pub sel_cfg_lang int
+    pub lbl_sec_vm int
+    pub lbl_vm_info int
+    pub fld_cfg_root int
+    pub fld_cfg_port int
+    pub fld_cfg_cpus int
+    pub fld_cfg_mem int
+    pub sw_auto_vm int
+    pub div_cfg_1 int
+    pub lbl_sec_mirror int
+    pub fld_cfg_mirror int
+    pub fld_cfg_proxy int
+    pub div_cfg_2 int
+    pub lbl_sec_ctr int
+    pub fld_cfg_net int
+    pub fld_cfg_hip int
+    pub fld_cfg_restart int
+    pub fld_cfg_cmem int
+    pub fld_cfg_ccpus int
+    pub fld_cfg_clog int
+    pub fld_cfg_dns int
+
+    // Tab 4: K8s-style Cluster Orchestration
+    pub grp_cluster int
+    pub lbl_hdr_clu int
+    pub badge_clu_role int
+    pub btn_clu_reconcile int
+    pub btn_clu_init int
+    pub card_clu_ops int
+    pub fld_clu_manifest int
+    pub btn_clu_pick int
+    pub btn_clu_apply int
+    pub btn_clu_delete int
+    pub tbl_clu int
+    pub card_clu_detail int
+    pub lbl_clu_detail int
+    pub btn_clu_scale_down int
+    pub btn_clu_scale_up int
+    pub btn_clu_describe int
+    pub btn_clu_nodes int
+    pub txt_clu_output int
+
+    // Footer & Modal
+    pub div_bottom int
+    pub lbl_footer int
+    pub modal_confirm int
+    pub btn_modal_cancel int
+    pub btn_modal_ok int
+}
+
+pub fn create_desktop_ui(
+    s $&widgets.Screen,
+    root_dir string,
+    cfg core.EngineConfig,
+    identity &ui.CanvasEvent,
+    is_hostless bool
+) DesktopUI {
+    theme := xubox_dark_styles()
+    s.set_styles(&theme) >>>
+    eff_lang := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff_lang)
+    loc := widgets_locale_for(&eff_lang)
+    s.set_locale(&loc) >>>
+    init_lang_idx := lang_index_for_code(&cfg.language)
+    lang_opts := ui_lang_options(&tr.lang_auto_opt)
+
+    // ===== Left Sidebar =====
+    card_sidebar := s.card() >>>
+    s.set_hit_test_enabled(card_sidebar, false) >>>
+    patch_sidebar_card(s, card_sidebar)
+
+    ic_brand := s.icon(draw.ICON_TERMINAL, 20.0) >>>
+    s.set_icon_color(ic_brand, draw.rgb(96, 165, 250)) >>>
+    lbl_brand := s.label("XuBox", 20.0, false) >>>
+    sub_txt := "Pure Xu · " + core.current_host_backend()
+    lbl_subtitle := s.label(sub_txt, 11.5, true) >>>
+    s.set_label_ellipsis(lbl_subtitle, true) >>>
+
+    btn_nav_ctrs := s.vector_icon_button(draw.ICON_TERMINAL, "容器管理") >>>
+    btn_nav_imgs := s.vector_icon_button(draw.ICON_DATABASE, "镜像仓库") >>>
+    btn_nav_net := s.vector_icon_button(draw.ICON_GLOBE, "网络与编排") >>>
+    btn_nav_cluster := s.vector_icon_button(draw.ICON_CLOUD, "集群编排") >>>
+    btn_nav_cfg := s.vector_icon_button(draw.ICON_SETTINGS, "引擎设置") >>>
+    style_sidebar_nav_button(s, btn_nav_ctrs, true)
+    style_sidebar_nav_button(s, btn_nav_imgs, false)
+    style_sidebar_nav_button(s, btn_nav_net, false)
+    style_sidebar_nav_button(s, btn_nav_cluster, false)
+    style_sidebar_nav_button(s, btn_nav_cfg, false)
+
+    ic_lang := s.icon(draw.ICON_GLOBE, 16.0) >>>
+    s.set_icon_color(ic_lang, draw.rgb(148, 163, 184)) >>>
+    sel_sidebar_lang := s.select_box(&lang_opts, init_lang_idx) >>>
+
+    div_top := s.divider(widgets.AXIS_HORIZONTAL) >>>
+    badge_engine := s.badge("引擎离线") >>>
+    s.set_badge_tone(badge_engine, widgets.BADGE_NEUTRAL) >>>
+    badge_ctrs := s.badge("运行 0") >>>
+    s.set_badge_tone(badge_ctrs, widgets.BADGE_INFO) >>>
+    badge_imgs := s.badge("镜像 0") >>>
+    s.set_badge_tone(badge_imgs, widgets.BADGE_NEUTRAL) >>>
+    lbl_api_info := s.label("127.0.0.1:" + strconv.itoa(cfg.api_port) + " · v" + core.XUBOX_VERSION, 11.5, true) >>>
+    s.set_label_ellipsis(lbl_api_info, true) >>>
+
+    btn_hdr_start := s.vector_icon_button(draw.ICON_PLAY, "启动") >>>
+    s.set_button_variant(btn_hdr_start, widgets.BUTTON_PRIMARY) >>>
+    patch_primary_button(s, btn_hdr_start)
+    btn_hdr_stop_all := s.vector_icon_button(draw.ICON_STOP, "停止") >>>
+    s.set_button_variant(btn_hdr_stop_all, widgets.BUTTON_SECONDARY) >>>
+    btn_hdr_refresh := s.vector_icon_button(draw.ICON_REFRESH, "刷新状态") >>>
+    s.set_button_variant(btn_hdr_refresh, widgets.BUTTON_OUTLINE) >>>
+
+    // ===== Tab 0: Containers =====
+    grp_ctrs := s.group() >>>
+    lbl_hdr_ctrs := s.label("容器管理", 19.0, false) >>>
+    d_csearch := xb_inline_dec("搜索容器名称、镜像、端口或状态...")
+    fld_ctr_search := s.field("", &d_csearch) >>>
+    btn_run_cfg_file := s.vector_icon_button(draw.ICON_FILE, "从配置运行 (.xun)") >>>
+    s.set_button_variant(btn_run_cfg_file, widgets.BUTTON_OUTLINE) >>>
+    btn_toggle_create := s.vector_icon_button(draw.ICON_MINUS, "收起新建") >>>
+    s.set_button_variant(btn_toggle_create, widgets.BUTTON_SECONDARY) >>>
+
+    card_run := s.card() >>>
+    s.set_hit_test_enabled(card_run, false) >>>
+    patch_panel_card(s, card_run)
+    d_img := xb_field_dec("镜像 (如 nginx:alpine-slim)", "")
+    fld_run_image := s.field("alpine:latest", &d_img) >>>
+    d_nm := xb_field_dec("容器名 (可选)", "")
+    fld_run_name := s.field("", &d_nm) >>>
+    d_pt := xb_field_dec("端口映射 (如 18080:80)", "")
+    fld_run_ports := s.field("", &d_pt) >>>
+    mem_opts := ui_mem_options()
+    sel_run_mem := s.select_box(&mem_opts, 0) >>>
+    d_vl := xb_field_dec("挂载卷 (宿主机:容器)", "")
+    fld_run_vol := s.field("", &d_vl) >>>
+    btn_pick_vol := s.vector_icon_button(draw.ICON_FOLDER, "选择目录") >>>
+    s.set_button_variant(btn_pick_vol, widgets.BUTTON_OUTLINE) >>>
+    d_cmd := xb_field_dec("启动命令 (可选)", "")
+    fld_run_cmd := s.field("", &d_cmd) >>>
+    btn_run_ctr := s.vector_icon_button(draw.ICON_PLAY, "运行容器") >>>
+    s.set_button_variant(btn_run_ctr, widgets.BUTTON_PRIMARY) >>>
+    patch_primary_button(s, btn_run_ctr)
+
+    ctr_headers := ["ID", "名称", "镜像", "状态", "IP 地址", "端口映射", "启动命令"]
+    tbl_ctrs := s.table(&ctr_headers, 0, -1) >>>
+    s.set_table_status(tbl_ctrs, "暂无容器，可在上方快速创建或从 container.xun 启动。") >>>
+
+    card_ctr_detail := s.card() >>>
+    s.set_hit_test_enabled(card_ctr_detail, false) >>>
+    patch_panel_card(s, card_ctr_detail)
+    lbl_ctr_detail := s.label("选择容器后可执行启停、查看实时日志、检视 config.xun 或运行容器内命令。", 12.5, true) >>>
+    s.set_label_ellipsis(lbl_ctr_detail, true) >>>
+    btn_ctr_start := s.vector_icon_button(draw.ICON_PLAY, "启动") >>>
+    s.set_button_variant(btn_ctr_start, widgets.BUTTON_PRIMARY) >>>
+    patch_primary_button(s, btn_ctr_start)
+    btn_ctr_stop := s.vector_icon_button(draw.ICON_STOP, "停止") >>>
+    s.set_button_variant(btn_ctr_stop, widgets.BUTTON_SECONDARY) >>>
+    btn_ctr_logs := s.vector_icon_button(draw.ICON_TERMINAL, "日志") >>>
+    s.set_button_variant(btn_ctr_logs, widgets.BUTTON_OUTLINE) >>>
+    btn_ctr_inspect := s.vector_icon_button(draw.ICON_CODE, "配置文件") >>>
+    s.set_button_variant(btn_ctr_inspect, widgets.BUTTON_OUTLINE) >>>
+    d_exec := xb_inline_dec("输入容器内命令，如 nginx -v")
+    fld_ctr_exec_cmd := s.field("uname -a", &d_exec) >>>
+    btn_ctr_exec := s.vector_icon_button(draw.ICON_PLAY, "执行") >>>
+    s.set_button_variant(btn_ctr_exec, widgets.BUTTON_OUTLINE) >>>
+    btn_ctr_rm := s.vector_icon_button(draw.ICON_TRASH, "删除") >>>
+    patch_danger_outline_button(s, btn_ctr_rm)
+
+    txt_ctr_output := s.text_area("点击上方表格选择容器，即可查看实时日志、宿主机 config.xun 配置文件或执行容器内命令。") >>>
+    try_set_read_only(s, txt_ctr_output, true)
+    patch_console_area(s, txt_ctr_output)
+
+    ctr_kids := [
+        lbl_hdr_ctrs, fld_ctr_search, btn_run_cfg_file, btn_toggle_create,
+        card_run, fld_run_image, fld_run_name, fld_run_ports, sel_run_mem,
+        fld_run_vol, btn_pick_vol, fld_run_cmd, btn_run_ctr,
+        tbl_ctrs,
+        card_ctr_detail, lbl_ctr_detail, btn_ctr_start, btn_ctr_stop,
+        btn_ctr_logs, btn_ctr_inspect, fld_ctr_exec_cmd, btn_ctr_exec,
+        btn_ctr_rm, txt_ctr_output
+    ]
+    for cid in ctr_kids { s.set_parent(cid, grp_ctrs) >>> }
+
+    // ===== Tab 1: Images =====
+    grp_imgs := s.group() >>>
+    lbl_hdr_imgs := s.label("镜像仓库", 19.0, false) >>>
+    d_isearch := xb_inline_dec("过滤镜像标签、架构或 ID...")
+    fld_img_search := s.field("", &d_isearch) >>>
+
+    card_img_ops := s.card() >>>
+    s.set_hit_test_enabled(card_img_ops, false) >>>
+    patch_panel_card(s, card_img_ops)
+    d_iref := xb_field_dec("镜像标签或构建目录 (Boxfile.xun / Dockerfile)", "")
+    fld_img_ref := s.field("alpine:latest", &d_iref) >>>
+    btn_img_pull := s.vector_icon_button(draw.ICON_DOWNLOAD, "拉取") >>>
+    s.set_button_variant(btn_img_pull, widgets.BUTTON_PRIMARY) >>>
+    patch_primary_button(s, btn_img_pull)
+    btn_img_build := s.vector_icon_button(draw.ICON_CODE, "构建") >>>
+    s.set_button_variant(btn_img_build, widgets.BUTTON_SECONDARY) >>>
+    btn_img_sign := s.vector_icon_button(draw.ICON_SHIELD, "PQ 签名") >>>
+    s.set_button_variant(btn_img_sign, widgets.BUTTON_OUTLINE) >>>
+    btn_img_verify := s.vector_icon_button(draw.ICON_CHECK, "验签") >>>
+    s.set_button_variant(btn_img_verify, widgets.BUTTON_OUTLINE) >>>
+
+    img_headers := ["ID", "镜像标签", "平台", "大小", "层数", "签名状态"]
+    tbl_imgs := s.table(&img_headers, 0, -1) >>>
+    s.set_table_status(tbl_imgs, "暂无本地镜像，可输入标签并点击「拉取」。") >>>
+
+    card_img_detail := s.card() >>>
+    s.set_hit_test_enabled(card_img_detail, false) >>>
+    patch_panel_card(s, card_img_detail)
+    lbl_img_detail := s.label("支持 OCI v1.1 并发拉取与 Ed25519 + ML-DSA-65 后量子混合签名。", 13.0, true) >>>
+    s.set_label_ellipsis(lbl_img_detail, true) >>>
+    btn_img_rm := s.vector_icon_button(draw.ICON_TRASH, "删除镜像") >>>
+    patch_danger_outline_button(s, btn_img_rm)
+
+    img_kids := [
+        lbl_hdr_imgs, fld_img_search,
+        card_img_ops, fld_img_ref, btn_img_pull, btn_img_build, btn_img_sign, btn_img_verify,
+        tbl_imgs,
+        card_img_detail, lbl_img_detail, btn_img_rm
+    ]
+    for cid in img_kids { s.set_parent(cid, grp_imgs) >>> }
+    s.set_visible(grp_imgs, false) >>>
+
+    // ===== Tab 2: Networks, Volumes & Compose =====
+    grp_net := s.group() >>>
+    lbl_hdr_net := s.label("网络与 Compose 编排", 19.0, false) >>>
+
+    card_net_ops := s.card() >>>
+    s.set_hit_test_enabled(card_net_ops, false) >>>
+    patch_panel_card(s, card_net_ops)
+    d_nname := xb_field_dec("新建桥接网络名称", "")
+    fld_net_name := s.field("appnet", &d_nname) >>>
+    btn_net_create := s.vector_icon_button(draw.ICON_PLUS, "创建网络") >>>
+    s.set_button_variant(btn_net_create, widgets.BUTTON_PRIMARY) >>>
+    patch_primary_button(s, btn_net_create)
+    d_comp := xb_field_dec("compose.xun 或 docker-compose.yml 路径", "")
+    fld_compose_path := s.field("", &d_comp) >>>
+    btn_compose_pick := s.vector_icon_button(draw.ICON_FILE, "选择文件") >>>
+    s.set_button_variant(btn_compose_pick, widgets.BUTTON_OUTLINE) >>>
+    btn_compose_up := s.vector_icon_button(draw.ICON_PLAY, "启动编排") >>>
+    s.set_button_variant(btn_compose_up, widgets.BUTTON_SECONDARY) >>>
+    btn_compose_down := s.vector_icon_button(draw.ICON_STOP, "停止清理") >>>
+    patch_danger_outline_button(s, btn_compose_down)
+
+    net_headers := ["名称", "驱动", "网桥", "子网", "网关"]
+    tbl_nets := s.table(&net_headers, 0, -1) >>>
+    s.set_table_status(tbl_nets, "正在读取网络配置...") >>>
+    lbl_net_status := s.label("内置容器名 DNS 解析与 M:N 协程 TCP 端口转发。", 12.5, true) >>>
+    s.set_label_ellipsis(lbl_net_status, true) >>>
+
+    net_kids := [
+        lbl_hdr_net,
+        card_net_ops, fld_net_name, btn_net_create, fld_compose_path,
+        btn_compose_pick, btn_compose_up, btn_compose_down,
+        tbl_nets, lbl_net_status
+    ]
+    for cid in net_kids { s.set_parent(cid, grp_net) >>> }
+    s.set_visible(grp_net, false) >>>
+
+    // ===== Tab 3: Machine & Settings (Sticky Header + Clean Scrollable Sections) =====
+    grp_cfg := s.group() >>>
+    lbl_hdr_cfg := s.label("引擎与容器默认配置", 19.0, false) >>>
+    btn_cfg_save := s.vector_icon_button(draw.ICON_CHECK, "保存配置") >>>
+    s.set_button_variant(btn_cfg_save, widgets.BUTTON_PRIMARY) >>>
+    patch_primary_button(s, btn_cfg_save)
+    btn_vm_start := s.vector_icon_button(draw.ICON_PLAY, "启动 VM") >>>
+    s.set_button_variant(btn_vm_start, widgets.BUTTON_SECONDARY) >>>
+    btn_vm_stop := s.vector_icon_button(draw.ICON_STOP, "停止 VM") >>>
+    s.set_button_variant(btn_vm_stop, widgets.BUTTON_OUTLINE) >>>
+    btn_sys_prune := s.vector_icon_button(draw.ICON_TRASH, "清理缓存") >>>
+    patch_danger_outline_button(s, btn_sys_prune)
+
+    scr_cfg := s.scroll_area(widgets.AXIS_VERTICAL, 800.0) >>>
+    hdr_cfg_kids := [lbl_hdr_cfg, btn_cfg_save, btn_vm_start, btn_vm_stop, btn_sys_prune, scr_cfg]
+    for cid in hdr_cfg_kids { s.set_parent(cid, grp_cfg) >>> }
+
+    lbl_sec_lang := s.label(tr.sec_lang + "", 15.0, false) >>>
+    sel_cfg_lang := s.select_box(&lang_opts, init_lang_idx) >>>
+
+    lbl_sec_vm := s.label("微虚拟机与存储引擎", 15.0, false) >>>
+    lbl_vm_info := s.label("后端: " + core.current_host_backend() + " · 自研纯 Xu 微虚拟机 (HVF / WHPX / KVM) · 零 QEMU · 零第三方", 12.0, true) >>>
+    s.set_label_ellipsis(lbl_vm_info, true) >>>
+    d_rt := xb_field_dec("数据存储根目录 (XUBOX_ROOT)", "")
+    fld_cfg_root := s.field(cfg.root_dir + "", &d_rt) >>>
+    d_ap := xb_field_dec("引擎 API 端口", "")
+    fld_cfg_port := s.field(strconv.itoa(cfg.api_port), &d_ap) >>>
+    d_cp := xb_field_dec("微虚拟机 vCPU", "")
+    fld_cfg_cpus := s.field(strconv.itoa(cfg.vm_cpus), &d_cp) >>>
+    d_mm := xb_field_dec("微虚拟机内存 (MiB)", "")
+    fld_cfg_mem := s.field(strconv.itoa(cfg.vm_memory_mb), &d_mm) >>>
+    sw_auto_vm := s.switch_control("运行容器或拉取镜像时自动启动 Linux 微虚拟机", cfg.auto_start_vm) >>>
+
+    div_cfg_1 := s.divider(widgets.AXIS_HORIZONTAL) >>>
+    lbl_sec_mirror := s.label("镜像加速与网络代理", 15.0, false) >>>
+    d_mr := xb_field_dec("镜像加速地址 (逗号分隔多个，保存至 config.xun)", "")
+    mr_val := strings.join(core.clone_strings(&cfg.registry_mirrors), ", ")
+    fld_cfg_mirror := s.field(mr_val, &d_mr) >>>
+    d_px := xb_field_dec("HTTP/HTTPS 代理 (可选)", "")
+    fld_cfg_proxy := s.field(cfg.proxy + "", &d_px) >>>
+
+    div_cfg_2 := s.divider(widgets.AXIS_HORIZONTAL) >>>
+    lbl_sec_ctr := s.label("容器管理默认策略 (config.xun -> containers)", 15.0, false) >>>
+    d_cnet := xb_field_dec("默认容器网络", "")
+    fld_cfg_net := s.field(cfg.default_network + "", &d_cnet) >>>
+    d_chip := xb_field_dec("默认端口绑定 IP", "")
+    fld_cfg_hip := s.field(cfg.default_host_ip + "", &d_chip) >>>
+    d_crst := xb_field_dec("默认重启策略 (如 unless-stopped)", "")
+    fld_cfg_restart := s.field(cfg.default_restart + "", &d_crst) >>>
+    d_cmem := xb_field_dec("默认容器内存 (如 256MiB)", "")
+    fld_cfg_cmem := s.field(core.format_bytes_config(cfg.default_memory_bytes), &d_cmem) >>>
+    d_ccpu := xb_field_dec("默认容器 CPU (如 1.0)", "")
+    fld_cfg_ccpus := s.field(core.format_cpus_milli(cfg.default_cpus_milli), &d_ccpu) >>>
+    d_clog := xb_field_dec("容器日志上限 (如 10MiB)", "")
+    fld_cfg_clog := s.field(core.format_bytes_config(cfg.log_max_bytes), &d_clog) >>>
+    d_cdns := xb_field_dec("容器默认 DNS (逗号分隔，留空继承系统)", "")
+    dns_val := strings.join(core.clone_strings(&cfg.container_dns), ", ")
+    fld_cfg_dns := s.field(dns_val, &d_cdns) >>>
+
+    cfg_kids := [
+        lbl_sec_lang, sel_cfg_lang,
+        lbl_sec_vm, lbl_vm_info, fld_cfg_root, fld_cfg_port, fld_cfg_cpus, fld_cfg_mem, sw_auto_vm,
+        div_cfg_1, lbl_sec_mirror, fld_cfg_mirror, fld_cfg_proxy,
+        div_cfg_2, lbl_sec_ctr, fld_cfg_net, fld_cfg_hip, fld_cfg_restart,
+        fld_cfg_cmem, fld_cfg_ccpus, fld_cfg_clog, fld_cfg_dns
+    ]
+    for cid in cfg_kids { s.set_parent(cid, scr_cfg) >>> }
+    s.set_visible(grp_cfg, false) >>>
+
+    // ===== Tab 4: K8s-style Cluster Orchestration =====
+    grp_cluster := s.group() >>>
+    lbl_hdr_clu := s.label("集群编排", 19.0, false) >>>
+    badge_clu_role := s.badge("单机控制面") >>>
+    s.set_badge_tone(badge_clu_role, widgets.BADGE_INFO) >>>
+    btn_clu_reconcile := s.vector_icon_button(draw.ICON_REFRESH, "自愈巡检") >>>
+    s.set_button_variant(btn_clu_reconcile, widgets.BUTTON_OUTLINE) >>>
+    btn_clu_init := s.vector_icon_button(draw.ICON_CLOUD, "初始化集群") >>>
+    s.set_button_variant(btn_clu_init, widgets.BUTTON_SECONDARY) >>>
+
+    card_clu_ops := s.card() >>>
+    s.set_hit_test_enabled(card_clu_ops, false) >>>
+    patch_panel_card(s, card_clu_ops)
+    d_cmf := xb_field_dec("集群编排清单路径 (如 examples/cluster.xun)", "")
+    fld_clu_manifest := s.field("examples/cluster.xun", &d_cmf) >>>
+    btn_clu_pick := s.vector_icon_button(draw.ICON_FILE, "选择清单") >>>
+    s.set_button_variant(btn_clu_pick, widgets.BUTTON_OUTLINE) >>>
+    btn_clu_apply := s.vector_icon_button(draw.ICON_PLAY, "应用 Apply") >>>
+    s.set_button_variant(btn_clu_apply, widgets.BUTTON_PRIMARY) >>>
+    patch_primary_button(s, btn_clu_apply)
+    btn_clu_delete := s.vector_icon_button(draw.ICON_TRASH, "下线清单") >>>
+    patch_danger_outline_button(s, btn_clu_delete)
+
+    clu_headers := ["类型", "命名空间", "名称", "镜像 / 角色", "就绪", "服务端点 / 节点地址"]
+    tbl_clu := s.table(&clu_headers, 0, -1) >>>
+    s.set_table_status(tbl_clu, "暂无编排资源，可点击上方「应用 Apply」部署 examples/cluster.xun。") >>>
+
+    card_clu_detail := s.card() >>>
+    s.set_hit_test_enabled(card_clu_detail, false) >>>
+    patch_panel_card(s, card_clu_detail)
+    lbl_clu_detail := s.label("支持多副本滚动更新、L4 轮询负载均衡、探针自愈与多节点 join 调度。", 12.5, true) >>>
+    s.set_label_ellipsis(lbl_clu_detail, true) >>>
+    btn_clu_scale_down := s.vector_icon_button(draw.ICON_MINUS, "缩容 -1") >>>
+    s.set_button_variant(btn_clu_scale_down, widgets.BUTTON_SECONDARY) >>>
+    btn_clu_scale_up := s.vector_icon_button(draw.ICON_PLUS, "扩容 +1") >>>
+    s.set_button_variant(btn_clu_scale_up, widgets.BUTTON_PRIMARY) >>>
+    patch_primary_button(s, btn_clu_scale_up)
+    btn_clu_describe := s.vector_icon_button(draw.ICON_CODE, "编排详情") >>>
+    s.set_button_variant(btn_clu_describe, widgets.BUTTON_OUTLINE) >>>
+    btn_clu_nodes := s.vector_icon_button(draw.ICON_GLOBE, "集群令牌") >>>
+    s.set_button_variant(btn_clu_nodes, widgets.BUTTON_OUTLINE) >>>
+    txt_clu_output := s.text_area("点击「选择清单」或直接应用 examples/cluster.xun，此处将显示 Pod IP、探针健康状态、Service 轮询端点及多节点接入令牌。") >>>
+    try_set_read_only(s, txt_clu_output, true)
+    patch_console_area(s, txt_clu_output)
+
+    clu_kids := [
+        lbl_hdr_clu, badge_clu_role, btn_clu_reconcile, btn_clu_init,
+        card_clu_ops, fld_clu_manifest, btn_clu_pick, btn_clu_apply, btn_clu_delete,
+        tbl_clu,
+        card_clu_detail, lbl_clu_detail, btn_clu_scale_down, btn_clu_scale_up,
+        btn_clu_describe, btn_clu_nodes, txt_clu_output
+    ]
+    for cid in clu_kids { s.set_parent(cid, grp_cluster) >>> }
+    s.set_visible(grp_cluster, false) >>>
+
+    // ===== Workspace Footer & Confirm Modal =====
+    div_bottom := s.divider(widgets.AXIS_HORIZONTAL) >>>
+    lbl_footer := s.label("就绪 · 配置文件: " + core.config_path_for(&root_dir), 12.0, true) >>>
+    s.set_label_ellipsis(lbl_footer, true) >>>
+
+    modal_confirm := s.modal("确认删除", "确定要删除所选项目吗？此操作不可撤销。") >>>
+    btn_modal_cancel := s.button("取消") >>>
+    s.set_button_variant(btn_modal_cancel, widgets.BUTTON_OUTLINE) >>>
+    btn_modal_ok := s.button("确认删除") >>>
+    patch_danger_outline_button(s, btn_modal_ok)
+    s.set_parent(btn_modal_cancel, modal_confirm) >>>
+    s.set_parent(btn_modal_ok, modal_confirm) >>>
+    s.set_visible(modal_confirm, false) >>>
+
+    $res := DesktopUI{
+        root_dir: root_dir + "",
+        cfg: cfg,
+        snap: core.empty_engine_snapshot(),
+        identity: ui.CanvasEvent{window_id: identity.window_id, canvas_id: identity.canvas_id, generation: identity.generation},
+        is_hostless: is_hostless,
+        lang: eff_lang,
+        tr: tr,
+        async_ch: chan string{cap: 32},
+        snap_res_ch: chan core.EngineSnapshot{cap: 2},
+        action_out_ch: chan string{cap: 16},
+        active_tab: UI_TAB_CONTAINERS,
+        show_create_panel: true,
+        ctr_filter: "",
+        img_filter: "",
+        filtered_ctr_indices: []int{},
+        filtered_img_indices: []int{},
+        selected_ctr_id: "",
+        selected_img_tag: "",
+        selected_clu_kind: "",
+        selected_clu_ns: "default",
+        selected_clu_name: "",
+        busy: false,
+        quit_requested: false,
+        needs_layout: true,
+        needs_sync: true,
+        last_w: 0.0,
+        last_h: 0.0,
+        last_badge_sig: "",
+        badge_eng_txt: "引擎离线",
+        badge_ctrs_txt: "运行 0",
+        badge_imgs_txt: "镜像 0",
+        badge_clu_txt: "单机控制面",
+        last_action_sig: "",
+        last_ctr_cells: []string{},
+        last_img_cells: []string{},
+        last_net_cells: []string{},
+        last_clu_cells: []string{},
+        pending_del_kind: UI_DEL_NONE,
+        pending_del_target: "",
+        folder_req_active: false,
+        folder_req: ui.Request{id: 0, window_id: 0, canvas_id: 0, generation: 0, kind: 0},
+        folder_req_target: 0,
+        card_sidebar: card_sidebar,
+        ic_brand: ic_brand,
+        lbl_brand: lbl_brand,
+        lbl_subtitle: lbl_subtitle,
+        btn_nav_ctrs: btn_nav_ctrs,
+        btn_nav_imgs: btn_nav_imgs,
+        btn_nav_net: btn_nav_net,
+        btn_nav_cluster: btn_nav_cluster,
+        btn_nav_cfg: btn_nav_cfg,
+        ic_lang: ic_lang,
+        sel_sidebar_lang: sel_sidebar_lang,
+        div_top: div_top,
+        badge_engine: badge_engine,
+        badge_ctrs: badge_ctrs,
+        badge_imgs: badge_imgs,
+        lbl_api_info: lbl_api_info,
+        btn_hdr_start: btn_hdr_start,
+        btn_hdr_stop_all: btn_hdr_stop_all,
+        btn_hdr_refresh: btn_hdr_refresh,
+        grp_ctrs: grp_ctrs,
+        lbl_hdr_ctrs: lbl_hdr_ctrs,
+        fld_ctr_search: fld_ctr_search,
+        btn_run_cfg_file: btn_run_cfg_file,
+        btn_toggle_create: btn_toggle_create,
+        card_run: card_run,
+        fld_run_image: fld_run_image,
+        fld_run_name: fld_run_name,
+        fld_run_ports: fld_run_ports,
+        fld_run_vol: fld_run_vol,
+        btn_pick_vol: btn_pick_vol,
+        sel_run_mem: sel_run_mem,
+        fld_run_cmd: fld_run_cmd,
+        btn_run_ctr: btn_run_ctr,
+        tbl_ctrs: tbl_ctrs,
+        card_ctr_detail: card_ctr_detail,
+        lbl_ctr_detail: lbl_ctr_detail,
+        btn_ctr_start: btn_ctr_start,
+        btn_ctr_stop: btn_ctr_stop,
+        btn_ctr_logs: btn_ctr_logs,
+        btn_ctr_inspect: btn_ctr_inspect,
+        fld_ctr_exec_cmd: fld_ctr_exec_cmd,
+        btn_ctr_exec: btn_ctr_exec,
+        btn_ctr_rm: btn_ctr_rm,
+        txt_ctr_output: txt_ctr_output,
+        grp_imgs: grp_imgs,
+        lbl_hdr_imgs: lbl_hdr_imgs,
+        fld_img_search: fld_img_search,
+        card_img_ops: card_img_ops,
+        fld_img_ref: fld_img_ref,
+        btn_img_pull: btn_img_pull,
+        btn_img_build: btn_img_build,
+        btn_img_sign: btn_img_sign,
+        btn_img_verify: btn_img_verify,
+        tbl_imgs: tbl_imgs,
+        card_img_detail: card_img_detail,
+        lbl_img_detail: lbl_img_detail,
+        btn_img_rm: btn_img_rm,
+        grp_net: grp_net,
+        lbl_hdr_net: lbl_hdr_net,
+        card_net_ops: card_net_ops,
+        fld_net_name: fld_net_name,
+        btn_net_create: btn_net_create,
+        fld_compose_path: fld_compose_path,
+        btn_compose_pick: btn_compose_pick,
+        btn_compose_up: btn_compose_up,
+        btn_compose_down: btn_compose_down,
+        tbl_nets: tbl_nets,
+        lbl_net_status: lbl_net_status,
+        grp_cfg: grp_cfg,
+        lbl_hdr_cfg: lbl_hdr_cfg,
+        btn_cfg_save: btn_cfg_save,
+        btn_vm_start: btn_vm_start,
+        btn_vm_stop: btn_vm_stop,
+        btn_sys_prune: btn_sys_prune,
+        scr_cfg: scr_cfg,
+        lbl_sec_lang: lbl_sec_lang,
+        sel_cfg_lang: sel_cfg_lang,
+        lbl_sec_vm: lbl_sec_vm,
+        lbl_vm_info: lbl_vm_info,
+        fld_cfg_root: fld_cfg_root,
+        fld_cfg_port: fld_cfg_port,
+        fld_cfg_cpus: fld_cfg_cpus,
+        fld_cfg_mem: fld_cfg_mem,
+        sw_auto_vm: sw_auto_vm,
+        div_cfg_1: div_cfg_1,
+        lbl_sec_mirror: lbl_sec_mirror,
+        fld_cfg_mirror: fld_cfg_mirror,
+        fld_cfg_proxy: fld_cfg_proxy,
+        div_cfg_2: div_cfg_2,
+        lbl_sec_ctr: lbl_sec_ctr,
+        fld_cfg_net: fld_cfg_net,
+        fld_cfg_hip: fld_cfg_hip,
+        fld_cfg_restart: fld_cfg_restart,
+        fld_cfg_cmem: fld_cfg_cmem,
+        fld_cfg_ccpus: fld_cfg_ccpus,
+        fld_cfg_clog: fld_cfg_clog,
+        fld_cfg_dns: fld_cfg_dns,
+        grp_cluster: grp_cluster,
+        lbl_hdr_clu: lbl_hdr_clu,
+        badge_clu_role: badge_clu_role,
+        btn_clu_reconcile: btn_clu_reconcile,
+        btn_clu_init: btn_clu_init,
+        card_clu_ops: card_clu_ops,
+        fld_clu_manifest: fld_clu_manifest,
+        btn_clu_pick: btn_clu_pick,
+        btn_clu_apply: btn_clu_apply,
+        btn_clu_delete: btn_clu_delete,
+        tbl_clu: tbl_clu,
+        card_clu_detail: card_clu_detail,
+        lbl_clu_detail: lbl_clu_detail,
+        btn_clu_scale_down: btn_clu_scale_down,
+        btn_clu_scale_up: btn_clu_scale_up,
+        btn_clu_describe: btn_clu_describe,
+        btn_clu_nodes: btn_clu_nodes,
+        txt_clu_output: txt_clu_output,
+        div_bottom: div_bottom,
+        lbl_footer: lbl_footer,
+        modal_confirm: modal_confirm,
+        btn_modal_cancel: btn_modal_cancel,
+        btn_modal_ok: btn_modal_ok
+    }
+    init_lang := res.cfg.language + ""
+    apply_desktop_language($&res, s, &init_lang, false)
+    << res
+}

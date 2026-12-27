@@ -1,0 +1,272 @@
+@internal/daemon
+
+#encoding/json
+#internal/core
+#os
+#os/exec
+#strconv
+#strings
+#time
+
+fn proxy_meta_matches(meta_path &string, expected &string) bool {
+    raw := strings.trim_space(&core.try_read_str(meta_path))
+    << raw == *expected
+}
+
+fn cleanup_proxy_pid_file(pf &string, meta_pf &string) {
+    raw := core.try_read_str(pf)
+    pid := core.try_atoi(&strings.trim_space(&raw), 0)
+    if pid > 0 && core.is_pid_alive(pid) {
+        _ := core.try_kill_pid(pid, 15)
+        for _ in 0:10 {
+            if !core.is_pid_alive(pid) { <- }
+            time.sleep(15 * 1000000)
+        }
+        if core.is_pid_alive(pid) {
+            _ := core.try_kill_pid(pid, 9)
+        }
+    }
+    _ := core.try_remove(pf)
+    if meta_pf.len > 0 {
+        _ := core.try_remove(meta_pf)
+    }
+}
+
+pub fn cleanup_host_port_proxy_by_port(root_dir &string, host_port int) {
+    sub := "proxies/port_" + strconv.itoa(host_port) + ".pid"
+    msub := "proxies/port_" + strconv.itoa(host_port) + ".meta"
+    pf := core.path_join2(root_dir, &sub)
+    mpf := core.path_join2(root_dir, &msub)
+    cleanup_proxy_pid_file(&pf, &mpf)
+}
+
+pub fn cleanup_container_port_proxies(root_dir &string, id_or_name &string) {
+    if const @target_os == "linux" {
+        _ := root_dir
+        _ := id_or_name
+        <<
+    }
+    sub := "proxies"
+    pdir := core.path_join2(root_dir, &sub)
+    ents := core.try_entries(&pdir)
+    ctr_pref := "ctr_" + core.short_id(id_or_name) + "_"
+    name_pref := "name_" + *id_or_name + "_"
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        if strings.has_prefix(&nm, ctr_pref) || strings.has_prefix(&nm, name_pref) {
+            pf := core.path_join2(&pdir, &nm)
+            empty_m := ""
+            cleanup_proxy_pid_file(&pf, &empty_m)
+        }
+    }
+}
+
+pub fn cleanup_all_port_proxies(root_dir &string) {
+    if const @target_os == "linux" {
+        _ := root_dir
+        <<
+    }
+    sub := "proxies"
+    pdir := core.path_join2(root_dir, &sub)
+    ents := core.try_entries(&pdir)
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        if strings.has_suffix(&nm, ".pid") {
+            pf := core.path_join2(&pdir, &nm)
+            raw := core.try_read_str(&pf)
+            pid := core.try_atoi(&strings.trim_space(&raw), 0)
+            if pid > 0 && core.is_pid_alive(pid) {
+                _ := core.try_kill_pid(pid, 15)
+            }
+            _ := core.try_remove(&pf)
+        } else if strings.has_suffix(&nm, ".meta") {
+            mf := core.path_join2(&pdir, &nm)
+            _ := core.try_remove(&mf)
+        }
+    }
+}
+
+pub fn ensure_host_port_proxies(root_dir &string, cid &string, cname &string, api_port int, ctr_ip &string, ports &[]core.PortMapping) {
+    if const @target_os == "linux" {
+        _ := root_dir
+        _ := cid
+        _ := cname
+        _ := api_port
+        _ := ctr_ip
+        _ := ports
+        <<
+    }
+    $eff_ip := *ctr_ip + ""
+    if eff_ip.len == 0 {
+        eff_ip = "127.0.0.1"
+    }
+    sub := "proxies"
+    pdir := core.path_join2(root_dir, &sub)
+    _ := core.try_mkdir_all(&pdir)
+    self_bin := os.args()[0] + ""
+    for i in 0:ports.len {
+        pm := &ports[i]
+        if pm.host_port <= 0 || pm.container_port <= 0 { -> }
+        $bind_ip := strings.trim_space(&pm.host_ip)
+        if bind_ip.len == 0 { bind_ip = "0.0.0.0" }
+        port_s := strconv.itoa(pm.host_port)
+        pf_name := "port_" + port_s + ".pid"
+        mf_name := "port_" + port_s + ".meta"
+        pf := core.path_join2(&pdir, &pf_name)
+        mf := core.path_join2(&pdir, &mf_name)
+        target := eff_ip + ":" + strconv.itoa(pm.container_port)
+        api_s := strconv.itoa(api_port)
+        meta_val := bind_ip + "|" + api_s + "|" + target
+
+        // Reuse live proxy process when endpoint matches
+        cur_raw := core.try_read_str(&pf)
+        cur_pid := core.try_atoi(&strings.trim_space(&cur_raw), 0)
+        if cur_pid > 0 && core.is_pid_alive(cur_pid) && proxy_meta_matches(&mf, &meta_val) {
+            ->
+        }
+
+        cleanup_proxy_pid_file(&pf, &mf)
+        $cmd := exec.command(
+            self_bin,
+            "__proxy",
+            "--host-ip", bind_ip + "",
+            "--host-port", port_s + "",
+            "--api-port", api_s + "",
+            "--target", target + "",
+            "--pid-file", pf + ""
+        )
+        _ := cmd.start() >>> (e) {
+            _ := e.msg()
+            ->
+        }
+        $pid_txt := ""
+        for _ in 0:25 {
+            pid_txt = strings.trim_space(&core.try_read_str(&pf))
+            pid_v := core.try_atoi(&pid_txt, 0)
+            if pid_v > 0 && core.is_pid_alive(pid_v) { <- }
+            time.sleep(20 * 1000000)
+        }
+        if pid_txt.len > 0 {
+            _ := core.try_write_str(&mf, &meta_val)
+            if cid.len > 0 {
+                ctr_pf_name := "ctr_" + core.short_id(cid) + "_" + port_s + ".pid"
+                ctr_pf := core.path_join2(&pdir, &ctr_pf_name)
+                _ := core.try_write_str(&ctr_pf, &pid_txt)
+            }
+            if cname.len > 0 {
+                nm_pf_name := "name_" + *cname + "_" + port_s + ".pid"
+                nm_pf := core.path_join2(&pdir, &nm_pf_name)
+                _ := core.try_write_str(&nm_pf, &pid_txt)
+            }
+        }
+    }
+}
+
+fn contains_int(items &[]int, v int) bool {
+    for i in 0:items.len {
+        if items[i] == v { << true }
+    }
+    << false
+}
+
+fn parse_proxy_port_from_filename(nm &string) int {
+    // Matches port_<N>.pid, port_<N>.meta, ctr_<id>_<N>.pid, name_<name>_<N>.pid
+    $base := *nm + ""
+    if strings.has_suffix(&base, ".pid") {
+        base = base[0:(base.len - 4)]
+    } else if strings.has_suffix(&base, ".meta") {
+        base = base[0:(base.len - 5)]
+    } else {
+        << 0
+    }
+    us := strings.last_index_byte(&base, 95)
+    if us < 0 || us + 1 >= base.len { << 0 }
+    ps := base[(us + 1):base.len]
+    << core.try_atoi(&ps, 0)
+}
+
+pub fn reconcile_all_port_proxies(cfg &core.EngineConfig) {
+    if const @target_os == "linux" {
+        _ := cfg
+        <<
+    }
+    if !machine_ping(cfg) {
+        cleanup_all_port_proxies(&cfg.root_dir)
+        <<
+    }
+    sync_vm_containers_to_host(cfg)
+    r := try_vm_get(cfg, "/containers/json?all=1")
+    if r.status_code() != 200 { << }
+    rb := r.body()
+    d := json.parse(&rb)
+    if !d.ok() || !d.is_list(d.root()) { << }
+
+    $active_ports := []int{}
+    for i in 0:d.count(d.root()) {
+        it := d.at(d.root(), i)
+        state := core.json_get_str(&d, it, "State", "")
+        if state != core.CTR_RUNNING { -> }
+        cid := core.json_get_str(&d, it, "Id", "")
+        cname := core.json_get_str(&d, it, "Name", "")
+        cip := core.json_get_str(&d, it, "IpAddr", "")
+        pts := core.parse_ports_from_json(&d, it)
+        if pts.len > 0 {
+            ensure_host_port_proxies(&cfg.root_dir, &cid, &cname, cfg.api_port, &cip, &pts)
+            for k in 0:pts.len {
+                hp := pts[k].host_port
+                if hp > 0 && pts[k].container_port > 0 && !contains_int(&active_ports, hp) {
+                    active_ports.push(hp)
+                }
+            }
+        }
+    }
+
+    // Also expose Cluster Service Load-Balancer ports targeting VM 127.0.0.1:<port>
+    sr := try_vm_get(cfg, "/xubox/v1/cluster/status")
+    if sr.status_code() == 200 {
+        sb := sr.body()
+        sd := json.parse(&sb)
+        if sd.ok() {
+            sv_l := sd.get(sd.root(), "Services")
+            if sv_l >= 0 && sd.is_list(sv_l) {
+                for si in 0:sd.count(sv_l) {
+                    sv := sd.at(sv_l, si)
+                    sp_port := core.json_get_int(&sd, sv, "Port", 0)
+                    if sp_port <= 0 { -> }
+                    $sp_hip := core.json_get_str(&sd, sv, "HostIp", "0.0.0.0")
+                    if sp_hip.len == 0 { sp_hip = "0.0.0.0" }
+                    sp_name := "svc-" + core.json_get_str(&sd, sv, "Name", "svc")
+                    sp_cid := ""
+                    lb_ip := "127.0.0.1"
+                    lb_pts := [core.PortMapping{host_ip: sp_hip, host_port: sp_port, container_port: sp_port, proto: "tcp"}]
+                    ensure_host_port_proxies(&cfg.root_dir, &sp_cid, &sp_name, cfg.api_port, &lb_ip, &lb_pts)
+                    if !contains_int(&active_ports, sp_port) {
+                        active_ports.push(sp_port)
+                    }
+                }
+            }
+        }
+    }
+
+    // Prune stale proxy pid/meta files for ports no longer active
+    sub := "proxies"
+    pdir := core.path_join2(&cfg.root_dir, &sub)
+    ents := core.try_entries(&pdir)
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        hp := parse_proxy_port_from_filename(&nm)
+        if hp > 0 && !contains_int(&active_ports, hp) {
+            fp := core.path_join2(&pdir, &nm)
+            if strings.has_prefix(&nm, "port_") && strings.has_suffix(&nm, ".pid") {
+                msub := "port_" + strconv.itoa(hp) + ".meta"
+                mp := core.path_join2(&pdir, &msub)
+                cleanup_proxy_pid_file(&fp, &mp)
+            } else if strings.has_suffix(&nm, ".pid") {
+                empty_m := ""
+                cleanup_proxy_pid_file(&fp, &empty_m)
+            } else {
+                _ := core.try_remove(&fp)
+            }
+        }
+    }
+}

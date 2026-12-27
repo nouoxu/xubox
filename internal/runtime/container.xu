@@ -1,0 +1,922 @@
+@internal/runtime
+
+#errors
+#ffi
+#internal/core
+#internal/oci
+#os
+#os/exec
+#path/filepath
+#strconv
+#strings
+#time
+
+// ===== Container Rootfs Preparation (OverlayFS + CoW Materialize Fallback) =====
+
+pub fn prepare_container_rootfs(root &string, spec &core.ContainerSpec, img &core.LocalImage) MountObligation {
+    csub := "containers/" + spec.id
+    cdir := core.path_join2(root, &csub)
+    upper := cdir + "/upper"
+    work := cdir + "/work"
+    merged := cdir + "/merged"
+    os.mkdir_all(strings.clone(&upper)) >>>
+    os.mkdir_all(strings.clone(&work)) >>>
+    os.mkdir_all(strings.clone(&merged)) >>>
+
+    if const @target_os == "linux" {
+        if img.layers.len > 0 {
+            $lowers := []string{}
+            $extract_ok := true
+            for i in 0:img.layers.len {
+                $idx := img.layers.len - 1 - i
+                $cid := img.layers[idx] + ""
+                if idx < img.chain_ids.len && img.chain_ids[idx].len > 0 {
+                    cid = img.chain_ids[idx] + ""
+                }
+                dd := oci.try_ensure_layer_extracted(root, &img.layers[idx], &cid)
+                if dd.len == 0 {
+                    extract_ok = false
+                    <-
+                }
+                lowers.push(dd)
+            }
+            if extract_ok && lowers.len > 0 {
+                // Single-layer or multi-layer OverlayFS
+                $lower_str := strings.join(core.clone_strings(&lowers), ":")
+                s := load_linux_syms()
+                opts := "lowerdir=" + lower_str + ",upperdir=" + upper + ",workdir=" + work
+                rc := lx_do_mount(&s, "overlay", merged + "", "overlay", 0, opts)
+                if rc == 0 {
+                    << MountObligation{target: strings.clone(&merged), mounted: true}
+                }
+            }
+        }
+    }
+
+    // Portable CoW materialization fallback (unprivileged userns / tmpfs without overlay)
+    _ := oci.materialize_rootfs(root, img, &merged) >>>
+    << MountObligation{target: strings.clone(&merged), mounted: false}
+}
+
+fn resolve_container_exec_path(rootfs_or_slash &string, prog &string, env &[]string) string {
+    if strings.contains(prog, "/") {
+        << prog + ""
+    }
+    $path_val := "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    for i in 0:env.len {
+        if strings.has_prefix(&env[i], "PATH=") {
+            path_val = env[i][5:env[i].len]
+            <-
+        }
+    }
+    dirs := strings.split(&path_val, ":")
+    for i in 0:dirs.len {
+        d := strings.trim_right(&dirs[i], "/")
+        if d.len == 0 { -> }
+        cand := d + "/" + *prog
+        $check := cand + ""
+        if *rootfs_or_slash != "/" {
+            check = *rootfs_or_slash + cand
+        }
+        st := os.lstat(check) >>> (e) { _ := e.msg()
+        -> }
+        if !st.is_dir {
+            << cand
+        }
+    }
+    << prog + ""
+}
+
+fn exec_with_argv_env(s &LinuxSyms, prog &string, argv &[]string, env &[]string) {
+    unsafe {
+        c_prog := ffi.cstring(prog)
+        argv_buf := ffi.calloc((argv.len + 1) * 8)
+        for i in 0:argv.len {
+            cp := ffi.cstring(&argv[i])
+            ffi.write_ptr(argv_buf, i * 8, cp)
+        }
+        ffi.write_ptr(argv_buf, argv.len * 8, ffi.null())
+
+        env_buf := ffi.calloc((env.len + 1) * 8)
+        for i in 0:env.len {
+            cp := ffi.cstring(&env[i])
+            ffi.write_ptr(env_buf, i * 8, cp)
+        }
+        ffi.write_ptr(env_buf, env.len * 8, ffi.null())
+
+        _ := lx_execve(s.execve_fn, c_prog, argv_buf, env_buf)
+        lx_exit(s.exit_fn, i32(127))
+    }
+}
+
+fn parse_uid_gid(user_spec &string, rootfs &string) core.UidGid {
+    s := strings.trim_space(user_spec)
+    if s.len == 0 || s == "0" || s == "root" { << core.UidGid{uid: 0, gid: 0} }
+    $us := s + ""
+    $gs := ""
+    col := strings.index_byte(&s, 58)
+    if col >= 0 {
+        us = s[0:col]
+        gs = s[(col + 1):s.len]
+    }
+    $uid := core.try_atoi(&us, -1)
+    $gid := -1
+    if gs.len > 0 {
+        gid = core.try_atoi(&gs, -1)
+    }
+    if uid < 0 {
+        pw_p := *rootfs + "/etc/passwd"
+        pw := core.try_read_str(&pw_p)
+        lines := strings.split(&pw, "\n")
+        for i in 0:lines.len {
+            parts := strings.split(&lines[i], ":")
+            if parts.len >= 4 && parts[0] == us {
+                uid = core.try_atoi(&parts[2], 0)
+                if gid < 0 {
+                    gid = core.try_atoi(&parts[3], uid)
+                }
+                <-
+            }
+        }
+    }
+    if uid < 0 { uid = 0 }
+    if gid < 0 { gid = uid }
+    << core.UidGid{uid: uid, gid: gid}
+}
+
+fn write_container_etc_files(merged &string, spec &core.ContainerSpec) {
+    etc := *merged + "/etc"
+    _ := core.try_mkdir_all(&etc)
+    $hn := spec.hostname + ""
+    if hn.len == 0 { hn = core.short_id(&spec.id) }
+    p_hn := etc + "/hostname"
+    v_hn := hn + "\n"
+    _ := core.try_write_str(&p_hn, &v_hn)
+    $hosts := "127.0.0.1\tlocalhost\n::1\tlocalhost\n"
+    if spec.ip_addr.len > 0 {
+        hosts = hosts + spec.ip_addr + "\t" + hn + "\n"
+    }
+    p_hs := etc + "/hosts"
+    _ := core.try_write_str(&p_hs, &hosts)
+    // Explicit container DNS overrides host/VM resolv.conf
+    $resolv := "nameserver 223.5.5.5\nnameserver 1.1.1.1\n"
+    if spec.dns.len > 0 {
+        $dns_buf := ""
+        for i in 0:spec.dns.len {
+            dip := strings.trim_space(&spec.dns[i])
+            if dip.len > 0 {
+                dns_buf = dns_buf + "nameserver " + dip + "\n"
+            }
+        }
+        if dns_buf.len > 0 {
+            resolv = dns_buf
+        }
+    } else {
+        hr_p := "/etc/resolv.conf"
+        hr := core.try_read_str(&hr_p)
+        if hr.len > 0 && strings.contains(&hr, "nameserver") {
+            resolv = hr
+        } else if spec.gateway.len > 0 && spec.network != "host" {
+            resolv = "nameserver 10.0.2.3\nnameserver 223.5.5.5\n"
+        }
+    }
+    p_rv := etc + "/resolv.conf"
+    _ := core.try_write_str(&p_rv, &resolv)
+}
+
+// Execute container PID 1 setup inside newly created namespaces.
+// Runs while Xu runtime is strictly single-threaded (G_MT_ACTIVE == 0).
+fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, merged &string, sync_fd int) {
+    // Wait for parent shim to finish cgroup/net/uid_map setup
+    if sync_fd >= 0 {
+        unsafe {
+            buf := ffi.calloc(16)
+            _ := lx_read(s.read_fn, i32(sync_fd), buf, u64(1))
+            _ := lx_close(s.close_fn, i32(sync_fd))
+            ffi.free(buf)
+        }
+    }
+
+    // 1. Prevent mount propagation back to host
+    _ := lx_do_mount(s, "", "/", "", MS_SLAVE | MS_REC, "")
+
+    // 2. Self-bind merged rootfs (required by pivot_root)
+    _ := lx_do_mount(s, merged + "", merged + "", "", MS_BIND | MS_REC, "")
+
+    // 3. Bind-mount user volumes before pivot_root
+    for i in 0:spec.volumes.len {
+        vm := &spec.volumes[i]
+        $src := vm.source + ""
+        if vm.is_named {
+            vinfo := core.try_create_named_volume(root, &src)
+            src = vinfo.mountpoint + ""
+        }
+        if src.len == 0 { -> }
+        dst := *merged + "/" + strings.trim_left(&vm.target, "/")
+        if os.is_dir(strings.clone(&src)) {
+            _ := core.try_mkdir_all(&dst)
+        } else {
+            pdir := filepath.dir(&dst)
+            _ := core.try_mkdir_all(&pdir)
+            if !os.is_dir(dst) {
+                empty_s := ""
+                _ := core.try_write_str(&dst, &empty_s)
+            }
+        }
+        _ := lx_do_mount(s, strings.clone(&src), dst + "", "", MS_BIND | MS_REC, "")
+        if vm.read_only {
+            _ := lx_do_mount(s, "", dst + "", "", MS_BIND | MS_REMOUNT | MS_RDONLY, "")
+        }
+    }
+
+    // 4. Write /etc/hostname, /etc/hosts, /etc/resolv.conf
+    write_container_etc_files(merged, spec)
+
+    // 5. Mount /proc, /sys, /dev, /dev/pts, /dev/shm inside container rootfs
+    lx_mkdir_p_raw(s, *merged + "/proc")
+    lx_mkdir_p_raw(s, *merged + "/sys")
+    lx_mkdir_p_raw(s, *merged + "/dev")
+    _ := lx_do_mount(s, "proc", *merged + "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, "")
+    _ := lx_do_mount(s, "sysfs", *merged + "/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV, "")
+    _ := lx_do_mount(s, "tmpfs", *merged + "/dev", "tmpfs", MS_NOSUID, "mode=755,size=65536k")
+    lx_mkdir_p_raw(s, *merged + "/dev/pts")
+    lx_mkdir_p_raw(s, *merged + "/dev/shm")
+    _ := lx_do_mount(s, "devpts", *merged + "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620")
+    _ := lx_do_mount(s, "tmpfs", *merged + "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777,size=65536k")
+    // Standard device nodes (S_IFCHR = 0x2000 = 8192)
+    lx_make_devnode(s, *merged + "/dev/null", 0x21b6, 1, 3)
+    lx_make_devnode(s, *merged + "/dev/zero", 0x21b6, 1, 5)
+    lx_make_devnode(s, *merged + "/dev/full", 0x21b6, 1, 7)
+    lx_make_devnode(s, *merged + "/dev/random", 0x21b6, 1, 8)
+    lx_make_devnode(s, *merged + "/dev/urandom", 0x21b6, 1, 9)
+    lx_make_devnode(s, *merged + "/dev/tty", 0x21b6, 5, 0)
+    lx_make_symlink(s, "/proc/self/fd", *merged + "/dev/fd")
+    lx_make_symlink(s, "/proc/self/fd/0", *merged + "/dev/stdin")
+    lx_make_symlink(s, "/proc/self/fd/1", *merged + "/dev/stdout")
+    lx_make_symlink(s, "/proc/self/fd/2", *merged + "/dev/stderr")
+    lx_make_symlink(s, "pts/ptmx", *merged + "/dev/ptmx")
+
+    // Resolve uid/gid BEFORE pivot_root using merged /etc/passwd
+    ug := parse_uid_gid(&spec.user, merged)
+    uid := ug.uid
+    gid := ug.gid
+
+    // 6. pivot_root with clean chroot fallback (for initramfs rootfs)
+    old_root := *merged + "/.xubox_old"
+    lx_mkdir_p_raw(s, strings.clone(&old_root))
+    $sys_pivot := 155
+    if const @target_arch == "arm64" { sys_pivot = 41 }
+    if const @target_arch == "riscv64" { sys_pivot = 41 }
+    $pivoted := false
+    unsafe {
+        cm := ffi.cstring(merged)
+        co := ffi.cstring(&old_root)
+        prc := lx_syscall3(s.syscall_fn, sys_pivot, ffi.addr(cm), ffi.addr(co), 0)
+        ffi.free(cm)
+        ffi.free(co)
+        if prc == 0 {
+            slash_s := "/"
+            cslash := ffi.cstring(&slash_s)
+            _ := lx_chdir(s.chdir_fn, cslash)
+            ffi.free(cslash)
+            old_s := "/.xubox_old"
+            cold := ffi.cstring(&old_s)
+            _ := lx_umount2(s.umount2_fn, cold, i32(MNT_DETACH))
+            ffi.free(cold)
+            pivoted = true
+        }
+    }
+    if !pivoted {
+        unsafe {
+            cm := ffi.cstring(merged)
+            _ := lx_chdir(s.chdir_fn, cm)
+            _ := lx_chroot(s.chroot_fn, cm)
+            slash_s := "/"
+            cslash := ffi.cstring(&slash_s)
+            _ := lx_chdir(s.chdir_fn, cslash)
+            ffi.free(cm)
+            ffi.free(cslash)
+        }
+    }
+
+    // Remove temporary pivot marker if present
+    unsafe {
+        old_s := "/.xubox_old"
+        cold := ffi.cstring(&old_s)
+        _ := lx_unlink(s.unlink_fn, cold)
+        ffi.free(cold)
+    }
+
+    // Bring loopback interface UP via pure-Xu ioctl(SIOCSIFFLAGS)
+    if const @target_os == "linux" {
+        setup_linux_loopback_up()
+    }
+
+    // 7. Hostname & working directory
+    $hn := spec.hostname + ""
+    if hn.len == 0 { hn = core.short_id(&spec.id) }
+    unsafe {
+        chn := ffi.cstring(&hn)
+        _ := lx_sethostname(s.sethostname_fn, chn, u64(hn.len))
+        ffi.free(chn)
+    }
+    $wd := spec.workdir + ""
+    if wd.len == 0 { wd = "/" }
+    unsafe {
+        cwd := ffi.cstring(&wd)
+        if int(lx_chdir(s.chdir_fn, cwd)) != 0 {
+            sl_s := "/"
+            csl := ffi.cstring(&sl_s)
+            _ := lx_chdir(s.chdir_fn, csl)
+            ffi.free(csl)
+        }
+        ffi.free(cwd)
+    }
+
+    // 8. Privilege hardening (NO_NEW_PRIVS + uid/gid drop)
+    if !spec.privileged {
+        unsafe {
+            _ := lx_prctl(s.prctl_fn, i32(PR_SET_NO_NEW_PRIVS), u64(1), u64(0), u64(0), u64(0))
+        }
+    }
+    if gid > 0 {
+        unsafe { _ := lx_setgid(s.setgid_fn, u32(gid)) }
+    }
+    if uid > 0 {
+        unsafe { _ := lx_setuid(s.setuid_fn, u32(uid)) }
+    }
+
+    // 9. Build final argv and execve
+    $argv := []string{}
+    for i in 0:spec.entrypoint.len { argv.push(spec.entrypoint[i] + "") }
+    for i in 0:spec.cmd.len { argv.push(spec.cmd[i] + "") }
+    if argv.len == 0 { argv = ["/bin/sh"] }
+    $env := core.clone_strings(&spec.env)
+    $has_path := false
+    for i in 0:env.len {
+        if strings.has_prefix(&env[i], "PATH=") { has_path = true <- }
+    }
+    if !has_path {
+        env.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    }
+    slash := "/"
+    exec_path := resolve_container_exec_path(&slash, &argv[0], &env)
+    exec_with_argv_env(s, &exec_path, &argv, &env)
+}
+
+pub fn create_container_record(root &string, spec_in &core.ContainerSpec) core.ContainerSpec {
+    core.ensure_store_dirs(root) >>>
+    $spec := core.ContainerSpec{
+        id: spec_in.id + "",
+        name: spec_in.name + "",
+        image: spec_in.image + "",
+        image_digest: spec_in.image_digest + "",
+        hostname: spec_in.hostname + "",
+        entrypoint: core.clone_strings(&spec_in.entrypoint),
+        cmd: core.clone_strings(&spec_in.cmd),
+        env: core.clone_strings(&spec_in.env),
+        workdir: spec_in.workdir + "",
+        user: spec_in.user + "",
+        ports: core.clone_ports(&spec_in.ports),
+        volumes: core.clone_volumes(&spec_in.volumes),
+        network: spec_in.network + "",
+        ip_addr: spec_in.ip_addr + "",
+        gateway: spec_in.gateway + "",
+        dns: core.clone_strings(&spec_in.dns),
+        restart_policy: spec_in.restart_policy + "",
+        log_max_bytes: spec_in.log_max_bytes,
+        tty: spec_in.tty,
+        stdin_open: spec_in.stdin_open,
+        auto_remove: spec_in.auto_remove,
+        privileged: spec_in.privileged,
+        limits: core.ResourceLimits{
+            memory_bytes: spec_in.limits.memory_bytes,
+            cpus_milli: spec_in.limits.cpus_milli,
+            pids_limit: spec_in.limits.pids_limit
+        },
+        created: spec_in.created + "",
+        labels: core.clone_kvs(&spec_in.labels)
+    }
+    if spec.id.len == 0 {
+        spec.id = core.random_hex_id(16)
+    }
+    if spec.name.len == 0 {
+        spec.name = "xubox-" + core.short_id(&spec.id)
+    }
+    if spec.hostname.len == 0 {
+        spec.hostname = core.short_id(&spec.id)
+    }
+    if spec.created.len == 0 {
+        spec.created = time.now_time().format_rfc3339()
+    }
+    ecfg := core.load_engine_config(*root + "")
+    if spec.network.len == 0 {
+        if ecfg.default_network.len > 0 { spec.network = ecfg.default_network + "" }
+        else { spec.network = "bridge" }
+    }
+    if spec.dns.len == 0 && ecfg.container_dns.len > 0 {
+        spec.dns = core.clone_strings(&ecfg.container_dns)
+    }
+    if spec.limits.memory_bytes <= 0 && ecfg.default_memory_bytes > 0 {
+        spec.limits.memory_bytes = ecfg.default_memory_bytes
+    }
+    if spec.limits.cpus_milli <= 0 && ecfg.default_cpus_milli > 0 {
+        spec.limits.cpus_milli = ecfg.default_cpus_milli
+    }
+    if spec.limits.pids_limit <= 0 && ecfg.default_pids_limit > 0 {
+        spec.limits.pids_limit = ecfg.default_pids_limit
+    }
+    if spec.restart_policy.len == 0 {
+        if ecfg.default_restart.len > 0 { spec.restart_policy = ecfg.default_restart + "" }
+        else { spec.restart_policy = "no" }
+    }
+    if spec.log_max_bytes <= 0 && ecfg.log_max_bytes > 0 {
+        spec.log_max_bytes = ecfg.log_max_bytes
+    }
+    $def_hip := ecfg.default_host_ip + ""
+    if def_hip.len == 0 { def_hip = "0.0.0.0" }
+    for i in 0:spec.ports.len {
+        if spec.ports[i].host_port > 0 && spec.ports[i].host_ip.len == 0 {
+            spec.ports[i].host_ip = def_hip + ""
+        }
+    }
+
+    // Merge defaults from local image config
+    im := oci.find_local_image(root, &spec.image) >>>
+    spec.image = im.repo_tag + ""
+    spec.image_digest = im.digest + ""
+    if spec.entrypoint.len == 0 && im.config.entrypoint.len > 0 {
+        spec.entrypoint = core.clone_strings(&im.config.entrypoint)
+    }
+    if spec.cmd.len == 0 && im.config.cmd.len > 0 {
+        spec.cmd = core.clone_strings(&im.config.cmd)
+    }
+    if spec.workdir.len == 0 {
+        if im.config.workdir.len > 0 { spec.workdir = im.config.workdir + "" }
+        else { spec.workdir = "/" }
+    }
+    if spec.user.len == 0 {
+        spec.user = im.config.user + ""
+    }
+    // Merge image env (container env overrides)
+    $merged_env := core.clone_strings(&im.config.env)
+    for i in 0:spec.env.len {
+        merged_env.push(spec.env[i] + "")
+    }
+    spec.env = merged_env
+
+    // Merge image ExposedPorts (without overwriting explicitly published ports)
+    for i in 0:im.config.exposed_ports.len {
+        ep := core.parse_exposed_port_token(&im.config.exposed_ports[i])
+        if ep.container_port <= 0 { -> }
+        $exists := false
+        for j in 0:spec.ports.len {
+            $p := &spec.ports[j]
+            $pr1 := p.proto + ""
+            if pr1.len == 0 { pr1 = "tcp" }
+            if p.container_port == ep.container_port && pr1 == ep.proto {
+                exists = true
+                <-
+            }
+        }
+        if !exists {
+            spec.ports.push(core.PortMapping{
+                host_ip: ep.host_ip + "",
+                host_port: ep.host_port,
+                container_port: ep.container_port,
+                proto: ep.proto + ""
+            })
+        }
+    }
+
+    csub := "containers/" + spec.id
+    cdir := core.path_join2(root, &csub)
+    os.mkdir_all(cdir) >>>
+    _ := core.save_container_spec(root, &spec) >>>
+    st := core.empty_container_state(spec.id + "")
+    _ := core.save_container_state(root, &st) >>>
+        << spec
+}
+
+pub fn assign_publish_all_ports(root &string, ports $&[]core.PortMapping) {
+    ecfg := core.load_engine_config(*root + "")
+    $def_hip := ecfg.default_host_ip + ""
+    if def_hip.len == 0 { def_hip = "0.0.0.0" }
+    $max_hp := 32767
+    cids := core.list_container_ids(root)
+    for i in 0:cids.len {
+        id := cids[i] + ""
+        sp := core.try_load_container_spec(root, &id)
+        for j in 0:sp.ports.len {
+            hp := sp.ports[j].host_port
+            if hp >= 32768 && hp > max_hp {
+                max_hp = hp
+            }
+        }
+    }
+    $next_hp := max_hp + 1
+    for i in 0:ports.len {
+        if ports[i].host_port <= 0 && ports[i].container_port > 0 {
+            ports[i].host_ip = def_hip + ""
+            ports[i].host_port = next_hp
+            next_hp += 1
+        }
+    }
+}
+
+pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int {
+    if const @target_os != "linux" {
+        _ := root
+        _ := id
+        _ := capture_log
+        >> errors.new("native container runtime requires Linux kernel")
+    }
+    $spec := core.load_container_spec(root, id) >>>
+    img := oci.find_local_image(root, &spec.image) >>>
+    csub := "containers/" + spec.id
+    cdir := core.path_join2(root, &csub)
+    log_path := cdir + "/container.log"
+    merged := cdir + "/merged"
+
+    // Mount OverlayFS (or CoW fallback) under @obligation guard
+    ml := prepare_container_rootfs(root, &spec, &img) >>>
+    overlay_ok := ml.mounted
+
+    // Allocate container IP if bridge network (preserve pre-allocated Pod IP if set)
+    if spec.network != "host" && spec.network != "none" {
+        if spec.ip_addr.len == 0 {
+            alloc_res := try_ipam_alloc(root, &spec.network)
+            spec.ip_addr = alloc_res.ip + ""
+            spec.gateway = alloc_res.gateway + ""
+            _ := core.save_container_spec(root, &spec) >>> (e) {
+                ml.rollback()
+                >> e
+            }
+        }
+        if spec.ip_addr.len > 0 {
+            setup_linux_ip_alias(&spec.ip_addr)
+        }
+    }
+
+    // Create sync pipe (parent writes 1 byte once cgroup/net setup completes)
+    spipe := os.pipe() >>> (e) {
+        ml.rollback()
+        >> e
+    }
+    r_fd := spipe.r.descriptor() >>> (e) {
+        ml.rollback()
+        >> e
+    }
+    w_fd := spipe.w.descriptor() >>> (e) {
+        ml.rollback()
+        >> e
+    }
+
+    // Create stdout/stderr log pipe if capturing logs
+    $log_f := os.closed_file()
+    if capture_log {
+        log_f = os.open_file(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 420) >>> (e) {
+            ml.rollback()
+            >> e
+        }
+    }
+
+    // Load dynamic C-ABI symbols BEFORE unshare/fork
+    s := load_linux_syms()
+    if !ffi.is_null(s.prctl_fn) {
+        unsafe { _ := lx_prctl(s.prctl_fn, i32(PR_SET_CHILD_SUBREAPER), u64(1), u64(0), u64(0), u64(0)) }
+    }
+
+    // Spawn child process with fork() while single-threaded
+    $pid := -1
+    unsafe { pid = int(lx_fork(s.fork_fn)) }
+    if pid < 0 {
+        ml.rollback()
+        >> errors.new("fork() failed starting container")
+    }
+    if pid == 0 {
+        // Child process: unshare namespaces, fork PID 1 inside NEWPID
+        unsafe { _ := lx_close(s.close_fn, i32(w_fd)) }
+        if capture_log {
+            lfd := core.try_file_descriptor(&log_f)
+            if lfd >= 0 {
+                unsafe {
+                    _ := lx_dup2(s.dup2_fn, i32(lfd), i32(1))
+                    _ := lx_dup2(s.dup2_fn, i32(lfd), i32(2))
+                    _ := lx_close(s.close_fn, i32(lfd))
+                }
+            }
+        }
+        $ns_flags := CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID
+        if os.geteuid() != 0 {
+            ns_flags = ns_flags | CLONE_NEWUSER
+        }
+        $rc := -1
+        unsafe { rc = int(lx_unshare(s.unshare_fn, i32(ns_flags))) }
+        if rc != 0 {
+            // Fallback without NEWUSER if unprivileged or already root
+            $ns2 := CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID
+            unsafe { rc = int(lx_unshare(s.unshare_fn, i32(ns2))) }
+        }
+        // Unshare isolated loopback-only netns only when network == "none"
+        if spec.network == "none" && os.geteuid() == 0 {
+            unsafe { _ := lx_unshare(s.unshare_fn, i32(CLONE_NEWNET)) }
+        }
+        // Fork again so container process becomes PID 1 inside CLONE_NEWPID
+        $pid1 := -1
+        unsafe { pid1 = int(lx_fork(s.fork_fn)) }
+        if pid1 < 0 {
+            unsafe { lx_exit(s.exit_fn, i32(126)) }
+        }
+        if pid1 == 0 {
+            container_pid1_exec(&s, root, &spec, &merged, r_fd)
+            unsafe { lx_exit(s.exit_fn, i32(127)) }
+        }
+        unsafe { _ := lx_close(s.close_fn, i32(r_fd)) }
+        $wstat := 0
+        unsafe {
+            st_buf := ffi.calloc(8)
+            _ := lx_waitpid(s.waitpid_fn, i32(pid1), st_buf, i32(0))
+            wstat = int(ffi.read_i32(st_buf, 0))
+            ffi.free(st_buf)
+            $ecode := (wstat >> 8) & 255
+            if (wstat & 127) != 0 {
+                ecode = 128 + (wstat & 127)
+            }
+            lx_exit(s.exit_fn, i32(ecode))
+        }
+        ml.commit()
+        << 0
+    }
+
+    // Parent shim process
+    unsafe { _ := lx_close(s.close_fn, i32(r_fd)) }
+    if capture_log {
+        core.try_close_file($&log_f)
+    }
+
+    // Apply cgroups v2 resource limits
+    _ := cgroup_apply(&spec.id, &spec.limits, pid)
+
+    // Setup unprivileged user namespace uid_map/gid_map if non-root
+    if os.geteuid() != 0 {
+        huid := os.getuid()
+        hgid := os.getgid()
+        setg_p := "/proc/" + strconv.itoa(pid) + "/setgroups"
+        setg_v := "deny"
+        _ := core.try_write_str(&setg_p, &setg_v)
+        uid_p := "/proc/" + strconv.itoa(pid) + "/uid_map"
+        uid_v := "0 " + strconv.itoa(huid) + " 1\n"
+        _ := core.try_write_str(&uid_p, &uid_v)
+        gid_p := "/proc/" + strconv.itoa(pid) + "/gid_map"
+        gid_v := "0 " + strconv.itoa(hgid) + " 1\n"
+        _ := core.try_write_str(&gid_p, &gid_v)
+    }
+
+    // Persist running state
+    $st := core.ContainerState{
+        id: spec.id + "",
+        status: core.CTR_RUNNING,
+        pid: pid,
+        shim_pid: os.getpid(),
+        exit_code: 0,
+        started_at: time.now_time().format_rfc3339(),
+        finished_at: "",
+        error: "",
+        overlay_active: overlay_ok,
+        ip_addr: spec.ip_addr + ""
+    }
+    _ := core.try_save_container_state(root, &st)
+
+    // Signal container PID 1 to proceed with mounts & execve
+    unsafe {
+        go_byte := ffi.calloc(4)
+        ffi.write_u8(go_byte, 0, u8(71)) // 'G'
+        _ := lx_write(s.write_fn, i32(w_fd), go_byte, u64(1))
+        _ := lx_close(s.close_fn, i32(w_fd))
+        ffi.free(go_byte)
+    }
+
+    // Wait for container exit
+    $exit_code := 0
+    unsafe {
+        st_buf := ffi.calloc(8)
+        _ := lx_waitpid(s.waitpid_fn, i32(pid), st_buf, i32(0))
+        ws := int(ffi.read_i32(st_buf, 0))
+        ffi.free(st_buf)
+        if (ws & 127) == 0 {
+            exit_code = (ws >> 8) & 255
+        } else {
+            exit_code = 128 + (ws & 127)
+        }
+    }
+
+    // Clean up cgroup, mount obligation, and update state
+    cgroup_cleanup(&spec.id)
+    ml.rollback()
+
+    st.status = core.CTR_EXITED
+    st.exit_code = exit_code
+    st.finished_at = time.now_time().format_rfc3339()
+    st.overlay_active = false
+    _ := core.try_save_container_state(root, &st)
+
+    if spec.auto_remove {
+        _ := core.try_remove_all(&cdir)
+    }
+    << exit_code
+}
+
+pub fn linux_spawn_detached_shim(root &string, id &string) int {
+    self_bin := os.args()[0] + ""
+    $cmd := exec.command(self_bin, "__shim", "--root", root + "", "--id", id + "")
+    _ := cmd.start() >>>
+    // Wait for state.xun to reach running or exited (allow time for first-run multi-layer extract)
+    for _ in 0:500 {
+        st := core.load_container_state(root, id)
+        if st.status == core.CTR_RUNNING || st.status == core.CTR_EXITED || st.status == core.CTR_ERROR {
+            << 0
+        }
+        time.sleep(20 * 1000000)
+    }
+    << 0
+}
+
+pub fn linux_stop_container(root &string, query &string, force bool) int {
+    id := core.find_container_id(root, query) >>>
+    $st := core.load_container_state(root, &id)
+    if st.status == core.CTR_RUNNING && st.pid > 0 {
+        $sig := 15 // SIGTERM
+        if force { sig = 9 } // SIGKILL
+        _ := core.try_kill_pid(st.pid, sig)
+        if !force {
+            for _ in 0:25 {
+                cur := core.load_container_state(root, &id)
+                if cur.status != core.CTR_RUNNING { <- }
+                time.sleep(100 * 1000000)
+            }
+            cur2 := core.load_container_state(root, &id)
+            if cur2.status == core.CTR_RUNNING && cur2.pid > 0 {
+                _ := core.try_kill_pid(cur2.pid, 9)
+            }
+        }
+    }
+    st.status = core.CTR_STOPPED
+    st.finished_at = time.now_time().format_rfc3339()
+    _ := core.try_save_container_state(root, &st)
+    << 0
+}
+
+pub fn linux_remove_container(root &string, query &string, force bool) int {
+    id := core.find_container_id(root, query) >>>
+    st := core.load_container_state(root, &id)
+    if st.status == core.CTR_RUNNING {
+        if !force {
+            >> errors.new("cannot remove running container '" + core.short_id(&id) + "': stop it first or pass -f")
+        }
+        _ := try_linux_stop_container(root, &id, true)
+    }
+    csub := "containers/" + id
+    cdir := core.path_join2(root, &csub)
+    merged_p := cdir + "/merged"
+    linux_umount_detach(&merged_p)
+    _ := os.remove_all(cdir) >>>
+        << 0
+}
+
+pub fn linux_exec_in_container(root &string, query &string, argv &[]string) core.ExecResult {
+    if const @target_os != "linux" {
+        _ := root
+        _ := query
+        _ := argv
+        >> errors.new("native exec requires Linux")
+    }
+    id := core.find_container_id(root, query) >>>
+    st := core.load_container_state(root, &id)
+    if st.status != core.CTR_RUNNING || st.pid <= 0 {
+        >> errors.new("container is not running: " + query)
+    }
+    $target_pid := st.pid
+    ch_p := "/proc/" + strconv.itoa(st.pid) + "/task/" + strconv.itoa(st.pid) + "/children"
+    ch_txt := strings.trim_space(&core.try_read_str(&ch_p))
+    if ch_txt.len > 0 {
+        sp := strings.index_byte(&ch_txt, 32)
+        $first := ch_txt + ""
+        if sp > 0 { first = ch_txt[0:sp] }
+        cp := core.try_atoi(&first, 0)
+        if cp > 0 { target_pid = cp }
+    }
+    // Pure-Xu direct setns inside forked child via dynamic libc symbols
+    s := load_linux_syms()
+    csub := "containers/" + id
+    cdir := core.path_join2(root, &csub)
+    merged := cdir + "/merged"
+    p := os.pipe() >>>
+    r_fd := p.r.descriptor() >>>
+    w_fd := p.w.descriptor() >>>
+    $pid := -1
+    unsafe { pid = int(lx_fork(s.fork_fn)) }
+    if pid == 0 {
+        unsafe {
+            _ := lx_close(s.close_fn, i32(r_fd))
+            _ := lx_dup2(s.dup2_fn, i32(w_fd), i32(1))
+            _ := lx_dup2(s.dup2_fn, i32(w_fd), i32(2))
+            _ := lx_close(s.close_fn, i32(w_fd))
+        }
+        ns_names := ["ipc", "uts", "pid", "mnt"]
+        for i in 0:ns_names.len {
+            np := "/proc/" + strconv.itoa(target_pid) + "/ns/" + ns_names[i]
+            unsafe {
+                cnp := ffi.cstring(&np)
+                fd := int(lx_open2(s.open_fn, cnp, i32(0)))
+                ffi.free(cnp)
+                if fd >= 0 {
+                    _ := lx_setns(s.setns_fn, i32(fd), i32(0))
+                    _ := lx_close(s.close_fn, i32(fd))
+                }
+            }
+        }
+        // Fallback chroot if container used chroot (initramfs) instead of pivot_root
+        if os.is_dir(strings.clone(&merged)) {
+            unsafe {
+                cm := ffi.cstring(&merged)
+                _ := lx_chroot(s.chroot_fn, cm)
+                ffi.free(cm)
+            }
+        }
+        unsafe {
+            sl_s := "/"
+            csl := ffi.cstring(&sl_s)
+            _ := lx_chdir(s.chdir_fn, csl)
+            ffi.free(csl)
+        }
+        $env := ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+        slash := "/"
+        ep := resolve_container_exec_path(&slash, &argv[0], &env)
+        exec_with_argv_env(&s, &ep, argv, &env)
+        unsafe { lx_exit(s.exit_fn, i32(127)) }
+    }
+    unsafe { _ := lx_close(s.close_fn, i32(w_fd)) }
+    $output := ""
+    while true {
+        chunk := core.try_read_file_chunk(&p.r, 8192)
+        if chunk.len == 0 { <- }
+        output = output + chunk
+    }
+    $ecode := 0
+    unsafe {
+        sb := ffi.calloc(8)
+        _ := lx_waitpid(s.waitpid_fn, i32(pid), sb, i32(0))
+        ws := int(ffi.read_i32(sb, 0))
+        ffi.free(sb)
+        ecode = (ws >> 8) & 255
+    }
+    << core.ExecResult{exit_code: ecode, output: output}
+}
+
+pub fn read_container_logs(root &string, query &string, tail_lines int) string {
+    id := core.find_container_id(root, query) >>>
+    sp := core.try_load_container_spec(root, &id)
+    sub := "containers/" + id + "/container.log"
+    p := core.path_join2(root, &sub)
+    $raw := core.try_read_str(&p)
+    if sp.log_max_bytes > 0 && raw.len > sp.log_max_bytes {
+        raw = raw[(raw.len - sp.log_max_bytes):raw.len]
+    }
+    if tail_lines <= 0 { << raw }
+    lines := strings.split(&raw, "\n")
+    if lines.len <= tail_lines { << raw }
+    $out := ""
+    for i in (lines.len - tail_lines):lines.len {
+        if i > lines.len - tail_lines { out = out + "\n" }
+        out = out + lines[i]
+    }
+    << out
+}
+
+pub fn try_read_container_logs(root &string, query &string, tail_lines int) string {
+    << read_container_logs(root, query, tail_lines) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn try_exec_container(root &string, query &string, argv &[]string) core.ExecResult {
+    << linux_exec_in_container(root, query, argv) >>> (e) {
+        << core.ExecResult{exit_code: 1, output: e.msg()}
+    }
+}
+
+pub fn try_linux_remove_container(root &string, query &string, force bool) int {
+    << linux_remove_container(root, query, force) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_linux_stop_container(root &string, query &string, force bool) int {
+    << linux_stop_container(root, query, force) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}

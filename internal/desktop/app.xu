@@ -1,0 +1,312 @@
+@internal/desktop
+
+#internal/core
+#os
+#strings
+#time
+#ui
+#ui/draw
+#ui/widgets
+
+struct DesktopWaitRes {
+    has_ui bool
+    ev ui.Event
+    has_async bool
+    async_msg string
+}
+
+fn empty_ev() ui.Event {
+    << ui.Event{kind: ui.EV_NONE, window_id: 0, menu_id: "", width: 0, height: 0}
+}
+
+fn wait_ui_or_async(events chan ui.Event, async_ch chan string, deadline time.Instant) DesktopWaitRes {
+    ev0 := ui.poll_chan(events)
+    if ev0.kind != ui.EV_NONE {
+        << DesktopWaitRes{has_ui: true, ev: ev0, has_async: false, async_msg: ""}
+    }
+    select {
+        m := <- async_ch {
+            << DesktopWaitRes{has_ui: false, ev: empty_ev(), has_async: true, async_msg: m}
+        }
+        else { }
+    }
+    if deadline.is_zero() {
+        $wu := false
+        $we := empty_ev()
+        $wa := false
+        $wm := ""
+        select {
+            e := <- events { wu = true
+            we = e }
+            m := <- async_ch { wa = true
+            wm = m }
+        }
+        << DesktopWaitRes{has_ui: wu, ev: we, has_async: wa, async_msg: wm}
+    }
+    delay := deadline.since(time.instant())
+    if delay.nanoseconds() <= 0 {
+        << DesktopWaitRes{has_ui: false, ev: empty_ev(), has_async: false, async_msg: ""}
+    }
+    timer := delay.timer()
+    $wu := false
+    $we := empty_ev()
+    $wa := false
+    $wm := ""
+    select {
+        e := <- events { timer.stop()
+            wu = true
+            we = e }
+        m := <- async_ch { timer.stop()
+            wa = true
+            wm = m }
+        _ := <- timer.c { timer.stop() }
+    }
+    << DesktopWaitRes{has_ui: wu, ev: we, has_async: wa, async_msg: wm}
+}
+
+fn add_ms(t time.Instant, ms int) time.Instant {
+    d := time.milliseconds(ms) >>> (e) {
+        _ := e.msg()
+        << t
+    }
+    << t.add(d) >>> (e) {
+        _ := e.msg()
+        << t
+    }
+}
+
+fn strconv_itoa_safe(n int) string {
+    << "" + str(n)
+}
+
+fn run_xubox_ui_loop(events chan ui.Event, m $&DesktopUI, s $&widgets.Screen) int {
+    $disp := register_desktop_events(&*m, &*s) >>>
+    _ := sync_snapshot_to_ui(m, s)
+    try_layout_desktop_ui(m, s)
+    trigger_async_refresh(m, s)
+
+    $next_sync := add_ms(time.instant(), 2500)
+    while s.is_open() && !m.quit_requested {
+        now := time.instant()
+        if !now.before(next_sync) {
+            trigger_async_refresh(m, s)
+            next_sync = add_ms(now, 2500)
+        }
+        if m.needs_layout || s.width() != m.last_w || s.height() != m.last_h {
+            try_layout_desktop_ui(m, s)
+        }
+        anim_dl := try_screen_advance(s, now)
+        if s.is_dirty() {
+            try_screen_render(s)
+        }
+        $dl := next_sync
+        if !anim_dl.is_zero() && anim_dl.before(dl) { dl = anim_dl }
+        res := wait_ui_or_async(events, m.async_ch, dl)
+        if res.has_async {
+            handle_async_signal(m, s, &res.async_msg)
+        }
+        if res.has_ui {
+            handle_shell_event(m, s, &res.ev)
+            acts := try_screen_event(s, &res.ev)
+            for i in 0:acts.len {
+                _ := disp.dispatch(&acts[i], m, s)
+            }
+        }
+    }
+    << 0
+}
+
+fn try_read_png_bytes(p &string) string {
+    << os.read(p + "") >>> (e) {
+        eprintln("native dump read err: " + e.msg())
+        << ""
+    }
+}
+
+fn dump_native_ui_pngs(events chan ui.Event, m $&DesktopUI, s $&widgets.Screen, dump_dir &string) int {
+    _ := core.try_mkdir_all(dump_dir)
+    populate_demo_desktop_snapshot(m, s)
+    tabs := [UI_TAB_CONTAINERS, UI_TAB_IMAGES, UI_TAB_NET_COMPOSE, UI_TAB_CLUSTER, UI_TAB_MACHINE]
+    names := ["native_tab0_containers.png", "native_tab1_images.png", "native_tab2_net_compose.png", "native_tab4_cluster.png", "native_tab3_settings.png"]
+    for i in 0:tabs.len {
+        _ := switch_desktop_tab(m, s, tabs[i])
+        try_layout_desktop_ui(m, s)
+        now := time.instant()
+        _ := try_screen_advance(s, now)
+        try_screen_render(s)
+        _ := try_screen_advance(s, add_ms(now, 600))
+        try_screen_render(s)
+        time.sleep(160 * 1000000)
+        _ := ui.native_screenshot()
+        deadline := add_ms(time.instant(), 3500)
+        $got_path := ""
+        while time.instant().before(deadline) {
+            delay := deadline.since(time.instant())
+            if delay.nanoseconds() <= 0 { <- }
+            timer := delay.timer()
+            $ev := empty_ev()
+            $has_ev := false
+            select {
+                e := <- events {
+                    timer.stop()
+                    ev = e
+                    has_ev = true
+                }
+                _ := <- timer.c {
+                    timer.stop()
+                }
+            }
+            if !has_ev { <- }
+            if ev.kind == ui.EV_SCREENSHOT {
+                got_path = ev.menu_id + ""
+                <-
+            }
+            if ev.kind == ui.EV_EXIT {
+                << 1
+            }
+        }
+        if got_path.len > 0 {
+            png := try_read_png_bytes(&got_path)
+            if png.len > 0 {
+                out_p := core.path_join2(dump_dir, &names[i])
+                _ := os.write(out_p + "", png) >>> (e) {
+                    eprintln("native dump write err: " + e.msg())
+                    << 0
+                }
+                println("saved " + out_p + " (" + str(png.len) + " bytes)")
+            } else {
+                eprintln("native dump empty png for " + names[i])
+            }
+        } else {
+            eprintln("native dump timeout waiting EV_SCREENSHOT for " + names[i])
+        }
+    }
+    << 0
+}
+
+fn xubox_scene_worker(events chan ui.Event, root_dir string, cfg core.EngineConfig, dump_ui_dir string, lang_override string, done_ch chan int) {
+    $ready := empty_ev()
+    while true {
+        ev := <- events
+        if ev.kind == ui.EV_CANVAS_READY || ev.kind == ui.EV_EXIT {
+            ready = ev
+            <-
+        }
+    }
+    if ready.kind == ui.EV_EXIT {
+        done_ch <- 0
+        <<
+    }
+    _ := ui.native_set_appearance("dark")
+    id := ui.canvas_of(&ready) >>> (e) {
+        _ := e.msg()
+        done_ch <- 1
+        <<
+    }
+    $screen := widgets.screen(&ready) >>> (e) { eprintln("ui: " + e.msg()) done_ch <- 1
+        <<
+    }
+    _ := screen.resize(1280.0, 840.0) >>> (e) {
+        _ := e.msg()
+        done_ch <- 1
+        <<
+    }
+    _ := screen.set_min_size(1080, 700) >>> (e) {
+        _ := e.msg()
+        done_ch <- 1
+        <<
+    }
+    $model := create_desktop_ui($&screen, root_dir, cfg, &id, false) >>> (e) {
+        eprintln("ui init error: " + e.msg())
+        screen.dispose()
+        done_ch <- 1
+        <<
+    }
+    if lang_override.len > 0 {
+        apply_desktop_language($&model, $&screen, &lang_override, false)
+    }
+    if dump_ui_dir.len > 0 {
+        rc := dump_native_ui_pngs(events, $&model, $&screen, &dump_ui_dir)
+        screen.dispose()
+        _ := ui.append_shell_cmd("quit_app") >>> (e) {
+            _ := e.msg()
+            <<
+        }
+        done_ch <- rc
+        <<
+    }
+    _ := run_xubox_ui_loop(events, $&model, $&screen) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    still_open := screen.is_open()
+    quit_req := model.quit_requested
+    screen.dispose()
+    if quit_req || still_open {
+        _ := ui.append_shell_cmd("quit_app") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    }
+    done_ch <- 0
+}
+
+pub fn cmd_desktop(args &[]string, auto_fallback_help bool) int {
+    $dump_ui_dir := ""
+    $lang_override := ""
+    $i := 1
+    while i < args.len {
+        if args[i] == "--dump-ui" && i + 1 < args.len {
+            dump_ui_dir = args[i + 1] + ""
+            i += 1
+        } else if args[i] == "--lang" && i + 1 < args.len {
+            lang_override = args[i + 1] + ""
+            i += 1
+        }
+        i += 1
+    }
+    root := core.default_root_dir()
+    $cfg := core.load_engine_config(root + "")
+    if lang_override.len > 0 {
+        cfg.language = core.normalize_lang_setting(&lang_override)
+    }
+    eff_lang := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff_lang)
+
+    $app := ui.new_app()
+    $win := app.open_window(ui.WindowOpts{
+        title: tr.win_title + "",
+        width: 1280,
+        height: 868
+    }) >>> (e) {
+        msg := e.msg()
+        if auto_fallback_help && strings.contains(&msg, "host not linked") {
+            << -2
+        }
+        eprintln("Failed to open XuBox window: " + msg)
+        << 1
+    }
+    d_rc := draw.attach($&win)
+    if d_rc < 0 {
+        eprintln("Failed to attach native Draw backend")
+        << 1
+    }
+    done_ch := chan int{cap: 2}
+    xu xubox_scene_worker(app.event_ch, root, cfg, dump_ui_dir, lang_override, done_ch)
+    _ := app.run() >>> (e) {
+        msg := e.msg()
+        app.push_event(ui.Event{kind: ui.EV_EXIT, window_id: 0, menu_id: "", width: 0, height: 0})
+        _ := <- done_ch
+        if auto_fallback_help && strings.contains(&msg, "host not linked") {
+            << -2
+        }
+        eprintln("桌面窗口启动失败: " + msg)
+        if strings.contains(&msg, "host not linked") {
+            eprintln("提示: 请使用 --desktop --no-webview 构建桌面端（macOS: make app && open ./XuBox.app，Windows: make win 生成 dist/XuBox.exe）。")
+        }
+        << 1
+    }
+    app.push_event(ui.Event{kind: ui.EV_EXIT, window_id: 0, menu_id: "", width: 0, height: 0})
+    _ := <- done_ch
+        << 0
+}

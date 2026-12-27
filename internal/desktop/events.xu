@@ -1,0 +1,1576 @@
+@internal/desktop
+
+#encoding/json
+#internal/cluster
+#internal/core
+#internal/daemon
+#internal/oci
+xrt #internal/runtime
+#os
+#path/filepath
+#strconv
+#strings
+#ui
+#ui/draw
+#ui/widgets
+
+fn format_port_spec_for_rpc(pm &core.PortMapping) string {
+    $pr := pm.proto + ""
+    if pr.len == 0 { pr = "tcp" }
+    if pm.host_port > 0 {
+        $base := strconv.itoa(pm.host_port) + ":" + strconv.itoa(pm.container_port)
+        if pm.host_ip.len > 0 { base = pm.host_ip + ":" + base }
+        if pr != "tcp" { base = base + "/" + pr }
+        << base
+    }
+    $only := strconv.itoa(pm.container_port)
+    if pr != "tcp" { only = only + "/" + pr }
+    << only
+}
+
+fn format_vol_spec_for_rpc(vm &core.VolumeMount) string {
+    $s := vm.source + ":" + vm.target
+    if vm.read_only { s = s + ":ro" }
+    << s
+}
+
+fn load_offline_containers(root_dir &string, snap $&core.EngineSnapshot) {
+    cids := core.list_container_ids(root_dir)
+    for i in 0:cids.len {
+        id := cids[i] + ""
+        sp := core.load_container_spec(root_dir, &id) >>> (e) {
+            _ := e.msg()
+            ->
+        }
+        $st := core.load_container_state(root_dir, &id)
+        if st.ip_addr.len == 0 { st.ip_addr = sp.ip_addr + "" }
+        if st.status == core.CTR_RUNNING { snap.running_count += 1 }
+        snap.containers.push(sp)
+        snap.states.push(st)
+    }
+}
+
+fn populate_cluster_snapshot_from_json(rb &string, snap $&core.EngineSnapshot) {
+    d := json.parse(rb)
+    if !d.ok() { << }
+    rt := d.root()
+    role := core.json_get_str(&d, rt, "Role", "standalone")
+    nds := d.get(rt, "Nodes")
+    $n_cnt := 1
+    if nds >= 0 && d.is_list(nds) { n_cnt = d.count(nds) }
+    snap.cluster_role = role + ""
+    snap.cluster_node_count = n_cnt
+    snap.cluster_name = core.json_get_str(&d, rt, "ClusterName", "xubox-cluster")
+    snap.cluster_token = core.json_get_str(&d, rt, "JoinToken", "")
+    snap.cluster_adv_url = core.json_get_str(&d, rt, "AdvertiseUrl", "")
+    snap.cluster_join_hint = ""
+    $rows := []core.ClusterRowSummary{}
+    deps := d.get(rt, "Deployments")
+    if deps >= 0 && d.is_list(deps) {
+        for i in 0:d.count(deps) {
+            dp := d.at(deps, i)
+            rdy := strconv.itoa(core.json_get_int(&d, dp, "Ready", 0)) + "/" + strconv.itoa(core.json_get_int(&d, dp, "Replicas", 0))
+            rows.push(core.ClusterRowSummary{
+                kind: "Deployment",
+                namespace: core.json_get_str(&d, dp, "Namespace", "default"),
+                name: core.json_get_str(&d, dp, "Name", ""),
+                image_or_role: core.json_get_str(&d, dp, "Image", ""),
+                ready_text: rdy,
+                endpoints_text: "hash:" + core.json_get_str(&d, dp, "Hash", "")
+            })
+        }
+    }
+    svcs := d.get(rt, "Services")
+    if svcs >= 0 && d.is_list(svcs) {
+        for i in 0:d.count(svcs) {
+            sv := d.at(svcs, i)
+            bind := core.json_get_str(&d, sv, "HostIp", "0.0.0.0") + ":" + strconv.itoa(core.json_get_int(&d, sv, "Port", 0))
+            eps := core.json_get_str_list(&d, sv, "Endpoints")
+            rows.push(core.ClusterRowSummary{
+                kind: "Service",
+                namespace: core.json_get_str(&d, sv, "Namespace", "default"),
+                name: core.json_get_str(&d, sv, "Name", ""),
+                image_or_role: core.json_get_str(&d, sv, "Strategy", "round-robin"),
+                ready_text: strconv.itoa(eps.len) + " ep",
+                endpoints_text: bind + " -> " + strings.join(eps, ", ")
+            })
+        }
+    }
+    if nds >= 0 && d.is_list(nds) {
+        for i in 0:d.count(nds) {
+            nd := d.at(nds, i)
+            rows.push(core.ClusterRowSummary{
+                kind: "Node",
+                namespace: "-",
+                name: core.json_get_str(&d, nd, "Name", ""),
+                image_or_role: core.json_get_str(&d, nd, "Role", "worker") + " · " + core.json_get_str(&d, nd, "Arch", ""),
+                ready_text: core.json_get_str(&d, nd, "Status", "Ready"),
+                endpoints_text: core.json_get_str(&d, nd, "ApiUrl", "local")
+            })
+        }
+    }
+    snap.cluster_rows = rows
+}
+
+fn load_offline_cluster_snapshot(root_dir &string, snap $&core.EngineSnapshot) {
+    st := cluster.load_cluster_state(root_dir)
+    rb := cluster.encode_cluster_status_json(&st)
+    populate_cluster_snapshot_from_json(&rb, snap)
+}
+
+pub fn fetch_engine_snapshot(root_dir &string, cfg &core.EngineConfig) core.EngineSnapshot {
+    $snap := core.empty_engine_snapshot()
+    snap.api_url = daemon.machine_api_url(cfg)
+    snap.backend = core.current_host_backend()
+
+    if const @target_os == "linux" {
+        core.try_ensure_default_net_vols(root_dir)
+        snap.running = true
+        snap.images = core.load_images_index(root_dir)
+        snap.networks = core.load_networks_index(root_dir)
+        snap.volumes = core.load_volumes_index(root_dir)
+        load_offline_containers(root_dir, $&snap)
+        load_offline_cluster_snapshot(root_dir, $&snap)
+        << snap
+    }
+
+    // macOS / Windows: query live micro-VM API if running, else load persisted host store
+    if daemon.machine_ping(cfg) {
+        snap.running = true
+        daemon.reconcile_all_port_proxies(cfg)
+        // Containers
+        cr := daemon.try_vm_get(cfg, "/containers/json?all=1")
+        if cr.status_code() == 200 {
+            cb := cr.body()
+            d := json.parse(&cb)
+            if d.ok() && d.is_list(d.root()) {
+                for i in 0:d.count(d.root()) {
+                    it := d.at(d.root(), i)
+                    $sp := core.empty_container_spec()
+                    sp.id = core.json_get_str(&d, it, "Id", "")
+                    sp.name = core.json_get_str(&d, it, "Name", "")
+                    sp.image = core.json_get_str(&d, it, "Image", "")
+                    sp.network = core.json_get_str(&d, it, "Network", "bridge")
+                    sp.ip_addr = core.json_get_str(&d, it, "IpAddr", "")
+                    sp.ports = core.parse_ports_from_json(&d, it)
+                    cmd_s := core.json_get_str(&d, it, "Command", "")
+                    if cmd_s.len > 0 { sp.cmd = [cmd_s] }
+                    $st := core.empty_container_state(sp.id + "")
+                    st.status = core.json_get_str(&d, it, "State", core.CTR_CREATED)
+                    st.pid = core.json_get_int(&d, it, "Pid", 0)
+                    st.exit_code = core.json_get_int(&d, it, "ExitCode", 0)
+                    st.ip_addr = sp.ip_addr + ""
+                    if st.status == core.CTR_RUNNING { snap.running_count += 1 }
+                    snap.containers.push(sp)
+                    snap.states.push(st)
+                }
+            }
+        }
+        // Images
+        ir := daemon.try_vm_get(cfg, "/images/json")
+        if ir.status_code() == 200 {
+            ib := ir.body()
+            d := json.parse(&ib)
+            if d.ok() && d.is_list(d.root()) {
+                for i in 0:d.count(d.root()) {
+                    it := d.at(d.root(), i)
+                    $im := core.empty_local_image()
+                    im.id = core.json_get_str(&d, it, "Id", "")
+                    tags := core.json_get_str_list(&d, it, "RepoTags")
+                    if tags.len > 0 { im.repo_tag = tags[0] + "" }
+                    im.os_name = core.json_get_str(&d, it, "Os", "linux")
+                    im.arch = core.json_get_str(&d, it, "Architecture", core.default_container_arch())
+                    im.size = core.json_get_int(&d, it, "Size", 0)
+                    im.signed = core.json_get_bool(&d, it, "Signed", false)
+                    im.layers = core.json_get_str_list(&d, it, "Layers")
+                    snap.images.push(im)
+                }
+            }
+        }
+        // Networks
+        nr := daemon.try_vm_get(cfg, "/networks")
+        if nr.status_code() == 200 {
+            nb := nr.body()
+            d := json.parse(&nb)
+            if d.ok() && d.is_list(d.root()) {
+                for i in 0:d.count(d.root()) {
+                    it := d.at(d.root(), i)
+                    snap.networks.push(core.NetworkInfo{
+                        name: core.json_get_str(&d, it, "Name", ""),
+                        driver: core.json_get_str(&d, it, "Driver", "bridge"),
+                        bridge: core.json_get_str(&d, it, "Bridge", core.XUBOX_DEFAULT_BRIDGE),
+                        subnet: core.json_get_str(&d, it, "Subnet", core.XUBOX_DEFAULT_SUBNET),
+                        gateway: core.json_get_str(&d, it, "Gateway", core.XUBOX_DEFAULT_GATEWAY),
+                        next_ip: 2,
+                        created: ""
+                    })
+                }
+            }
+        }
+        // Cluster orchestration status
+        clur := daemon.try_vm_get(cfg, "/xubox/v1/cluster/status")
+        if clur.status_code() == 200 {
+            clb := clur.body()
+            populate_cluster_snapshot_from_json(&clb, $&snap)
+        } else {
+            load_offline_cluster_snapshot(root_dir, $&snap)
+        }
+    } else {
+        load_offline_containers(root_dir, $&snap)
+        load_offline_cluster_snapshot(root_dir, $&snap)
+        snap.images = core.load_images_index(root_dir)
+        snap.networks = core.load_networks_index(root_dir)
+        snap.volumes = core.load_volumes_index(root_dir)
+    }
+    << snap
+}
+
+fn find_selected_ctr_status(m &DesktopUI) string {
+    if m.selected_ctr_id.len == 0 { << "" }
+    for i in 0:m.snap.containers.len {
+        if m.snap.containers[i].id == m.selected_ctr_id {
+            << m.snap.states[i].status + ""
+        }
+    }
+    << ""
+}
+
+fn update_action_states(m $&DesktopUI, s $&widgets.Screen) int {
+    has_ctr := m.selected_ctr_id.len > 0
+    st_s := find_selected_ctr_status(&*m)
+    is_ctr_run := has_ctr && st_s == core.CTR_RUNNING
+    has_img := m.selected_img_tag.len > 0
+    sig := core.bool_to_str(m.snap.running) + "|" + core.bool_to_str(has_ctr) + "|" +
+           core.bool_to_str(is_ctr_run) + "|" + core.bool_to_str(has_img)
+    if sig == m.last_action_sig {
+        << 0
+    }
+    m.last_action_sig = sig
+    try_set_enabled(s, m.btn_hdr_start, !m.snap.running)
+    try_set_enabled(s, m.btn_hdr_stop_all, m.snap.running)
+    try_set_enabled(s, m.btn_vm_start, !m.snap.running)
+    try_set_enabled(s, m.btn_vm_stop, m.snap.running)
+
+    try_set_enabled(s, m.btn_ctr_start, has_ctr && !is_ctr_run)
+    try_set_enabled(s, m.btn_ctr_stop, has_ctr && is_ctr_run)
+    try_set_enabled(s, m.btn_ctr_logs, has_ctr)
+    try_set_enabled(s, m.btn_ctr_inspect, has_ctr)
+    try_set_enabled(s, m.fld_ctr_exec_cmd, has_ctr && is_ctr_run)
+    try_set_enabled(s, m.btn_ctr_exec, has_ctr && is_ctr_run)
+    try_set_enabled(s, m.btn_ctr_rm, has_ctr)
+    try_set_enabled(s, m.btn_img_rm, has_img)
+    << 1
+}
+
+fn ctr_matches_filter(sp &core.ContainerSpec, st &core.ContainerState, q_low &string) bool {
+    if q_low.len == 0 { << true }
+    pts := core.format_ports_display(&sp.ports)
+    hay := strings.to_lower(&(core.short_id(&sp.id) + " " + sp.name + " " + sp.image + " " + st.status + " " + st.ip_addr + " " + pts))
+    << strings.contains(&hay, *q_low)
+}
+
+fn img_matches_filter(im &core.LocalImage, q_low &string) bool {
+    if q_low.len == 0 { << true }
+    hay := strings.to_lower(&(core.short_id(&im.id) + " " + im.repo_tag + " " + im.os_name + "/" + im.arch))
+    << strings.contains(&hay, *q_low)
+}
+
+pub fn sync_snapshot_to_ui(m $&DesktopUI, s $&widgets.Screen) int {
+    $muts := 0
+    $eng_txt := m.tr.badge_offline + ""
+    $eng_tone := widgets.BADGE_NEUTRAL
+    if m.snap.running {
+        eng_txt = m.tr.badge_online + ""
+        eng_tone = widgets.BADGE_SUCCESS
+    }
+    clu_lbl := format_cluster_role_label(&m.tr, &m.snap.cluster_role, m.snap.cluster_node_count)
+    sig := m.lang + "|" + eng_txt + "|" + strconv.itoa(m.snap.running_count) + "|" + strconv.itoa(m.snap.images.len) + "|" + clu_lbl
+    if sig != m.last_badge_sig {
+        ctrs_txt := m.tr.badge_run_prefix + strconv.itoa(m.snap.running_count)
+        imgs_txt := m.tr.badge_img_prefix + strconv.itoa(m.snap.images.len)
+        try_set_text(s, m.badge_engine, eng_txt + "")
+        try_set_badge_tone(s, m.badge_engine, eng_tone)
+        try_set_text(s, m.badge_ctrs, ctrs_txt + "")
+        try_set_text(s, m.badge_imgs, imgs_txt + "")
+        m.badge_eng_txt = eng_txt + ""
+        m.badge_ctrs_txt = ctrs_txt
+        m.badge_imgs_txt = imgs_txt
+        try_set_text(s, m.badge_clu_role, clu_lbl + "")
+        m.badge_clu_txt = clu_lbl
+        m.last_badge_sig = sig
+        m.needs_layout = true
+        muts += 1
+    }
+
+    // Containers table with live filter & zero-mutation diff
+    cq := strings.to_lower(&strings.trim_space(&m.ctr_filter))
+    $f_cidx := []int{}
+    $ccells := []string{}
+    for i in 0:m.snap.containers.len {
+        sp := &m.snap.containers[i]
+        st := &m.snap.states[i]
+        if !ctr_matches_filter(sp, st, &cq) { -> }
+        f_cidx.push(i)
+        p_str := core.format_ports_display(&sp.ports)
+        ccells.push(core.short_id(&sp.id))
+        ccells.push(sp.name + "")
+        ccells.push(sp.image + "")
+        ccells.push(st.status + "")
+        ccells.push(st.ip_addr + "")
+        ccells.push(p_str)
+        ccells.push(strings.join(core.clone_strings(&sp.cmd), " "))
+    }
+    m.filtered_ctr_indices = f_cidx
+    $c_same := ccells.len == m.last_ctr_cells.len
+    if c_same {
+        for i in 0:ccells.len {
+            if ccells[i] != m.last_ctr_cells[i] { c_same = false <- }
+        }
+    }
+    if !c_same {
+        n_rows := m.filtered_ctr_indices.len
+        try_set_table_rows(s, m.tbl_ctrs, n_rows)
+        for r in 0:n_rows {
+            for c in 0:7 {
+                try_set_table_cell_sparse(s, m.tbl_ctrs, r, c, ccells[r * 7 + c] + "")
+            }
+        }
+        if n_rows == 0 {
+            if cq.len > 0 {
+                try_set_table_status(s, m.tbl_ctrs, m.tr.tbl_ctr_no_match_1 + m.ctr_filter + m.tr.tbl_ctr_no_match_2)
+            } else {
+                try_set_table_status(s, m.tbl_ctrs, m.tr.tbl_ctr_empty + "")
+            }
+        } else {
+            try_set_table_status(s, m.tbl_ctrs, "")
+        }
+        m.last_ctr_cells = core.clone_strings(&ccells)
+        muts += 1
+    }
+
+    // Images table with live filter
+    iq := strings.to_lower(&strings.trim_space(&m.img_filter))
+    $f_iidx := []int{}
+    $icells := []string{}
+    for i in 0:m.snap.images.len {
+        im := &m.snap.images[i]
+        if !img_matches_filter(im, &iq) { -> }
+        f_iidx.push(i)
+        $sg := m.tr.img_unsigned + ""
+        if im.signed { sg = m.tr.img_signed + "" }
+        icells.push(core.short_id(&im.id))
+        icells.push(im.repo_tag + "")
+        icells.push(im.os_name + "/" + im.arch)
+        icells.push(core.format_bytes_human(im.size))
+        icells.push(strconv.itoa(im.layers.len))
+        icells.push(sg)
+    }
+    m.filtered_img_indices = f_iidx
+    $i_same := icells.len == m.last_img_cells.len
+    if i_same {
+        for i in 0:icells.len {
+            if icells[i] != m.last_img_cells[i] { i_same = false <- }
+        }
+    }
+    if !i_same {
+        n_rows := m.filtered_img_indices.len
+        try_set_table_rows(s, m.tbl_imgs, n_rows)
+        for r in 0:n_rows {
+            for c in 0:6 {
+                try_set_table_cell_sparse(s, m.tbl_imgs, r, c, icells[r * 6 + c] + "")
+            }
+        }
+        if n_rows == 0 {
+            if iq.len > 0 {
+                try_set_table_status(s, m.tbl_imgs, m.tr.tbl_img_no_match_1 + m.img_filter + m.tr.tbl_img_no_match_2)
+            } else {
+                try_set_table_status(s, m.tbl_imgs, m.tr.tbl_img_empty + "")
+            }
+        } else {
+            try_set_table_status(s, m.tbl_imgs, "")
+        }
+        m.last_img_cells = core.clone_strings(&icells)
+        muts += 1
+    }
+
+    // Networks table
+    $ncells := []string{}
+    for i in 0:m.snap.networks.len {
+        nw := &m.snap.networks[i]
+        ncells.push(nw.name + "")
+        ncells.push(nw.driver + "")
+        ncells.push(nw.bridge + "")
+        ncells.push(nw.subnet + "")
+        ncells.push(nw.gateway + "")
+    }
+    $n_same := ncells.len == m.last_net_cells.len
+    if n_same {
+        for i in 0:ncells.len {
+            if ncells[i] != m.last_net_cells[i] { n_same = false <- }
+        }
+    }
+    if !n_same {
+        n_rows := m.snap.networks.len
+        try_set_table_rows(s, m.tbl_nets, n_rows)
+        for r in 0:n_rows {
+            for c in 0:5 {
+                try_set_table_cell_sparse(s, m.tbl_nets, r, c, ncells[r * 5 + c] + "")
+            }
+        }
+        if n_rows == 0 {
+            try_set_table_status(s, m.tbl_nets, m.tr.tbl_net_empty + "")
+        } else {
+            try_set_table_status(s, m.tbl_nets, "")
+        }
+        m.last_net_cells = core.clone_strings(&ncells)
+        muts += 1
+    }
+
+    // Cluster orchestration table
+    $clcells := []string{}
+    for i in 0:m.snap.cluster_rows.len {
+        rw := &m.snap.cluster_rows[i]
+        clcells.push(rw.kind + "")
+        clcells.push(rw.namespace + "")
+        clcells.push(rw.name + "")
+        clcells.push(rw.image_or_role + "")
+        clcells.push(rw.ready_text + "")
+        clcells.push(rw.endpoints_text + "")
+    }
+    $cl_same := clcells.len == m.last_clu_cells.len
+    if cl_same {
+        for i in 0:clcells.len {
+            if clcells[i] != m.last_clu_cells[i] { cl_same = false <- }
+        }
+    }
+    if !cl_same {
+        n_rows := m.snap.cluster_rows.len
+        try_set_table_rows(s, m.tbl_clu, n_rows)
+        for r in 0:n_rows {
+            for c in 0:6 {
+                try_set_table_cell_sparse(s, m.tbl_clu, r, c, clcells[r * 6 + c] + "")
+            }
+        }
+        if n_rows == 0 {
+            try_set_table_status(s, m.tbl_clu, m.tr.tbl_clu_empty + "")
+        } else {
+            try_set_table_status(s, m.tbl_clu, "")
+        }
+        m.last_clu_cells = core.clone_strings(&clcells)
+        muts += 1
+    }
+
+    muts += update_action_states(m, s)
+    m.needs_sync = false
+    << muts
+}
+
+pub fn switch_desktop_tab(m $&DesktopUI, s $&widgets.Screen, tab int) int {
+    m.active_tab = tab
+    style_sidebar_nav_button(s, m.btn_nav_ctrs, tab == UI_TAB_CONTAINERS)
+    style_sidebar_nav_button(s, m.btn_nav_imgs, tab == UI_TAB_IMAGES)
+    style_sidebar_nav_button(s, m.btn_nav_net, tab == UI_TAB_NET_COMPOSE)
+    style_sidebar_nav_button(s, m.btn_nav_cluster, tab == UI_TAB_CLUSTER)
+    style_sidebar_nav_button(s, m.btn_nav_cfg, tab == UI_TAB_MACHINE)
+    m.needs_layout = true
+    << 0
+}
+
+pub fn save_desktop_settings(m $&DesktopUI, s $&widgets.Screen) int {
+    rt := strings.trim_space(&try_screen_text(s, m.fld_cfg_root))
+    if rt.len > 0 {
+        m.cfg.root_dir = rt
+        m.root_dir = rt
+    }
+    ps := strings.trim_space(&try_screen_text(s, m.fld_cfg_port))
+    p := core.try_atoi(&ps, m.cfg.api_port)
+    if p > 0 && p <= 65535 { m.cfg.api_port = p }
+    cs := strings.trim_space(&try_screen_text(s, m.fld_cfg_cpus))
+    c := core.try_atoi(&cs, m.cfg.vm_cpus)
+    if c >= 1 && c <= 16 { m.cfg.vm_cpus = c }
+    ms := strings.trim_space(&try_screen_text(s, m.fld_cfg_mem))
+    mm := core.try_atoi(&ms, m.cfg.vm_memory_mb)
+    if mm >= 256 { m.cfg.vm_memory_mb = mm }
+    mr_raw := strings.trim_space(&try_screen_text(s, m.fld_cfg_mirror))
+    m.cfg.registry_mirrors = core.parse_mirror_csv(&mr_raw, false)
+    m.cfg.registry_mirror = strings.join(core.clone_strings(&m.cfg.registry_mirrors), ", ")
+    m.cfg.proxy = strings.trim_space(&try_screen_text(s, m.fld_cfg_proxy))
+    m.cfg.auto_start_vm = try_screen_toggle(s, m.sw_auto_vm)
+
+    cnet := strings.trim_space(&try_screen_text(s, m.fld_cfg_net))
+    if cnet.len > 0 { m.cfg.default_network = cnet }
+    chip := strings.trim_space(&try_screen_text(s, m.fld_cfg_hip))
+    if chip.len > 0 { m.cfg.default_host_ip = chip }
+    crst := strings.trim_space(&try_screen_text(s, m.fld_cfg_restart))
+    if crst.len > 0 { m.cfg.default_restart = crst }
+    cmem_s := strings.trim_space(&try_screen_text(s, m.fld_cfg_cmem))
+    if cmem_s.len == 0 || cmem_s == "0" { m.cfg.default_memory_bytes = 0 }
+    else { m.cfg.default_memory_bytes = core.try_parse_bytes(&cmem_s, m.cfg.default_memory_bytes) }
+    ccpu_s := strings.trim_space(&try_screen_text(s, m.fld_cfg_ccpus))
+    if ccpu_s.len == 0 || ccpu_s == "0" { m.cfg.default_cpus_milli = 0 }
+    else { m.cfg.default_cpus_milli = core.try_parse_cpus(&ccpu_s, m.cfg.default_cpus_milli) }
+    clog_s := strings.trim_space(&try_screen_text(s, m.fld_cfg_clog))
+    if clog_s.len == 0 || clog_s == "0" { m.cfg.log_max_bytes = 0 }
+    else { m.cfg.log_max_bytes = core.try_parse_bytes(&clog_s, 10485760) }
+    cdns_s := strings.trim_space(&try_screen_text(s, m.fld_cfg_dns))
+    m.cfg.container_dns = core.parse_dns_csv(&cdns_s)
+
+    sel_lang := lang_code_for_index(try_screen_selected(s, m.sel_cfg_lang))
+    lang_changed := sel_lang != m.cfg.language
+    m.cfg.language = sel_lang + ""
+
+    _ := core.save_engine_config(&m.root_dir, &m.cfg) >>>
+    daemon.sync_config_to_vm(&m.cfg)
+    if lang_changed {
+        apply_desktop_language(m, s, &sel_lang, false)
+    }
+    try_set_text(s, m.lbl_api_info, "127.0.0.1:" + strconv.itoa(m.cfg.api_port) + " · v" + core.XUBOX_VERSION)
+    try_set_text(s, m.lbl_footer, m.tr.footer_saved + core.config_path_for(&m.root_dir))
+    << 0
+}
+
+fn bg_refresh_worker(root_dir string, cfg core.EngineConfig, res_ch chan core.EngineSnapshot, async_ch chan string) {
+    sn := fetch_engine_snapshot(&root_dir, &cfg)
+    select { _ := <- res_ch { } else { } }
+    res_ch <- sn
+    select { async_ch <- "SNAP" { } else { } }
+}
+
+fn bg_start_vm_worker(cfg core.EngineConfig, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    ms := daemon.machine_start(&cfg) >>> (e) {
+        out_ch <- (tr.msg_vm_start_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_vm_ready + ms.api_url + " (accel=" + ms.accel + ")")
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_stop_vm_worker(cfg core.EngineConfig, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    _ := daemon.try_machine_stop(&cfg)
+    out_ch <- (tr.msg_vm_stopped + "")
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_pull_worker(cfg core.EngineConfig, img_ref string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    if const @target_os == "linux" {
+        wa := core.default_container_arch()
+        im := oci.registry_pull(&cfg.root_dir, &img_ref, &wa, &cfg.proxy) >>> (e) {
+            out_ch <- (tr.msg_pull_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+        out_ch <- (tr.msg_pull_ok + im.repo_tag + " (" + core.format_bytes_human(im.size) + ")")
+        select { async_ch <- "MSG_REFRESH" { } else { } }
+        <<
+    }
+    if cfg.auto_start_vm && !daemon.machine_ping(&cfg) {
+        _ := daemon.machine_start(&cfg) >>> (e) {
+            out_ch <- (tr.msg_vm_start_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+    }
+    body := "{\"image\":" + json.quote(&img_ref) + ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) + ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
+    resp := daemon.vm_http_post_json(&cfg, "/xubox/v1/pull", &body) >>> (e) {
+        out_ch <- (tr.msg_pull_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    if resp.status_code() != 200 {
+        out_ch <- (tr.msg_pull_fail + "HTTP " + strconv.itoa(resp.status_code()) + ": " + resp.body())
+    } else {
+        out_ch <- (tr.msg_pull_ok + img_ref)
+    }
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_run_worker(cfg core.EngineConfig, img_ref string, name string, ports string, vol string, mem_b int, cmd_str string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    $non_lx := true
+    if const @target_os == "linux" { non_lx = false }
+    if non_lx && cfg.auto_start_vm && !daemon.machine_ping(&cfg) {
+        _ := daemon.machine_start(&cfg) >>> (e) {
+            out_ch <- (tr.msg_vm_start_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+    }
+    $cmds := []string{}
+    if strings.trim_space(&cmd_str).len > 0 {
+        cmds = core.split_cmdline_simple(&cmd_str)
+    }
+    $p_list := []string{}
+    if strings.trim_space(&ports).len > 0 { p_list.push(ports) }
+    $v_list := []string{}
+    if strings.trim_space(&vol).len > 0 {
+        v_list.push(daemon.translate_volume_for_vm(&vol))
+    }
+    body := "{\"image\":" + json.quote(&img_ref) +
+            ",\"name\":" + json.quote(&name) +
+            ",\"detached\":true" +
+            ",\"memory_bytes\":" + strconv.itoa(mem_b) +
+            ",\"ports\":" + core.json_str_arr(&p_list) +
+            ",\"volumes\":" + core.json_str_arr(&v_list) +
+            ",\"cmd\":" + core.json_str_arr(&cmds) +
+            ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) +
+            ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
+    if const @target_os == "linux" {
+        $sp := core.empty_container_spec()
+        sp.image = img_ref
+        sp.name = name
+        sp.cmd = cmds
+        sp.limits.memory_bytes = mem_b
+        cr := xrt.create_container_record(&cfg.root_dir, &sp) >>> (e) {
+            out_ch <- (tr.msg_run_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+        _ := xrt.linux_spawn_detached_shim(&cfg.root_dir, &cr.id) >>> (e) {
+            out_ch <- (tr.msg_run_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+        out_ch <- (tr.msg_run_res + core.short_id(&cr.id))
+        select { async_ch <- "MSG_REFRESH" { } else { } }
+        <<
+    }
+    resp := daemon.vm_http_post_json(&cfg, "/xubox/v1/run", &body) >>> (e) {
+        out_ch <- (tr.msg_run_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_run_res + ui_clean_line(&resp.body()))
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_run_config_file_worker(cfg core.EngineConfig, file_path string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    raw := os.read(file_path + "") >>> (e) {
+        out_ch <- (tr.msg_run_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    base_d := filepath.dir(&file_path)
+    sp := core.parse_container_run_file(&raw, &base_d) >>> (e) {
+        out_ch <- (tr.msg_run_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    if sp.image.len == 0 {
+        out_ch <- (tr.msg_cfg_missing_img + "")
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    if const @target_os == "linux" {
+        existing_im := oci.try_find_local_image(&cfg.root_dir, &sp.image)
+        if existing_im.digest.len == 0 {
+            wa := core.default_container_arch()
+            _ := oci.registry_pull(&cfg.root_dir, &sp.image, &wa, &cfg.proxy) >>> (e) {
+                out_ch <- (tr.msg_pull_fail + e.msg())
+                select { async_ch <- "MSG" { } else { } }
+                <<
+            }
+        }
+        cr := xrt.create_container_record(&cfg.root_dir, &sp) >>> (e) {
+            out_ch <- (tr.msg_run_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+        _ := xrt.linux_spawn_detached_shim(&cfg.root_dir, &cr.id) >>> (e) {
+            out_ch <- (tr.msg_run_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+        out_ch <- (tr.msg_run_res + cr.name + " (" + core.short_id(&cr.id) + ")")
+        select { async_ch <- "MSG_REFRESH" { } else { } }
+        <<
+    }
+    if cfg.auto_start_vm && !daemon.machine_ping(&cfg) {
+        _ := daemon.machine_start(&cfg) >>> (e) {
+            out_ch <- (tr.msg_vm_start_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+    }
+    $ports := []string{}
+    for i in 0:sp.ports.len { ports.push(format_port_spec_for_rpc(&sp.ports[i])) }
+    $vols := []string{}
+    for i in 0:sp.volumes.len {
+        vs := format_vol_spec_for_rpc(&sp.volumes[i])
+        vols.push(daemon.translate_volume_for_vm(&vs))
+    }
+    $lbls := []string{}
+    for i in 0:sp.labels.len { lbls.push(sp.labels[i].key + "=" + sp.labels[i].val) }
+    body := "{\"image\":" + json.quote(&sp.image) +
+            ",\"name\":" + json.quote(&sp.name) +
+            ",\"hostname\":" + json.quote(&sp.hostname) +
+            ",\"workdir\":" + json.quote(&sp.workdir) +
+            ",\"user\":" + json.quote(&sp.user) +
+            ",\"network\":" + json.quote(&sp.network) +
+            ",\"restart_policy\":" + json.quote(&sp.restart_policy) +
+            ",\"log_max_bytes\":" + strconv.itoa(sp.log_max_bytes) +
+            ",\"dns\":" + core.json_str_arr(&sp.dns) +
+            ",\"entrypoint\":" + core.json_str_arr(&sp.entrypoint) +
+            ",\"cmd\":" + core.json_str_arr(&sp.cmd) +
+            ",\"env\":" + core.json_str_arr(&sp.env) +
+            ",\"labels\":" + core.json_str_arr(&lbls) +
+            ",\"ports\":" + core.json_str_arr(&ports) +
+            ",\"volumes\":" + core.json_str_arr(&vols) +
+            ",\"memory_bytes\":" + strconv.itoa(sp.limits.memory_bytes) +
+            ",\"cpus_milli\":" + strconv.itoa(sp.limits.cpus_milli) +
+            ",\"pids_limit\":" + strconv.itoa(sp.limits.pids_limit) +
+            ",\"detached\":true" +
+            ",\"auto_remove\":" + core.bool_to_str(sp.auto_remove) +
+            ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) +
+            ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
+    resp := daemon.vm_http_post_json(&cfg, "/xubox/v1/run", &body) >>> (e) {
+        out_ch <- ("从配置启动失败: " + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    if resp.status_code() != 200 {
+        out_ch <- (tr.msg_run_fail + "HTTP " + strconv.itoa(resp.status_code()) + ": " + resp.body())
+    } else {
+        out_ch <- (tr.msg_run_res + filepath.base(&file_path))
+    }
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+pub fn trigger_async_refresh(m $&DesktopUI, s $&widgets.Screen) {
+    _ := s
+    xu bg_refresh_worker(m.root_dir + "", core.clone_engine_config(&m.cfg), m.snap_res_ch, m.async_ch)
+}
+
+pub fn handle_async_signal(m $&DesktopUI, s $&widgets.Screen, sig &string) {
+    if *sig == "SNAP" {
+        select {
+            sn := <- m.snap_res_ch {
+                m.snap = sn
+                _ := sync_snapshot_to_ui(m, s)
+            }
+            else { }
+        }
+        <<
+    }
+    if *sig == "MSG" || *sig == "MSG_REFRESH" {
+        select {
+            msg := <- m.action_out_ch {
+                clean := ui_clean_line(&msg)
+                try_set_text(s, m.lbl_footer, strings.clone(&clean))
+                try_set_text(s, m.lbl_ctr_detail, strings.clone(&clean))
+                try_set_text(s, m.lbl_img_detail, clean)
+            }
+            else { }
+        }
+        if *sig == "MSG_REFRESH" {
+            trigger_async_refresh(m, s)
+        }
+    }
+}
+
+pub fn handle_shell_event(m $&DesktopUI, s $&widgets.Screen, ev &ui.Event) {
+    if ev.kind == ui.EV_MENU_CLICKED {
+        if ev.menu_id == "menu.quit" { m.quit_requested = true }
+        else if ev.menu_id == "menu.refresh" { trigger_async_refresh(m, s) }
+        else if ev.menu_id == "menu.tab_ctrs" { _ := switch_desktop_tab(m, s, UI_TAB_CONTAINERS) }
+        else if ev.menu_id == "menu.tab_imgs" { _ := switch_desktop_tab(m, s, UI_TAB_IMAGES) }
+        else if ev.menu_id == "menu.tab_net" { _ := switch_desktop_tab(m, s, UI_TAB_NET_COMPOSE) }
+        else if ev.menu_id == "menu.tab_cluster" { _ := switch_desktop_tab(m, s, UI_TAB_CLUSTER) }
+        else if ev.menu_id == "menu.tab_cfg" { _ := switch_desktop_tab(m, s, UI_TAB_MACHINE) }
+        else if ev.menu_id == "menu.lang_auto" {
+            lc := "auto"
+            apply_desktop_language(m, s, &lc, true)
+        } else if ev.menu_id == "menu.lang_zh_cn" {
+            lc := "zh-CN"
+            apply_desktop_language(m, s, &lc, true)
+        } else if ev.menu_id == "menu.lang_zh_tw" {
+            lc := "zh-TW"
+            apply_desktop_language(m, s, &lc, true)
+        } else if ev.menu_id == "menu.lang_en_us" {
+            lc := "en-US"
+            apply_desktop_language(m, s, &lc, true)
+        } else if ev.menu_id == "menu.lang_ja_jp" {
+            lc := "ja-JP"
+            apply_desktop_language(m, s, &lc, true)
+        }
+        <<
+    }
+    if m.folder_req_active && ev.kind == ui.EV_REQUEST {
+        res := try_request_of(ev, m.folder_req)
+        if res.status == ui.REQUEST_COMPLETED {
+            ps := try_file_paths(&res)
+            if ps.len > 0 {
+                if m.folder_req_target == 1 {
+                    try_set_text(s, m.fld_run_vol, ps[0] + ":/work")
+                } else if m.folder_req_target == 2 {
+                    try_set_text(s, m.fld_compose_path, ps[0] + "")
+                } else if m.folder_req_target == 3 {
+                    fp := ps[0] + ""
+                    try_set_text(s, m.lbl_footer, m.tr.msg_cfg_launch + fp)
+                    xu bg_run_config_file_worker(core.clone_engine_config(&m.cfg), fp, m.action_out_ch, m.async_ch)
+                } else if m.folder_req_target == 4 {
+                    try_set_value(s, m.fld_clu_manifest, ps[0] + "")
+                }
+            }
+        }
+        m.folder_req_active = false
+    }
+}
+
+fn nav_ctrs_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := switch_desktop_tab(m, s, UI_TAB_CONTAINERS)
+    << ""
+}
+
+fn nav_imgs_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := switch_desktop_tab(m, s, UI_TAB_IMAGES)
+    << ""
+}
+
+fn nav_net_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := switch_desktop_tab(m, s, UI_TAB_NET_COMPOSE)
+    << ""
+}
+
+fn nav_cfg_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := switch_desktop_tab(m, s, UI_TAB_MACHINE)
+    << ""
+}
+
+fn nav_cluster_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := switch_desktop_tab(m, s, UI_TAB_CLUSTER)
+    << ""
+}
+
+fn sidebar_lang_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    idx := try_screen_selected(s, m.sel_sidebar_lang)
+    code := lang_code_for_index(idx)
+    if code != m.cfg.language {
+        apply_desktop_language(m, s, &code, true)
+    }
+    << ""
+}
+
+fn cfg_lang_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    idx := try_screen_selected(s, m.sel_cfg_lang)
+    code := lang_code_for_index(idx)
+    if code != m.cfg.language {
+        apply_desktop_language(m, s, &code, true)
+    }
+    << ""
+}
+
+fn bg_cluster_apply_worker(cfg core.EngineConfig, fp string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    raw := os.read(fp + "") >>> (e) {
+        out_ch <- (tr.msg_clu_apply_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    bdir := filepath.dir(&fp)
+    if const @target_os == "linux" {
+        _ := cluster.apply_manifest_raw(&cfg.root_dir, &raw, &bdir, &cfg.proxy) >>> (e) {
+            out_ch <- (tr.msg_clu_apply_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+        out_ch <- (tr.msg_clu_applied + filepath.base(&fp))
+        select { async_ch <- "MSG_REFRESH" { } else { } }
+        <<
+    }
+    if cfg.auto_start_vm && !daemon.machine_ping(&cfg) {
+        _ := daemon.machine_start(&cfg) >>> (e) {
+            out_ch <- (tr.msg_vm_start_fail + e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+    }
+    vm_bdir := daemon.translate_volume_for_vm(&bdir)
+    body := "{\"manifest_xun\":" + json.quote(&raw) + ",\"base_dir\":" + json.quote(&vm_bdir) +
+            ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) + ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
+    resp := daemon.vm_http_post_json(&cfg, "/xubox/v1/cluster/apply", &body) >>> (e) {
+        out_ch <- (tr.msg_clu_apply_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    if resp.status_code() == 200 {
+        daemon.reconcile_all_port_proxies(&cfg)
+        out_ch <- (tr.msg_clu_applied + filepath.base(&fp))
+    } else {
+        out_ch <- (tr.msg_clu_apply_fail + "HTTP " + strconv.itoa(resp.status_code()) + ": " + resp.body())
+    }
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn clu_pick_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := s
+    $opts := ui.file_dialog_options()
+    opts.title = m.tr.dlg_pick_manifest + ""
+    opts.filters = [ui.FileFilter{label: "XuBox Cluster", extensions: ["xun"]}]
+    req := ui.open_files_async(&m.identity, &opts) >>> (e) { << e.msg() }
+    if req.id > 0 {
+        m.folder_req = req
+        m.folder_req_active = true
+        m.folder_req_target = 4
+    }
+    << ""
+}
+
+fn clu_apply_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    fp := strings.trim_space(&try_screen_text(s, m.fld_clu_manifest))
+    if fp.len == 0 { << "" }
+    try_set_text(s, m.lbl_footer, m.tr.msg_clu_applying + fp)
+    xu bg_cluster_apply_worker(core.clone_engine_config(&m.cfg), fp, m.action_out_ch, m.async_ch)
+    << ""
+}
+
+fn clu_delete_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    fp := strings.trim_space(&try_screen_text(s, m.fld_clu_manifest))
+    if fp.len == 0 { << "" }
+    raw := os.read(fp + "") >>> (e) { try_set_value(s, m.txt_clu_output, e.msg())
+        << ""
+    }
+    bdir := filepath.dir(&fp)
+    if const @target_os == "linux" {
+        _ := cluster.delete_by_manifest_raw(&m.root_dir, &raw, &bdir, &m.cfg.proxy) >>> (e) { << e.msg() }
+    } else {
+        vm_bdir := daemon.translate_volume_for_vm(&bdir)
+        body := "{\"manifest_xun\":" + json.quote(&raw) + ",\"base_dir\":" + json.quote(&vm_bdir) + "}"
+        _ := daemon.try_vm_post(&m.cfg, "/xubox/v1/cluster/delete", &body)
+        daemon.reconcile_all_port_proxies(&m.cfg)
+    }
+    try_set_value(s, m.txt_clu_output, m.tr.msg_clu_deleted + fp)
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn clu_reconcile_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if const @target_os == "linux" {
+        _ := cluster.reconcile_once(&m.root_dir, &m.cfg.proxy)
+    } else {
+        empty := "{}"
+        _ := daemon.try_vm_post(&m.cfg, "/xubox/v1/cluster/reconcile", &empty)
+        daemon.reconcile_all_port_proxies(&m.cfg)
+    }
+    try_set_text(s, m.lbl_footer, m.tr.msg_clu_reconciled + "")
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn clu_init_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    aurl := daemon.machine_api_url(&m.cfg)
+    body := "{\"cluster_name\":\"xubox-cluster\",\"advertise_url\":" + json.quote(&aurl) + "}"
+    if const @target_os == "linux" {
+        st := cluster.init_leader_cluster(&m.root_dir, "xubox-cluster", aurl + "") >>> (e) { << e.msg() }
+        try_set_value(s, m.txt_clu_output, m.tr.msg_clu_inited + "\nJoin Token: " + st.join_token + "\n" + m.tr.msg_clu_join_cmd + "\n  xubox cluster join " + aurl + " --token " + st.join_token)
+    } else {
+        r := daemon.try_vm_post(&m.cfg, "/xubox/v1/cluster/init", &body)
+        try_set_value(s, m.txt_clu_output, r.body())
+    }
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn clu_sel_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    row := try_table_selected_row(s, m.tbl_clu)
+    if row >= 0 && row < m.snap.cluster_rows.len {
+        rw := &m.snap.cluster_rows[row]
+        m.selected_clu_kind = rw.kind + ""
+        m.selected_clu_ns = rw.namespace + ""
+        m.selected_clu_name = rw.name + ""
+        try_set_text(s, m.lbl_clu_detail, rw.kind + " " + rw.namespace + "/" + rw.name + " · " + rw.ready_text + " · " + rw.endpoints_text)
+    }
+    << ""
+}
+
+fn clu_scale_delta(m $&DesktopUI, s $&widgets.Screen, delta int) string {
+    if m.selected_clu_kind != "Deployment" || m.selected_clu_name.len == 0 {
+        try_set_text(s, m.lbl_clu_detail, m.tr.msg_clu_select_dep + "")
+        << ""
+    }
+    $cur_reps := 1
+    for i in 0:m.snap.cluster_rows.len {
+        rw := &m.snap.cluster_rows[i]
+        if rw.kind == "Deployment" && rw.namespace == m.selected_clu_ns && rw.name == m.selected_clu_name {
+            sl := strings.index_byte(&rw.ready_text, 47)
+            if sl >= 0 && sl + 1 < rw.ready_text.len {
+                ps := rw.ready_text[(sl + 1):rw.ready_text.len]
+                cur_reps = core.try_atoi(&ps, 1)
+            }
+            <-
+        }
+    }
+    $next := cur_reps + delta
+    if next < 0 { next = 0 }
+    if const @target_os == "linux" {
+        _ := cluster.scale_deployment(&m.root_dir, &m.selected_clu_ns, &m.selected_clu_name, next, &m.cfg.proxy) >>> (e) { << e.msg() }
+    } else {
+        body := "{\"namespace\":" + json.quote(&m.selected_clu_ns) + ",\"name\":" + json.quote(&m.selected_clu_name) + ",\"replicas\":" + strconv.itoa(next) + "}"
+        _ := daemon.try_vm_post(&m.cfg, "/xubox/v1/cluster/scale", &body)
+        daemon.reconcile_all_port_proxies(&m.cfg)
+    }
+    try_set_text(s, m.lbl_footer, m.tr.msg_clu_scaled + m.selected_clu_name + " -> " + strconv.itoa(next))
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn clu_scale_down_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    << clu_scale_delta(m, s, -1)
+}
+
+fn clu_scale_up_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    << clu_scale_delta(m, s, 1)
+}
+
+fn clu_describe_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if m.selected_clu_name.len == 0 { << "" }
+    if const @target_os == "linux" {
+        txt := cluster.describe_cluster_resource(&m.root_dir, &m.selected_clu_ns, &m.selected_clu_name) >>> (e) {
+            try_set_value(s, m.txt_clu_output, e.msg())
+            << ""
+        }
+        try_set_value(s, m.txt_clu_output, txt)
+    } else {
+        r := daemon.try_vm_get(&m.cfg, "/xubox/v1/cluster/describe?namespace=" + m.selected_clu_ns + "&name=" + m.selected_clu_name)
+        rb := r.body()
+        d := json.parse(&rb)
+        if d.ok() && r.status_code() == 200 {
+            try_set_value(s, m.txt_clu_output, core.json_get_str(&d, d.root(), "Text", rb))
+        } else {
+            try_set_value(s, m.txt_clu_output, rb)
+        }
+    }
+    << ""
+}
+
+fn clu_nodes_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if m.snap.cluster_token.len > 0 {
+        $cname := m.snap.cluster_name + ""
+        if cname.len == 0 { cname = "xubox-cluster" }
+        hint := m.tr.msg_clu_lbl_prefix + cname + " (role=" + m.snap.cluster_role + ")\n" +
+                "Join Token: " + m.snap.cluster_token + "\n" +
+                m.tr.msg_clu_join_cmd + "\n" +
+                "  xubox cluster join " + m.snap.cluster_adv_url + " --token " + m.snap.cluster_token + " --advertise http://<WORKER_IP>:23750"
+        try_set_value(s, m.txt_clu_output, hint)
+    } else {
+        try_set_value(s, m.txt_clu_output, m.tr.clu_standalone_hint + "")
+    }
+    << ""
+}
+
+fn hdr_start_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    try_set_text(s, m.lbl_footer, m.tr.msg_vm_starting + "")
+    xu bg_start_vm_worker(core.clone_engine_config(&m.cfg), m.action_out_ch, m.async_ch)
+    << ""
+}
+
+fn hdr_refresh_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn hdr_stop_all_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    try_set_text(s, m.lbl_footer, m.tr.msg_vm_stopping + "")
+    xu bg_stop_vm_worker(core.clone_engine_config(&m.cfg), m.action_out_ch, m.async_ch)
+    << ""
+}
+
+fn ctr_search_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    m.ctr_filter = try_screen_text(s, m.fld_ctr_search)
+    _ := sync_snapshot_to_ui(m, s)
+    << ""
+}
+
+fn img_search_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    m.img_filter = try_screen_text(s, m.fld_img_search)
+    _ := sync_snapshot_to_ui(m, s)
+    << ""
+}
+
+fn toggle_create_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    m.show_create_panel = !m.show_create_panel
+    if m.show_create_panel {
+        try_set_text(s, m.btn_toggle_create, m.tr.btn_hide_create + "")
+        s.set_button_vector_icon(m.btn_toggle_create, draw.ICON_MINUS) >>> (e) {
+            _ := e.msg()
+            << ""
+        }
+    } else {
+        try_set_text(s, m.btn_toggle_create, m.tr.btn_show_create + "")
+        s.set_button_vector_icon(m.btn_toggle_create, draw.ICON_PLUS) >>> (e) {
+            _ := e.msg()
+            << ""
+        }
+    }
+    m.needs_layout = true
+    << ""
+}
+
+fn run_cfg_pick_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := s
+    $opts := ui.file_dialog_options()
+    opts.title = m.tr.dlg_pick_cfg + ""
+    opts.filters = [ui.FileFilter{label: "XuBox Config", extensions: ["xun"]}]
+    req := ui.open_files_async(&m.identity, &opts) >>> (e) { << e.msg() }
+    if req.id > 0 {
+        m.folder_req = req
+        m.folder_req_active = true
+        m.folder_req_target = 3
+    }
+    << ""
+}
+
+fn run_ctr_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    img := strings.trim_space(&try_screen_text(s, m.fld_run_image))
+    if img.len == 0 {
+        try_set_text(s, m.lbl_ctr_detail, m.tr.msg_need_img + "")
+        << ""
+    }
+    nm := strings.trim_space(&try_screen_text(s, m.fld_run_name))
+    pt := strings.trim_space(&try_screen_text(s, m.fld_run_ports))
+    vl := strings.trim_space(&try_screen_text(s, m.fld_run_vol))
+    cm := strings.trim_space(&try_screen_text(s, m.fld_run_cmd))
+    mem_b := ui_mem_bytes_for_idx(try_screen_selected(s, m.sel_run_mem))
+    try_set_text(s, m.lbl_footer, m.tr.msg_running_ctr + img + " ...")
+    xu bg_run_worker(core.clone_engine_config(&m.cfg), img, nm, pt, vl, mem_b, cm, m.action_out_ch, m.async_ch)
+    << ""
+}
+
+fn pick_vol_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := s
+    $opts := ui.file_dialog_options()
+    opts.title = m.tr.dlg_pick_vol + ""
+    req := ui.select_folders_async(&m.identity, &opts) >>> (e) { << e.msg() }
+    if req.id > 0 {
+        m.folder_req = req
+        m.folder_req_active = true
+        m.folder_req_target = 1
+    }
+    << ""
+}
+
+fn ctr_sel_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    row := try_table_selected_row(s, m.tbl_ctrs)
+    if row >= 0 && row < m.filtered_ctr_indices.len {
+        idx := m.filtered_ctr_indices[row]
+        if idx >= 0 && idx < m.snap.containers.len {
+            sp := &m.snap.containers[idx]
+            st := &m.snap.states[idx]
+            m.selected_ctr_id = sp.id + ""
+            pts := core.format_ports_display(&sp.ports)
+            $msg := sp.name + " (" + core.short_id(&m.selected_ctr_id) + ") · " + st.status
+            if st.ip_addr.len > 0 { msg = msg + " · " + st.ip_addr }
+            if pts.len > 0 { msg = msg + " · " + pts }
+            try_set_text(s, m.lbl_ctr_detail, msg)
+        }
+    } else {
+        m.selected_ctr_id = ""
+    }
+    _ := update_action_states(m, s)
+    << ""
+}
+
+fn ctr_stop_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if m.selected_ctr_id.len == 0 { << "" }
+    empty := ""
+    if const @target_os == "linux" {
+        _ := xrt.linux_stop_container(&m.root_dir, &m.selected_ctr_id, false) >>> (e) { << e.msg() }
+    } else {
+        _ := daemon.try_vm_post(&m.cfg, "/containers/" + m.selected_ctr_id + "/stop", &empty)
+        daemon.reconcile_all_port_proxies(&m.cfg)
+    }
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn ctr_start_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if m.selected_ctr_id.len == 0 { << "" }
+    empty := ""
+    if const @target_os == "linux" {
+        _ := xrt.linux_spawn_detached_shim(&m.root_dir, &m.selected_ctr_id) >>> (e) { << e.msg() }
+    } else {
+        _ := daemon.try_vm_post(&m.cfg, "/containers/" + m.selected_ctr_id + "/start", &empty)
+        daemon.reconcile_all_port_proxies(&m.cfg)
+    }
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn ctr_logs_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if m.selected_ctr_id.len == 0 { << "" }
+    $logs := ""
+    if const @target_os == "linux" {
+        logs = xrt.try_read_container_logs(&m.root_dir, &m.selected_ctr_id, 200)
+    } else {
+        r := daemon.try_vm_get(&m.cfg, "/containers/" + m.selected_ctr_id + "/logs?tail=200")
+        logs = r.body()
+    }
+    if logs.len == 0 { logs = m.tr.msg_no_logs + "" }
+    try_set_value(s, m.txt_ctr_output, logs)
+    try_set_text(s, m.lbl_footer, m.tr.msg_logs_loaded + core.short_id(&m.selected_ctr_id))
+    << ""
+}
+
+fn ctr_inspect_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if m.selected_ctr_id.len == 0 { << "" }
+    if const @target_os != "linux" {
+        if daemon.machine_ping(&m.cfg) {
+            daemon.sync_vm_containers_to_host(&m.cfg)
+        }
+    }
+    cp := core.container_config_path(&m.root_dir, &m.selected_ctr_id)
+    stp := core.container_state_path(&m.root_dir, &m.selected_ctr_id)
+    $cfg_raw := core.try_read_str(&cp)
+    st_raw := core.try_read_str(&stp)
+    if cfg_raw.len == 0 {
+        cfg_raw = m.tr.msg_no_host_cfg + ""
+    }
+    out := "# config: " + cp + "\n" + cfg_raw + "\n# state: " + stp + "\n" + st_raw
+    try_set_value(s, m.txt_ctr_output, out)
+    try_set_text(s, m.lbl_footer, m.tr.msg_cfg_file_prefix + cp)
+    << ""
+}
+
+fn ctr_exec_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if m.selected_ctr_id.len == 0 { << "" }
+    $cmd_txt := strings.trim_space(&try_screen_text(s, m.fld_ctr_exec_cmd))
+    if cmd_txt.len == 0 { cmd_txt = "uname -a" }
+    argv := core.split_cmdline_simple(&cmd_txt)
+    if argv.len == 0 { << "" }
+    $out := ""
+    $ecode := 0
+    if const @target_os == "linux" {
+        er := xrt.try_exec_container(&m.root_dir, &m.selected_ctr_id, &argv)
+        out = er.output
+        ecode = er.exit_code
+    } else {
+        body := "{\"id\":" + json.quote(&m.selected_ctr_id) + ",\"cmd\":" + core.json_str_arr(&argv) + "}"
+        r := daemon.try_vm_post(&m.cfg, "/xubox/v1/exec", &body)
+        rb := r.body()
+        d := json.parse(&rb)
+        if d.ok() {
+            out = core.json_get_str(&d, d.root(), "Output", "")
+            ecode = core.json_get_int(&d, d.root(), "ExitCode", r.status_code())
+        } else {
+            out = rb
+        }
+    }
+    if out.len == 0 { out = m.tr.msg_no_output + "" }
+    hdr := "$ " + cmd_txt + "   [exit " + strconv.itoa(ecode) + "]\n"
+    try_set_value(s, m.txt_ctr_output, hdr + out)
+    try_set_text(s, m.lbl_footer, m.tr.msg_exec_done + cmd_txt + " (exit " + strconv.itoa(ecode) + ")")
+    << ""
+}
+
+fn ctr_rm_ask_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if m.selected_ctr_id.len == 0 { << "" }
+    m.pending_del_kind = UI_DEL_CTR
+    m.pending_del_target = m.selected_ctr_id + ""
+    try_set_visible(s, m.modal_confirm, true)
+    << ""
+}
+
+fn img_sel_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    row := try_table_selected_row(s, m.tbl_imgs)
+    if row >= 0 && row < m.filtered_img_indices.len {
+        idx := m.filtered_img_indices[row]
+        if idx >= 0 && idx < m.snap.images.len {
+            m.selected_img_tag = m.snap.images[idx].repo_tag + ""
+            try_set_text(s, m.lbl_img_detail, m.tr.msg_img_selected + m.selected_img_tag)
+        }
+    } else {
+        m.selected_img_tag = ""
+    }
+    _ := update_action_states(m, s)
+    << ""
+}
+
+fn img_pull_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    iref := strings.trim_space(&try_screen_text(s, m.fld_img_ref))
+    if iref.len == 0 { << "" }
+    try_set_text(s, m.lbl_footer, m.tr.msg_pulling + iref + " ...")
+    xu bg_pull_worker(core.clone_engine_config(&m.cfg), iref, m.action_out_ch, m.async_ch)
+    << ""
+}
+
+fn img_build_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    ctx := strings.trim_space(&try_screen_text(s, m.fld_img_ref))
+    if ctx.len == 0 { << "" }
+    tag := "xubox-built:latest"
+    file_p := ""
+    im := xrt.build_image_from_dir(&m.root_dir, &ctx, &file_p, &tag, &m.cfg.proxy) >>> (e) {
+        try_set_text(s, m.lbl_img_detail, m.tr.msg_build_fail + ui_clean_line(&e.msg()))
+        << ""
+    }
+    try_set_text(s, m.lbl_img_detail, m.tr.msg_build_ok + im.repo_tag + " (" + core.format_bytes_human(im.size) + ")")
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn img_sign_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    $target := m.selected_img_tag + ""
+    if target.len == 0 { target = strings.trim_space(&try_screen_text(s, m.fld_img_ref)) }
+    if target.len == 0 { << "" }
+    if const @target_os == "linux" {
+        _ := oci.xubox_sign_image(&m.root_dir, &target) >>> (e) {
+            try_set_text(s, m.lbl_img_detail, m.tr.msg_sign_fail + e.msg())
+            << ""
+        }
+    } else {
+        b := "{\"image\":" + json.quote(&target) + "}"
+        _ := daemon.try_vm_post(&m.cfg, "/xubox/v1/sign", &b)
+    }
+    try_set_text(s, m.lbl_img_detail, m.tr.msg_sign_ok + target)
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn img_verify_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    $target := m.selected_img_tag + ""
+    if target.len == 0 { target = strings.trim_space(&try_screen_text(s, m.fld_img_ref)) }
+    if target.len == 0 { << "" }
+    if const @target_os == "linux" {
+        _ := oci.xubox_verify_image(&m.root_dir, &target) >>> (e) {
+            try_set_text(s, m.lbl_img_detail, m.tr.msg_verify_fail + e.msg())
+            << ""
+        }
+        try_set_text(s, m.lbl_img_detail, m.tr.msg_verify_ok + target)
+    } else {
+        b := "{\"image\":" + json.quote(&target) + "}"
+        r := daemon.try_vm_post(&m.cfg, "/xubox/v1/verify", &b)
+        try_set_text(s, m.lbl_img_detail, m.tr.msg_verify_res + ui_clean_line(&r.body()))
+    }
+    << ""
+}
+
+fn img_rm_ask_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    if m.selected_img_tag.len == 0 { << "" }
+    m.pending_del_kind = UI_DEL_IMG
+    m.pending_del_target = m.selected_img_tag + ""
+    try_set_visible(s, m.modal_confirm, true)
+    << ""
+}
+
+fn net_create_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    nm := strings.trim_space(&try_screen_text(s, m.fld_net_name))
+    if nm.len == 0 { << "" }
+    empty := ""
+    if const @target_os == "linux" {
+        _ := xrt.create_user_network(&m.root_dir, &nm, &empty) >>> (e) { << e.msg() }
+    } else {
+        b := "{\"Name\":" + json.quote(&nm) + "}"
+        _ := daemon.try_vm_post(&m.cfg, "/networks/create", &b)
+    }
+    try_set_text(s, m.lbl_net_status, m.tr.msg_net_created + nm)
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn compose_pick_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := s
+    $opts := ui.file_dialog_options()
+    opts.title = m.tr.dlg_pick_compose + ""
+    opts.filters = [ui.FileFilter{label: "Compose", extensions: ["xun", "yml", "yaml"]}]
+    req := ui.open_files_async(&m.identity, &opts) >>> (e) { << e.msg() }
+    if req.id > 0 {
+        m.folder_req = req
+        m.folder_req_active = true
+        m.folder_req_target = 2
+    }
+    << ""
+}
+
+fn compose_up_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    fp := strings.trim_space(&try_screen_text(s, m.fld_compose_path))
+    if fp.len == 0 { << "" }
+    if const @target_os == "linux" {
+        _ := xrt.compose_up_local(&m.root_dir, &fp, &m.cfg.proxy) >>> (e) {
+            try_set_text(s, m.lbl_net_status, m.tr.msg_compose_up_fail + e.msg())
+            << ""
+        }
+    } else {
+        tfp := daemon.translate_volume_for_vm(&fp)
+        b := "{\"file\":" + json.quote(&tfp) + ",\"registry_mirrors\":" + core.json_str_arr(&m.cfg.registry_mirrors) + ",\"proxy\":" + json.quote(&m.cfg.proxy) + "}"
+        _ := daemon.try_vm_post(&m.cfg, "/xubox/v1/compose_up", &b)
+        daemon.reconcile_all_port_proxies(&m.cfg)
+    }
+    try_set_text(s, m.lbl_net_status, m.tr.msg_compose_up + "")
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn compose_down_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    fp := strings.trim_space(&try_screen_text(s, m.fld_compose_path))
+    if fp.len == 0 { << "" }
+    if const @target_os == "linux" {
+        _ := xrt.compose_down_local(&m.root_dir, &fp) >>> (e) { << e.msg() }
+    } else {
+        tfp := daemon.translate_volume_for_vm(&fp)
+        b := "{\"file\":" + json.quote(&tfp) + "}"
+        _ := daemon.try_vm_post(&m.cfg, "/xubox/v1/compose_down", &b)
+        daemon.reconcile_all_port_proxies(&m.cfg)
+    }
+    try_set_text(s, m.lbl_net_status, m.tr.msg_compose_down + "")
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+fn cfg_save_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    _ := save_desktop_settings(m, s) >>> (e) { << e.msg() }
+    << ""
+}
+
+fn sys_prune_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    bsub := "build_cache"
+    bp_rm := core.path_join2(&m.root_dir, &bsub)
+    _ := core.try_remove_all(&bp_rm)
+    _ := core.ensure_store_dirs(&m.root_dir) >>> (e) { << e.msg() }
+    try_set_text(s, m.lbl_footer, m.tr.msg_prune_done + "")
+    << ""
+}
+
+fn modal_cancel_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    m.pending_del_kind = UI_DEL_NONE
+    try_set_visible(s, m.modal_confirm, false)
+    << ""
+}
+
+fn modal_ok_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    try_set_visible(s, m.modal_confirm, false)
+    if m.pending_del_kind == UI_DEL_CTR && m.pending_del_target.len > 0 {
+        if const @target_os == "linux" {
+            _ := xrt.linux_remove_container(&m.root_dir, &m.pending_del_target, true) >>> (e) { << e.msg() }
+        } else {
+            _ := daemon.try_vm_delete(&m.cfg, "/containers/" + m.pending_del_target + "?force=1")
+            daemon.cleanup_container_port_proxies(&m.root_dir, &m.pending_del_target)
+            daemon.reconcile_all_port_proxies(&m.cfg)
+        }
+        m.selected_ctr_id = ""
+        try_set_value(s, m.txt_ctr_output, m.tr.msg_ctr_deleted + "")
+    } else if m.pending_del_kind == UI_DEL_IMG && m.pending_del_target.len > 0 {
+        if const @target_os == "linux" {
+            _ := oci.remove_local_image(&m.root_dir, &m.pending_del_target) >>> (e) { << e.msg() }
+        } else {
+            _ := daemon.try_vm_delete(&m.cfg, "/images/" + m.pending_del_target)
+        }
+        m.selected_img_tag = ""
+    }
+    m.pending_del_kind = UI_DEL_NONE
+    _ := update_action_states(m, s)
+    trigger_async_refresh(m, s)
+    << ""
+}
+
+pub fn register_desktop_events(
+    m &DesktopUI,
+    s &widgets.Screen
+) widgets.ActionDispatcher#DesktopUI, widgets.Screen, widgets.Action {
+    $d := widgets.action_dispatcher(m, s)
+    d.on(m.btn_nav_ctrs, widgets.ACTION_ACTIVATE, nav_ctrs_cb) >>>
+    d.on(m.btn_nav_imgs, widgets.ACTION_ACTIVATE, nav_imgs_cb) >>>
+    d.on(m.btn_nav_net, widgets.ACTION_ACTIVATE, nav_net_cb) >>>
+    d.on(m.btn_nav_cluster, widgets.ACTION_ACTIVATE, nav_cluster_cb) >>>
+    d.on(m.btn_nav_cfg, widgets.ACTION_ACTIVATE, nav_cfg_cb) >>>
+    d.on(m.sel_sidebar_lang, widgets.ACTION_CHANGE, sidebar_lang_cb) >>>
+    d.on(m.sel_cfg_lang, widgets.ACTION_CHANGE, cfg_lang_cb) >>>
+    d.on(m.btn_hdr_start, widgets.ACTION_ACTIVATE, hdr_start_cb) >>>
+    d.on(m.btn_hdr_refresh, widgets.ACTION_ACTIVATE, hdr_refresh_cb) >>>
+    d.on(m.btn_hdr_stop_all, widgets.ACTION_ACTIVATE, hdr_stop_all_cb) >>>
+    d.on(m.fld_ctr_search, widgets.ACTION_CHANGE, ctr_search_cb) >>>
+    d.on(m.btn_run_cfg_file, widgets.ACTION_ACTIVATE, run_cfg_pick_cb) >>>
+    d.on(m.btn_toggle_create, widgets.ACTION_ACTIVATE, toggle_create_cb) >>>
+    d.on(m.btn_run_ctr, widgets.ACTION_ACTIVATE, run_ctr_cb) >>>
+    d.on(m.btn_pick_vol, widgets.ACTION_ACTIVATE, pick_vol_cb) >>>
+    d.on(m.tbl_ctrs, widgets.ACTION_CHANGE, ctr_sel_cb) >>>
+    d.on(m.btn_ctr_start, widgets.ACTION_ACTIVATE, ctr_start_cb) >>>
+    d.on(m.btn_ctr_stop, widgets.ACTION_ACTIVATE, ctr_stop_cb) >>>
+    d.on(m.btn_ctr_logs, widgets.ACTION_ACTIVATE, ctr_logs_cb) >>>
+    d.on(m.btn_ctr_inspect, widgets.ACTION_ACTIVATE, ctr_inspect_cb) >>>
+    d.on(m.btn_ctr_exec, widgets.ACTION_ACTIVATE, ctr_exec_cb) >>>
+    d.on(m.btn_ctr_rm, widgets.ACTION_ACTIVATE, ctr_rm_ask_cb) >>>
+    d.on(m.fld_img_search, widgets.ACTION_CHANGE, img_search_cb) >>>
+    d.on(m.tbl_imgs, widgets.ACTION_CHANGE, img_sel_cb) >>>
+    d.on(m.btn_img_pull, widgets.ACTION_ACTIVATE, img_pull_cb) >>>
+    d.on(m.btn_img_build, widgets.ACTION_ACTIVATE, img_build_cb) >>>
+    d.on(m.btn_img_sign, widgets.ACTION_ACTIVATE, img_sign_cb) >>>
+    d.on(m.btn_img_verify, widgets.ACTION_ACTIVATE, img_verify_cb) >>>
+    d.on(m.btn_img_rm, widgets.ACTION_ACTIVATE, img_rm_ask_cb) >>>
+    d.on(m.btn_net_create, widgets.ACTION_ACTIVATE, net_create_cb) >>>
+    d.on(m.btn_compose_pick, widgets.ACTION_ACTIVATE, compose_pick_cb) >>>
+    d.on(m.btn_compose_up, widgets.ACTION_ACTIVATE, compose_up_cb) >>>
+    d.on(m.btn_compose_down, widgets.ACTION_ACTIVATE, compose_down_cb) >>>
+    d.on(m.btn_cfg_save, widgets.ACTION_ACTIVATE, cfg_save_cb) >>>
+    d.on(m.btn_vm_start, widgets.ACTION_ACTIVATE, hdr_start_cb) >>>
+    d.on(m.btn_vm_stop, widgets.ACTION_ACTIVATE, hdr_stop_all_cb) >>>
+    d.on(m.btn_sys_prune, widgets.ACTION_ACTIVATE, sys_prune_cb) >>>
+    d.on(m.btn_clu_reconcile, widgets.ACTION_ACTIVATE, clu_reconcile_cb) >>>
+    d.on(m.btn_clu_init, widgets.ACTION_ACTIVATE, clu_init_cb) >>>
+    d.on(m.btn_clu_pick, widgets.ACTION_ACTIVATE, clu_pick_cb) >>>
+    d.on(m.btn_clu_apply, widgets.ACTION_ACTIVATE, clu_apply_cb) >>>
+    d.on(m.btn_clu_delete, widgets.ACTION_ACTIVATE, clu_delete_cb) >>>
+    d.on(m.tbl_clu, widgets.ACTION_CHANGE, clu_sel_cb) >>>
+    d.on(m.btn_clu_scale_down, widgets.ACTION_ACTIVATE, clu_scale_down_cb) >>>
+    d.on(m.btn_clu_scale_up, widgets.ACTION_ACTIVATE, clu_scale_up_cb) >>>
+    d.on(m.btn_clu_describe, widgets.ACTION_ACTIVATE, clu_describe_cb) >>>
+    d.on(m.btn_clu_nodes, widgets.ACTION_ACTIVATE, clu_nodes_cb) >>>
+    d.on(m.btn_modal_cancel, widgets.ACTION_ACTIVATE, modal_cancel_cb) >>>
+    d.on(m.btn_modal_ok, widgets.ACTION_ACTIVATE, modal_ok_cb) >>>
+    << d
+}

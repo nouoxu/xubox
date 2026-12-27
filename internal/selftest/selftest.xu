@@ -1,0 +1,1026 @@
+@internal/selftest
+
+#archive/tar
+#compress/gzip
+#crypto/sha256
+#encoding/json
+#internal/cluster
+#internal/core
+#internal/daemon
+#internal/desktop
+#internal/oci
+#internal/vmm
+#net
+#net/http
+#os
+#strconv
+#strings
+#time
+#ui
+#ui/widgets
+
+fn st_ok(cond bool, name string) bool {
+    if !cond {
+        eprintln("FAIL: " + name)
+        << false
+    }
+    println("PASS: " + name)
+    << true
+}
+
+fn try_topo_sort(proj &core.ComposeProject) []int {
+    << core.topo_sort_services(proj) >>> (e) {
+        _ := e.msg()
+        << []int{}
+    }
+}
+
+fn try_sanitize_path(p &string) bool {
+    _ := oci.sanitize_tar_path(p) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn try_verify_sig(root &string, tag &string) bool {
+    << oci.xubox_verify_image(root, tag) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+}
+
+fn test_parsers() bool {
+    df := "FROM golang:1.22 AS builder\n" +
+          "WORKDIR /src\n" +
+          "RUN echo hello \\\n" +
+          "  world\n" +
+          "FROM alpine:3.20\n" +
+          "ENV APP_PORT=8080\n" +
+          "COPY --from=builder /src/app /usr/local/bin/app\n" +
+          "ENTRYPOINT [\"/usr/local/bin/app\"]\n"
+    stages := core.parse_dockerfile(&df) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(stages.len == 2 && stages[0].name == "builder" && stages[1].base_image == "alpine:3.20", "Dockerfile multi-stage parser") { << false }
+    if !st_ok(stages[1].instrs[1].from_stage == "builder", "Dockerfile COPY --from parser") { << false }
+
+    bf := "base: alpine:3.20\n" +
+          "workdir: /app\n" +
+          "env:\n" +
+          "  PORT: !n 8080\n" +
+          "copy:\n" +
+          "  - src: ./app\n" +
+          "    dst: /app/app\n" +
+          "run:\n" +
+          "  - |SH\n" +
+          "    echo ok\n" +
+          "  SH\n" +
+          "limits:\n" +
+          "  memory: !sz 128MiB\n" +
+          "  cpus: !f 1.5\n"
+    bst := core.parse_boxfile_xun(&bf) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(bst.len == 1 && bst[0].base_image == "alpine:3.20" && bst[0].mem_bytes == 134217728 && bst[0].cpus_milli == 1500, "Boxfile.xun parser & unit tags") { << false }
+
+    cf := "name: demo\n" +
+          "services:\n" +
+          "  web:\n" +
+          "    image: nginx:alpine\n" +
+          "    depends_on:\n" +
+          "      - db\n" +
+          "  db:\n" +
+          "    image: alpine:latest\n"
+    proj := core.parse_compose_file(&cf, "/tmp/demo", true) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    ord := core.topo_sort_services(&proj) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(ord.len == 2 && proj.services[ord[0]].name == "db" && proj.services[ord[1]].name == "web", "compose.xun topological DAG sort") { << false }
+
+    cyc := "name: cyc\nservices:\n  a:\n    image: x\n    depends_on:\n      - b\n  b:\n    image: y\n    depends_on:\n      - a\n"
+    pcyc := core.parse_compose_file(&cyc, "/tmp/cyc", true) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    cyc_ord := try_topo_sort(&pcyc)
+    if !st_ok(cyc_ord.len == 0, "compose.xun dependency cycle detection") { << false }
+
+    raw_ep := "80/tcp"
+    ep := core.parse_exposed_port_token(&raw_ep)
+    if !st_ok(ep.host_port == 0 && ep.container_port == 80 && ep.proto == "tcp", "parse_exposed_port_token") { << false }
+    sample_ports := [
+        core.PortMapping{host_ip: "0.0.0.0", host_port: 18080, container_port: 80, proto: "tcp"},
+        core.PortMapping{host_ip: "", host_port: 0, container_port: 443, proto: "tcp"}
+    ]
+    fmt_p := core.format_ports_display(&sample_ports)
+    if !st_ok(fmt_p == "0.0.0.0:18080->80/tcp, 443/tcp", "format_ports_display") { << false }
+
+    crun := "name: web-cfg\n" +
+            "image: nginx:alpine-slim\n" +
+            "hostname: web-h\n" +
+            "network: bridge\n" +
+            "restart: unless-stopped\n" +
+            "ports:\n" +
+            "  - \"18080:80\"\n" +
+            "env:\n" +
+            "  APP_MODE: prod\n" +
+            "dns:\n" +
+            "  - 1.1.1.1\n" +
+            "limits:\n" +
+            "  memory: !sz 128MiB\n" +
+            "  cpus: !f 1.5\n" +
+            "  pids: !i 64\n" +
+            "log_max_size: !sz 5MiB\n" +
+            "labels:\n" +
+            "  team: platform\n"
+    demo_dir := "/tmp/demo"
+    sp_run := core.parse_container_run_file(&crun, &demo_dir) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    ok_crun := sp_run.name == "web-cfg" && sp_run.image == "nginx:alpine-slim" &&
+               sp_run.restart_policy == "unless-stopped" && sp_run.ports.len == 1 &&
+               sp_run.ports[0].host_port == 18080 && sp_run.limits.memory_bytes == 134217728 &&
+               sp_run.limits.cpus_milli == 1500 && sp_run.limits.pids_limit == 64 &&
+               sp_run.log_max_bytes == 5242880 && sp_run.dns.len == 1 && sp_run.labels.len == 1
+    if !st_ok(ok_crun, "container.xun declarative parser") { << false }
+
+    enc_sp := core.encode_container_spec_xun(&sp_run)
+    fb_id := "test-id-1"
+    rt_sp := core.parse_container_spec_xun(&enc_sp, &fb_id) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    ok_rt := rt_sp.name == "web-cfg" && rt_sp.restart_policy == "unless-stopped" &&
+             rt_sp.log_max_bytes == 5242880 && rt_sp.dns.len == 1 && rt_sp.labels.len == 1
+    if !st_ok(ok_rt, "container config.xun encode/parse roundtrip") { << false }
+
+    ex_c := "examples/container.xun"
+    ex_c_raw := core.try_read_str(&ex_c)
+    if ex_c_raw.len > 0 {
+        ex_dir := "examples"
+        ex_sp := core.parse_container_run_file(&ex_c_raw, &ex_dir) >>> (e) {
+            eprintln("examples/container.xun: " + e.msg())
+            << false
+        }
+        if !st_ok(ex_sp.name == "xubox-nginx" && ex_sp.ports.len == 1, "examples/container.xun valid") { << false }
+    }
+    ex_cp := "examples/compose.xun"
+    ex_cp_raw := core.try_read_str(&ex_cp)
+    if ex_cp_raw.len > 0 {
+        ex_proj := core.parse_compose_file(&ex_cp_raw, "examples", true) >>> (e) {
+            eprintln("examples/compose.xun: " + e.msg())
+            << false
+        }
+        if !st_ok(ex_proj.services.len == 2, "examples/compose.xun valid") { << false }
+    }
+    ex_bf := "examples/Boxfile.xun"
+    ex_bf_raw := core.try_read_str(&ex_bf)
+    if ex_bf_raw.len > 0 {
+        ex_bst := core.parse_boxfile_xun(&ex_bf_raw) >>> (e) {
+            eprintln("examples/Boxfile.xun: " + e.msg())
+            << false
+        }
+        if !st_ok(ex_bst.len == 1 && ex_bst[0].base_image == "nginx:alpine-slim", "examples/Boxfile.xun valid") { << false }
+    }
+    << true
+}
+
+fn make_test_layer_gz(files_k &[]string, files_v &[]string) string {
+    $w := tar.new_writer()
+    for i in 0:files_k.len {
+        fk := files_k[i] + ""
+        fv := files_v[i] + ""
+        _ := w.write_file(&fk, &fv, 420) >>>
+    }
+    _ := w.close() >>>
+    tb := w.bytes()
+    << gzip.compress(&tb) >>>
+}
+
+fn test_store_whiteout_save_load(tmp_root &string) bool {
+    _ := core.ensure_store_dirs(tmp_root) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    k1 := ["etc/keep.txt", "etc/drop.txt", "var/old.txt"]
+    v1 := ["hello", "bye", "stale"]
+    k2 := ["etc/.wh.drop.txt", "var/.wh..wh..opq", "var/new.txt"]
+    v2 := ["", "", "fresh"]
+    l1_gz := make_test_layer_gz(&k1, &v1) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    l2_gz := make_test_layer_gz(&k2, &v2) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    dest := *tmp_root + "/mat_test"
+    $whs := []string{}
+    _ := oci.unpack_oci_layer_tar(&l1_gz, &dest, true, $&whs) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    _ := oci.unpack_oci_layer_tar(&l2_gz, &dest, true, $&whs) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+
+    p_keep := dest + "/etc/keep.txt"
+    p_drop := dest + "/etc/drop.txt"
+    p_old := dest + "/var/old.txt"
+    p_new := dest + "/var/new.txt"
+    keep := core.try_read_str(&p_keep)
+    drop_s := core.try_read_str(&p_drop)
+    old_s := core.try_read_str(&p_old)
+    new_v := core.try_read_str(&p_new)
+    if !st_ok(keep == "hello" && drop_s.len == 0 && old_s.len == 0 && new_v == "fresh", "OCI layer whiteout (.wh.* & .wh..wh..opq)") { << false }
+
+    bad_path := "../../etc/passwd"
+    if !st_ok(!try_sanitize_path(&bad_path), "tar path traversal rejected") { << false }
+
+    empty_exp := ""
+    l1_dig := oci.store_put_blob(tmp_root, &l1_gz, &empty_exp) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    $cfg := core.empty_image_config()
+    cfg.diff_ids = ["sha256:" + sha256.sum256(l1_gz + "")]
+    cfg_raw := oci.encode_image_config_json(&cfg)
+    cfg_dig := oci.store_put_blob(tmp_root, &cfg_raw, &empty_exp) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    l_digs := [strings.clone(&l1_dig)]
+    l_szs := [l1_gz.len]
+    mf_raw := oci.encode_oci_manifest_json(&cfg_dig, cfg_raw.len, &l_digs, &l_szs)
+    mf_dig := oci.store_put_blob(tmp_root, &mf_raw, &empty_exp) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+
+    $im := core.empty_local_image()
+    im.id = core.short_id(&cfg_dig)
+    im.repo_tag = "demo:v1"
+    im.digest = mf_dig
+    im.config_digest = cfg_dig
+    im.size = l1_gz.len
+    im.layers = [strings.clone(&l1_dig)]
+    im.chain_ids = [strings.clone(&l1_dig)]
+    im.config = cfg
+    _ := oci.upsert_local_image(tmp_root, &im) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+
+    tar_p := *tmp_root + "/demo_saved.tar"
+    _ := oci.image_save_tar(tmp_root, &im.repo_tag, &tar_p) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    _ := oci.remove_local_image(tmp_root, &im.repo_tag) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    loaded_tag := oci.image_load_tar(tmp_root, &tar_p) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(loaded_tag == "demo:v1", "OCI image save/load tar roundtrip") { << false }
+
+    _ := oci.xubox_sign_image(tmp_root, &loaded_tag) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(try_verify_sig(tmp_root, &loaded_tag), "Hybrid PQ signature (Ed25519 + ML-DSA-65) verify") { << false }
+
+    loaded_im := oci.find_local_image(tmp_root, &loaded_tag) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    cp := oci.blob_path(tmp_root, &loaded_im.config_digest)
+    orig_c := core.try_read_str(&cp)
+    bad_c := orig_c + " "
+    _ := core.try_write_str(&cp, &bad_c)
+    tampered_ok := try_verify_sig(tmp_root, &loaded_tag)
+    _ := core.try_write_str(&cp, &orig_c)
+    if !st_ok(!tampered_ok, "Hybrid PQ verify rejects tampered blob on disk") { << false }
+    << true
+}
+
+fn mock_registry_server(lfd int, layer_dig string, layer_bytes string, cfg_dig string, cfg_bytes string, mf_bytes string, idx_bytes string, stop_ch chan int) {
+    while true {
+        $done := false
+        select {
+            _ := <- stop_ch { done = true }
+            else { }
+        }
+        if done { <- }
+        cfd := core.try_net_accept(lfd)
+        $done2 := false
+        select {
+            _ := <- stop_ch { done2 = true }
+            else { }
+        }
+        if done2 {
+            if cfd >= 0 { core.try_net_close(cfd) }
+            <-
+        }
+        if cfd < 0 {
+            time.sleep(10 * 1000000)
+            ->
+        }
+        $req := http.new_request()
+        rc := req.read_timeout(cfd, 5 * 1000000000) >>> (e) {
+            _ := e.msg()
+            core.try_net_close(cfd)
+            ->
+        }
+        if rc < 0 {
+            core.try_net_close(cfd)
+            ->
+        }
+        p := req.path()
+        m := strings.to_upper(&req.method())
+        auth := req.header("Authorization")
+        if strings.has_prefix(&p, "/token") {
+            tb := "{\"token\":\"mocktok123\"}"
+            _ := core.try_http_write(cfd, 200, "application/json", &tb)
+        } else if strings.has_prefix(&p, "/v2/test/app/manifests/") && m == "GET" {
+            if auth != "Bearer mocktok123" {
+                hdr := "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"http://" + req.host() + "/token\",service=\"mock\",scope=\"repo:test/app:pull\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                _ := core.try_net_write(cfd, &hdr)
+            } else if strings.has_suffix(&p, "v1") {
+                _ := core.try_http_write(cfd, 200, "application/vnd.oci.image.index.v1+json", &idx_bytes)
+            } else {
+                _ := core.try_http_write(cfd, 200, "application/vnd.oci.image.manifest.v1+json", &mf_bytes)
+            }
+        } else if p == "/v2/test/app/blobs/" + cfg_dig {
+            _ := core.try_http_write(cfd, 200, "application/octet-stream", &cfg_bytes)
+        } else if p == "/v2/test/app/blobs/" + layer_dig {
+            _ := core.try_http_write(cfd, 200, "application/octet-stream", &layer_bytes)
+        } else if m == "HEAD" {
+            empty := ""
+            _ := core.try_http_write(cfd, 404, "text/plain", &empty)
+        } else if p == "/v2/test/app/blobs/uploads/" && m == "POST" {
+            hdr := "HTTP/1.1 202 Accepted\r\nLocation: /v2/test/app/blobs/uploads/u1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            _ := core.try_net_write(cfd, &hdr)
+        } else if strings.has_prefix(&p, "/v2/test/app/blobs/uploads/u1") && m == "PUT" {
+            empty := ""
+            _ := core.try_http_write(cfd, 201, "text/plain", &empty)
+        } else if strings.has_prefix(&p, "/v2/test/app/manifests/") && m == "PUT" {
+            empty := ""
+            _ := core.try_http_write(cfd, 201, "text/plain", &empty)
+        } else {
+            empty := ""
+            _ := core.try_http_write(cfd, 404, "text/plain", &empty)
+        }
+        core.try_net_close(cfd)
+    }
+}
+
+fn test_mock_oci_registry(tmp_root &string) bool {
+    ks := ["hello.txt"]
+    vs := ["from-registry"]
+    l_gz := make_test_layer_gz(&ks, &vs) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    l_dig := "sha256:" + sha256.sum256(l_gz + "")
+    $cfg := core.empty_image_config()
+    cfg.arch = "arm64"
+    cfg.os_name = "linux"
+    cfg_raw := oci.encode_image_config_json(&cfg)
+    cfg_dig := "sha256:" + sha256.sum256(cfg_raw + "")
+    l_digs := [strings.clone(&l_dig)]
+    l_szs := [l_gz.len]
+    mf_raw := oci.encode_oci_manifest_json(&cfg_dig, cfg_raw.len, &l_digs, &l_szs)
+    mf_dig := "sha256:" + sha256.sum256(mf_raw + "")
+    idx_raw := "{\"schemaVersion\":2,\"manifests\":[{\"digest\":" + json.quote(&mf_dig) + ",\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\"}}]}"
+
+    $lst := net.listen_on("tcp", "127.0.0.1:0") >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    addr := lst.addr()
+    lfd := lst.detach_fd()
+    stop_ch := chan int{cap: 1}
+    xu mock_registry_server(lfd, l_dig, l_gz, cfg_dig, cfg_raw, mf_raw, idx_raw, stop_ch)
+    time.sleep(50 * 1000000)
+
+    iref := "http://" + addr + "/test/app:v1"
+    arch := "arm64"
+    proxy := ""
+    im := oci.registry_pull(tmp_root, &iref, &arch, &proxy) >>> (e) {
+        eprintln("pull err: " + e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&addr)
+        core.try_net_close(lfd)
+        << false
+    }
+    $push_ok := false
+    if im.layers.len == 1 {
+        dg := oci.registry_push(tmp_root, &im.repo_tag, &proxy) >>> (e) {
+            eprintln("push err: " + e.msg())
+            stop_ch <- 1
+            core.wake_tcp_listener(&addr)
+            core.try_net_close(lfd)
+            << false
+        }
+        push_ok = dg.len > 0
+    }
+    stop_ch <- 1
+    core.wake_tcp_listener(&addr)
+    core.try_net_close(lfd)
+    << st_ok(im.layers.len == 1 && push_ok, "Mock OCI Registry v2 (Bearer auth + Index + concurrent pull + push)")
+}
+
+fn daemon_bg_helper(root string, listen string, ready_ch chan string, stop_ch chan int) {
+    _ := daemon.serve_daemon(root, listen, "", "", ready_ch, stop_ch) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn test_cpio_and_daemon(tmp_root &string) bool {
+    init_sh := daemon.microvm_init_script()
+    fake_bin := "ELF_FAKE_BINARY_PAYLOAD"
+    gz := daemon.build_xubox_cpio_gz(&init_sh, &fake_bin) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    raw := gzip.decompress(&gz) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    cpio_ok := strings.has_prefix(&raw, "070701") && strings.contains(&raw, "sbin/xubox") && strings.contains(&raw, "TRAILER!!!") && (raw.len % 512 == 0)
+    if !st_ok(cpio_ok, "Pure-Xu 070701 newc cpio.gz initrd overlay") { << false }
+
+    ready_ch := chan string{cap: 1}
+    stop_ch := chan int{cap: 1}
+    xu daemon_bg_helper(*tmp_root + "/daemon", "127.0.0.1:0", ready_ch, stop_ch)
+    bound := <- ready_ch
+    $c := http.new_client()
+    r1 := c.get("http://" + bound + "/_ping") >>> (e) {
+        eprintln(e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&bound)
+        << false
+    }
+    r2 := c.get("http://" + bound + "/v1.45/version") >>> (e) {
+        eprintln(e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&bound)
+        << false
+    }
+    r3 := c.get("http://" + bound + "/containers/json") >>> (e) {
+        eprintln(e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&bound)
+        << false
+    }
+    stop_ch <- 1
+    core.wake_tcp_listener(&bound)
+    rest_ok := r1.status_code() == 200 && r1.body() == "OK" && r2.status_code() == 200 && strings.contains(&r2.body(), core.XUBOX_VERSION) && r3.status_code() == 200
+    << st_ok(rest_ok, "xubox serve Docker-compatible REST API")
+}
+
+fn dump_preview_ui_pngs(m $&desktop.DesktopUI, s $&widgets.Screen, dump_dir &string) bool {
+    _ := core.try_mkdir_all(dump_dir)
+    desktop.populate_demo_desktop_snapshot(m, s)
+    $cjk := desktop.new_headless_cjk_renderer()
+    if const @target_os == "macos" {
+        if !st_ok(cjk.has_cjk, "Headless CJK system font loaded") {
+            << false
+        }
+    }
+
+    tabs := [desktop.UI_TAB_CONTAINERS, desktop.UI_TAB_IMAGES, desktop.UI_TAB_NET_COMPOSE, desktop.UI_TAB_CLUSTER, desktop.UI_TAB_MACHINE]
+    names := ["tab0_containers.png", "tab1_images.png", "tab2_net_compose.png", "tab4_cluster.png", "tab3_settings.png"]
+    for i in 0:tabs.len {
+        _ := desktop.switch_desktop_tab(m, s, tabs[i])
+        _ := desktop.layout_desktop_ui(m, s) >>> (e) {
+            eprintln("dump layout err: " + e.msg())
+            << false
+        }
+        png := desktop.export_screen_png_cjk(s, $&cjk) >>> (e) {
+            eprintln("dump png err: " + e.msg())
+            << false
+        }
+        out_p := core.path_join2(dump_dir, &names[i])
+        _ := os.write(out_p, png) >>> (e) {
+            eprintln("dump write err: " + e.msg())
+            << false
+        }
+    }
+    << true
+}
+
+fn test_hostless_desktop_ui(tmp_root &string, dump_ui_dir &string) bool {
+    cfg := core.default_engine_config(*tmp_root + "/ui_root")
+    $screen := widgets.hostless_screen(1280.0, 840.0) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    id := ui.CanvasEvent{window_id: 1, canvas_id: 1, generation: 1}
+    cfg_root_s := cfg.root_dir + ""
+    $m := desktop.create_desktop_ui($&screen, cfg_root_s + "", cfg, &id, true) >>> (e) {
+        screen.dispose()
+        eprintln(e.msg())
+        << false
+    }
+    _ := desktop.layout_desktop_ui($&m, $&screen) >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    _ := desktop.sync_snapshot_to_ui($&m, $&screen)
+    nodes0 := screen.xacp_tree(false, 256) >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    if !st_ok(nodes0.len >= 12 && screen.is_visible(m.grp_ctrs), "Hostless Desktop UI tab 0 (Containers)") {
+        screen.dispose()
+        << false
+    }
+
+    _ := desktop.switch_desktop_tab($&m, $&screen, desktop.UI_TAB_IMAGES)
+    _ := desktop.layout_desktop_ui($&m, $&screen) >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    if !st_ok(screen.is_visible(m.grp_imgs), "Hostless Desktop UI tab 1 (Images)") {
+        screen.dispose()
+        << false
+    }
+
+    _ := desktop.switch_desktop_tab($&m, $&screen, desktop.UI_TAB_NET_COMPOSE)
+    _ := desktop.layout_desktop_ui($&m, $&screen) >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    if !st_ok(screen.is_visible(m.grp_net), "Hostless Desktop UI tab 2 (Networks/Compose)") {
+        screen.dispose()
+        << false
+    }
+
+    _ := desktop.switch_desktop_tab($&m, $&screen, desktop.UI_TAB_MACHINE)
+    _ := desktop.layout_desktop_ui($&m, $&screen) >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    _ := screen.set_value(m.fld_cfg_cpus, "4") >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    _ := screen.set_value(m.fld_cfg_mirror, "https://m1.example.com, https://m2.example.com") >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    _ := screen.set_value(m.fld_cfg_hip, "127.0.0.1") >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    _ := screen.set_value(m.fld_cfg_cmem, "256MiB") >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    _ := screen.set_value(m.fld_cfg_ccpus, "1.5") >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    _ := screen.set_value(m.fld_cfg_clog, "20MiB") >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    _ := screen.set_value(m.fld_cfg_dns, "223.5.5.5, 1.1.1.1") >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    _ := desktop.save_desktop_settings($&m, $&screen) >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
+    $reloaded := core.load_engine_config(cfg_root_s + "")
+    if !st_ok(reloaded.vm_cpus == 4, "Hostless Desktop UI tab 3 config persist") {
+        screen.dispose()
+        << false
+    }
+    ok_rm := reloaded.registry_mirrors.len == 2 && reloaded.registry_mirrors[0] == "https://m1.example.com" && reloaded.registry_mirrors[1] == "https://m2.example.com"
+    ok_ctrs := reloaded.default_host_ip == "127.0.0.1" &&
+               reloaded.default_memory_bytes == 268435456 &&
+               reloaded.default_cpus_milli == 1500 &&
+               reloaded.log_max_bytes == 20971520 &&
+               reloaded.container_dns.len == 2 && reloaded.container_dns[0] == "223.5.5.5"
+    reloaded.registry_mirrors = []string{}
+    reloaded.registry_mirror = ""
+    _ := core.try_save_engine_config(&cfg_root_s, &reloaded)
+    cleared := core.load_engine_config(cfg_root_s + "")
+    ok_cfg_clr := cleared.registry_mirrors.len == 0 && cleared.alpine_mirrors.len >= 1
+    if !st_ok(ok_rm && ok_ctrs && ok_cfg_clr, "config.xun mirrors & containers defaults persistence") {
+        screen.dispose()
+        << false
+    }
+
+    mut1 := desktop.sync_snapshot_to_ui($&m, $&screen)
+    if !st_ok(mut1 == 0, "Hostless Desktop UI zero idle mutations") {
+        screen.dispose()
+        << false
+    }
+
+    // Multi-language live hot-switch & config persistence checks
+    raw_en := "en"
+    raw_tw := "zh_HK"
+    raw_ja := "ja-JP"
+    raw_cn := "zh-Hans"
+    raw_unk := "klingon"
+    ok_norm := core.normalize_lang_setting(&raw_en) == "en-US" &&
+               core.normalize_lang_setting(&raw_tw) == "zh-TW" &&
+               core.normalize_lang_setting(&raw_ja) == "ja-JP" &&
+               core.normalize_lang_setting(&raw_cn) == "zh-CN" &&
+               core.normalize_lang_setting(&raw_unk) == "auto"
+    if !st_ok(ok_norm, "i18n language normalization") {
+        screen.dispose()
+        << false
+    }
+    lc_en := "en-US"
+    lc_ja := "ja-JP"
+    lc_tw := "zh-TW"
+    lc_cn := "zh-CN"
+    m.snap.running = true
+    desktop.apply_desktop_language($&m, $&screen, &lc_en, true)
+    ok_en := m.badge_eng_txt == "Online"
+    reloaded_en := core.load_engine_config(cfg_root_s + "")
+    ok_en_persist := reloaded_en.language == "en-US"
+    desktop.apply_desktop_language($&m, $&screen, &lc_ja, false)
+    ok_ja := m.badge_eng_txt == "稼働中"
+    desktop.apply_desktop_language($&m, $&screen, &lc_tw, false)
+    ok_tw := m.badge_eng_txt == "引擎在線"
+    desktop.apply_desktop_language($&m, $&screen, &lc_cn, true)
+    ok_cn := m.badge_eng_txt == "引擎在线"
+    if !st_ok(ok_en && ok_en_persist && ok_ja && ok_tw && ok_cn, "Desktop UI live i18n hot-switch & persistence (en/ja/zh-TW/zh-CN)") {
+        screen.dispose()
+        << false
+    }
+
+    $dump_ok := true
+    if dump_ui_dir.len > 0 {
+        dr := dump_preview_ui_pngs($&m, $&screen, dump_ui_dir) >>> (e) {
+            eprintln("dump preview err: " + e.msg())
+            << false
+        }
+        dump_ok = st_ok(dr, "Hostless Desktop UI PNG export (5 tabs)")
+    }
+    screen.dispose()
+    << dump_ok
+}
+
+fn mock_echo_backend(lfd int, label string, stop_ch chan int) {
+    while true {
+        $done := false
+        select { _ := <- stop_ch { done = true } else { } }
+        if done { <- }
+        cfd := core.try_net_accept(lfd)
+        $done2 := false
+        select { _ := <- stop_ch { done2 = true } else { } }
+        if done2 {
+            if cfd >= 0 { core.try_net_close(cfd) }
+            <-
+        }
+        if cfd < 0 {
+            time.sleep(10 * 1000000)
+            ->
+        }
+        _ := core.try_net_read(cfd, 1024)
+        body := label + ""
+        _ := core.try_http_write(cfd, 200, "text/plain", &body)
+        core.try_net_close(cfd)
+    }
+    core.try_net_close(lfd)
+}
+
+fn try_reg_worker(root &string, tok &string, w &cluster.ClusterNode) bool {
+    _ := cluster.register_or_heartbeat_worker(root, tok, w) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn test_cluster_orchestrator(tmp_root &string) bool {
+    cl_root := *tmp_root + "/cluster_test"
+    _ := core.ensure_store_dirs(&cl_root) >>> (e) { eprintln(e.msg())
+        << false
+    }
+
+    // 1. Parse real examples/cluster.xun & verify Config hash invalidation
+    ex_p := "examples/cluster.xun"
+    $ex_raw := core.try_read_str(&ex_p)
+    if ex_raw.len == 0 {
+        ex_raw = "namespace: default\nconfigs:\n  web-conf:\n    msg: hello\ndeployments:\n  web:\n    image: nginx:alpine-slim\n    replicas: !i 3\n    labels:\n      app: web\n    config_mounts:\n      - config: web-conf\n        key: msg\n        target: /etc/msg\nservices:\n  web-svc:\n    selector:\n      app: web\n    port: !i 18090\n    target_port: !i 8080\n"
+    }
+    bdir := "examples"
+    $mf := cluster.parse_cluster_manifest(&ex_raw, &bdir) >>> (e) {
+        eprintln("cluster.xun parse err: " + e.msg())
+        << false
+    }
+    ok_mf := mf.deployments.len == 1 && mf.deployments[0].replicas == 3 && mf.services.len == 1 && mf.configs.len >= 1
+    if !st_ok(ok_mf, "Pure-Xu cluster.xun manifest parser") { << false }
+
+    h1 := cluster.compute_deployment_effective_hash(&mf.deployments[0], &mf.configs)
+    mf.configs[0].data[0].val = mf.configs[0].data[0].val + "-changed"
+    h2 := cluster.compute_deployment_effective_hash(&mf.deployments[0], &mf.configs)
+    if !st_ok(h1.len == 16 && h1 != h2, "Cluster Deployment hash updates on Config change") { << false }
+
+    // 2. Multi-node anti-affinity & node_selector scheduler
+    now_s := time.now_time().sec
+    nodes := [
+        cluster.ClusterNode{id: "n1", name: "leader-1", role: "leader", api_url: "", arch: "arm64", cpus: 2, memory_mb: 2048, running_pods: 0, status: cluster.NODE_READY, last_heartbeat_sec: now_s, labels: [core.KeyVal{key: "tier", val: "edge"}]},
+        cluster.ClusterNode{id: "n2", name: "worker-1", role: "worker", api_url: "http://10.0.0.2:23750", arch: "amd64", cpus: 2, memory_mb: 2048, running_pods: 0, status: cluster.NODE_READY, last_heartbeat_sec: now_s, labels: [core.KeyVal{key: "tier", val: "edge"}]}
+    ]
+    $reps := []cluster.ReplicaInfo{}
+    sel1 := cluster.select_node_for_replica(&nodes, &mf.deployments[0], &reps, 0)
+    reps.push(cluster.ReplicaInfo{pod_name: "p0", namespace: "default", deployment: "web", ordinal: 0, container_id: "", node_id: sel1.id + "", node_name: sel1.name + "", node_addr: "", pod_ip: "", pod_port: 8080, template_hash: h1 + "", status: core.CTR_RUNNING, ready: true, fail_count: 0, restarts: 0, last_probe: "ok"})
+    sel2 := cluster.select_node_for_replica(&nodes, &mf.deployments[0], &reps, 1)
+    if !st_ok(sel1.id != sel2.id, "Cluster scheduler anti-affinity spreads replicas across nodes") { << false }
+
+    // 3. Leader init + token-authenticated worker registration
+    lst_st := cluster.init_leader_cluster(&cl_root, "test-cl", "http://127.0.0.1:23750") >>> (e) { eprintln(e.msg())
+        << false
+    }
+    bad_tok := "wrong-token"
+    w_node := cluster.ClusterNode{id: "w1", name: "worker-1", role: "worker", api_url: "http://10.0.0.9:23750", arch: "amd64", cpus: 4, memory_mb: 4096, running_pods: 0, status: cluster.NODE_READY, last_heartbeat_sec: now_s, labels: []core.KeyVal{}}
+    bad_ok := !try_reg_worker(&cl_root, &bad_tok, &w_node)
+    good_ok := try_reg_worker(&cl_root, &lst_st.join_token, &w_node)
+    if !st_ok(bad_ok && good_ok, "Cluster token auth (reject invalid, accept valid worker)") { << false }
+
+    // 4. Pure-Xu L4 Round-Robin Service Load Balancer
+    $b1 := net.listen_on("tcp", "127.0.0.1:0") >>> (e) { eprintln(e.msg())
+        << false
+    }
+    a1 := b1.addr()
+    fd1 := b1.detach_fd()
+    $b2 := net.listen_on("tcp", "127.0.0.1:0") >>> (e) { eprintln(e.msg())
+        << false
+    }
+    a2 := b2.addr()
+    fd2 := b2.detach_fd()
+    stop_b := chan int{cap: 2}
+    xu mock_echo_backend(fd1, "backend-A", stop_b)
+    xu mock_echo_backend(fd2, "backend-B", stop_b)
+    upd_ch := chan string{cap: 4}
+    quit_lb := chan int{cap: 1}
+    lb_addr := cluster.start_single_service_lb("127.0.0.1:0", [a1 + "", a2 + ""], upd_ch, quit_lb)
+    time.sleep(40 * 1000000)
+    $c := http.new_client()
+    r1 := c.get("http://" + lb_addr + "/") >>> (e) { eprintln(e.msg())
+        << false
+    }
+    r2 := c.get("http://" + lb_addr + "/") >>> (e) { eprintln(e.msg())
+        << false
+    }
+    r3 := c.get("http://" + lb_addr + "/") >>> (e) { eprintln(e.msg())
+        << false
+    }
+    select { quit_lb <- 1 { } else { } }
+    core.wake_tcp_listener(&lb_addr)
+    select { stop_b <- 1 { } else { } }
+    select { stop_b <- 1 { } else { } }
+    core.wake_tcp_listener(&a1)
+    core.wake_tcp_listener(&a2)
+    lb_ok := (r1.body() != r2.body()) && (r1.body() == r3.body())
+    << st_ok(lb_ok, "Pure-Xu L4 Round-Robin Service LB (A -> B -> A)")
+}
+
+fn test_vmm_fdt_and_virtio() bool {
+    dtb := vmm.build_arm64_virt_dtb(536870912, vmm.VMM_RAM_BASE + vmm.VMM_INITRD_OFF, vmm.VMM_RAM_BASE + vmm.VMM_INITRD_OFF + 1024, "console=ttyS0")
+    dtb_ok := dtb.len > 256 && vmm.vmm_u32_be(&dtb, 0) == 0xd00dfeed && strings.contains(&dtb, "arm,gic-v3") && strings.contains(&dtb, "ns16550a") && strings.contains(&dtb, "virtio,mmio")
+    if !st_ok(dtb_ok, "Pure-Xu VMM FDT v17 builder (GICv3 + UART + VirtIO-MMIO)") { << false }
+
+    $blk := vmm.new_virtio_blk_dev(vmm.VMM_VIRTIO_BLK_IRQ, 4096)
+    _ := vmm.vio_mmio_write($&blk, 0x014, 1)
+    vio_ok := vmm.vio_mmio_read($&blk, 0x000, 4) == 0x74726976 && vmm.vio_mmio_read($&blk, 0x004, 4) == 2 && vmm.vio_mmio_read($&blk, 0x010, 4) == 1
+    if !st_ok(vio_ok, "Pure-Xu VirtIO-MMIO v2 transport & VIRTIO_F_VERSION_1") { << false }
+
+    gmac := [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+    gwmac := [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]
+    arp := vmm.vmm_build_arp_reply(&gmac, &gwmac, vmm.VMM_NET_GUEST_IP, vmm.VMM_NET_GW_IP)
+    empty := ""
+    tcp := vmm.vmm_build_tcp_pkt(&gmac, &gwmac, vmm.VMM_NET_GW_IP, vmm.VMM_NET_GUEST_IP, 40001, 23750, 100, 0, vmm.VMM_TCP_SYN, &empty)
+    net_ok := arp.len == 42 && vmm.vmm_u16_be(&arp, 12) == 0x0806 && vmm.vmm_u16_be(&arp, 20) == 2 && tcp.len == 58 && vmm.vmm_u16_be(&tcp, 12) == 0x0800
+    << st_ok(net_ok, "Pure-Xu user-mode ARP / IPv4 / TCP packet framing")
+}
+
+fn test_live_microvm() bool {
+    if const @target_os == "linux" {
+        println("SKIP: --with-vm is for macOS/Windows hosts")
+        << true
+    }
+    cfg_p := core.default_root_dir()
+    $cfg := core.load_engine_config(cfg_p)
+    cfg.api_port = 23759
+    cfg.vm_memory_mb = 512
+    cfg.vm_cpus = 1
+    println("[vm-test] initializing & starting Pure-Xu HVF micro-VMM...")
+    _ := daemon.machine_init(&cfg) >>> (e) {
+        eprintln("vm init fail: " + e.msg())
+        << false
+    }
+
+    // Download/cache real Alpine 3.20.9 minirootfs in pure Xu & serve via local OCI v2 registry on 0.0.0.0:0
+    $alpine_arch := "aarch64"
+    $oci_arch := "arm64"
+    if const @target_os == "windows" {
+        alpine_arch = "x86_64"
+        oci_arch = "amd64"
+    } else if const @target_arch == "x64" {
+        alpine_arch = "x86_64"
+        oci_arch = "amd64"
+    }
+    csub := "machine/cache"
+    cdir := core.path_join2(&cfg.root_dir, &csub)
+    _ := core.try_mkdir_all(&cdir)
+    rf_name := "alpine-minirootfs-3.20.9-" + alpine_arch + ".tar.gz"
+    rf_path := core.path_join2(&cdir, &rf_name)
+    rel_rf := alpine_arch + "/" + rf_name
+    _ := daemon.download_from_mirrors(&cfg, &rel_rf, &rf_path) >>> (e) {
+        eprintln("minirootfs download fail: " + e.msg())
+        << false
+    }
+    l_gz := os.read(rf_path) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    l_dig := "sha256:" + sha256.sum256(l_gz + "")
+    l_raw := gzip.decompress(&l_gz) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    $icfg := core.empty_image_config()
+    icfg.arch = oci_arch + ""
+    icfg.os_name = "linux"
+    icfg.env = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+    icfg.cmd = ["/bin/sh"]
+    icfg.diff_ids = ["sha256:" + sha256.sum256(l_raw + "")]
+    cfg_raw := oci.encode_image_config_json(&icfg)
+    cfg_dig := "sha256:" + sha256.sum256(cfg_raw + "")
+    l_digs := [strings.clone(&l_dig)]
+    l_szs := [l_gz.len]
+    mf_raw := oci.encode_oci_manifest_json(&cfg_dig, cfg_raw.len, &l_digs, &l_szs)
+    mf_dig := "sha256:" + sha256.sum256(mf_raw + "")
+    idx_raw := "{\"schemaVersion\":2,\"manifests\":[{\"digest\":" + json.quote(&mf_dig) + ",\"platform\":{\"os\":\"linux\",\"architecture\":" + json.quote(&oci_arch) + "}}]}"
+
+    $lst := net.listen_on("tcp", "0.0.0.0:0") >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    bound_addr := lst.addr()
+    cl_pos := strings.last_index_byte(&bound_addr, 58)
+    reg_port := bound_addr[(cl_pos + 1):bound_addr.len]
+    lfd := lst.detach_fd()
+    reg_stop := chan int{cap: 1}
+    xu mock_registry_server(lfd, l_dig, l_gz, cfg_dig, cfg_raw, mf_raw, idx_raw, reg_stop)
+    wake_addr := "127.0.0.1:" + reg_port
+
+    ms := daemon.machine_start(&cfg) >>> (e) {
+        eprintln("vm start fail: " + e.msg())
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        << false
+    }
+    if !st_ok(ms.running, "Pure-Xu micro-VMM started (accel=" + ms.accel + ")") {
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        << false
+    }
+
+    img_pull_ref := "http://10.0.2.2:" + reg_port + "/test/app:v1"
+    img_norm := "10.0.2.2:" + reg_port + "/test/app:v1"
+    pull_body := "{\"image\":" + json.quote(&img_pull_ref) + "}"
+    pr := daemon.try_vm_post(&cfg, "/xubox/v1/pull", &pull_body)
+    if !st_ok(pr.status_code() == 200, "Pure-Xu VMM pulled real Alpine 3.20.9 via VirtIO-Net TCP NAT") {
+        eprintln("pull resp: HTTP " + strconv.itoa(pr.status_code()) + " " + pr.body())
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    sb := "{\"image\":" + json.quote(&img_norm) + "}"
+    sr := daemon.try_vm_post(&cfg, "/xubox/v1/sign", &sb)
+    vr := daemon.try_vm_post(&cfg, "/xubox/v1/verify", &sb)
+    if !st_ok(sr.status_code() == 200 && vr.status_code() == 200, "Pure-Xu VMM Ed25519+ML-DSA-65 sign & verify") {
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    run_body := "{\"image\":" + json.quote(&img_norm) + ",\"hostname\":\"xubox-demo\",\"auto_remove\":true,\"memory_bytes\":67108864,\"cmd\":[\"sh\",\"-c\",\"uname -s && hostname && cat /etc/alpine-release\"]}"
+    rr := daemon.try_vm_post(&cfg, "/xubox/v1/run", &run_body)
+    rb := rr.body()
+    ok_ctr := rr.status_code() == 200 && strings.contains(&rb, "Linux") && strings.contains(&rb, "xubox-demo") && strings.contains(&rb, "3.20")
+    if !st_ok(ok_ctr, "Pure-Xu VMM ran isolated Linux container (Linux / xubox-demo / 3.20)") {
+        eprintln("run response: " + rb)
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    home := os.home_dir()
+    bdir := home + "/.xubox_vm_build_test"
+    _ := core.try_mkdir_all(&bdir)
+    hf := bdir + "/hello.txt"
+    hv := "hello-from-xubox-boxfile\n"
+    _ := core.try_write_str(&hf, &hv)
+    bf_p := bdir + "/Boxfile.xun"
+    bf_v := "base: \"" + img_norm + "\"\nworkdir: /app\ncopy:\n  - src: ./hello.txt\n    dst: /app/hello.txt\ncmd:\n  - cat\n  - /app/hello.txt\n"
+    _ := core.try_write_str(&bf_p, &bf_v)
+    vm_bdir := daemon.translate_volume_for_vm(&bdir)
+    bb := "{\"context\":" + json.quote(&vm_bdir) + ",\"tag\":\"xubox-demo-img:v1\"}"
+    br := daemon.try_vm_post(&cfg, "/xubox/v1/build", &bb)
+    r2_body := "{\"image\":\"xubox-demo-img:v1\",\"auto_remove\":true}"
+    r2 := daemon.try_vm_post(&cfg, "/xubox/v1/run", &r2_body)
+    _ := core.try_remove_all(&bdir)
+    ok_bld := br.status_code() == 200 && r2.status_code() == 200 && strings.contains(&r2.body(), "hello-from-xubox-boxfile")
+    if !st_ok(ok_bld, "Pure-Xu VMM built Boxfile.xun over VirtIO-9P share & ran built image") {
+        eprintln("build resp: " + br.body() + " | run2 resp: " + r2.body())
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    // Outbound UDP DNS test via pure-Xu NAT (10.0.2.3:53)
+    dns_body := "{\"image\":" + json.quote(&img_norm) + ",\"auto_remove\":true,\"cmd\":[\"nslookup\",\"example.com\"]}"
+    dr := daemon.try_vm_post(&cfg, "/xubox/v1/run", &dns_body)
+    db := dr.body()
+    ok_dns := dr.status_code() == 200 && strings.contains(&db, "Address")
+    if !st_ok(ok_dns, "Pure-Xu VMM outbound UDP DNS NAT (10.0.2.3:53)") {
+        eprintln("dns resp: " + db)
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    reg_stop <- 1
+    core.wake_tcp_listener(&wake_addr)
+    core.try_net_close(lfd)
+    _ := daemon.try_machine_stop(&cfg)
+    << st_ok(!daemon.machine_ping(&cfg), "Pure-Xu micro-VMM stopped cleanly")
+}
+
+pub fn run_selftest(with_vm bool, dump_ui_dir string) int {
+    tmp_root := "/tmp/xubox_selftest_" + strconv.itoa(os.getpid())
+    _ := core.try_remove_all(&tmp_root)
+    _ := core.try_mkdir_all(&tmp_root)
+
+    $ok := true
+    if !test_parsers() { ok = false }
+    if !test_store_whiteout_save_load(&tmp_root) { ok = false }
+    if !test_mock_oci_registry(&tmp_root) { ok = false }
+    if !test_cpio_and_daemon(&tmp_root) { ok = false }
+    if !test_vmm_fdt_and_virtio() { ok = false }
+    if !test_cluster_orchestrator(&tmp_root) { ok = false }
+    if !test_hostless_desktop_ui(&tmp_root, &dump_ui_dir) { ok = false }
+
+    _ := core.try_remove_all(&tmp_root)
+
+    if with_vm {
+        if !test_live_microvm() { ok = false }
+    }
+    if !ok {
+        eprintln("SELFTEST FAILED")
+        << 1
+    }
+    println("ALL XUBOX SELFTESTS PASSED!")
+    << 0
+}

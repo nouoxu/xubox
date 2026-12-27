@@ -1,0 +1,339 @@
+@internal/daemon
+
+#errors
+#internal/core
+#net
+#net/http
+#os
+#os/exec
+#path/filepath
+#strconv
+#strings
+#time
+
+fn find_linux_guest_bin(arch &string) string {
+    self_p := os.args()[0] + ""
+    self_dir := filepath.dir(&self_p)
+    name := "xubox-linux-" + *arch
+    res_name := "../Resources/" + name
+    dist_name := "dist/" + name
+    cands := [
+        core.path_join2(&self_dir, &res_name),
+        core.path_join2(&self_dir, &name),
+        core.path_join2(&self_dir, &dist_name),
+        dist_name,
+        "/usr/local/share/xubox/" + name
+    ]
+    for i in 0:cands.len {
+        st := os.stat_ex(cands[i] + "") >>> (e) { _ := e.msg()
+        -> }
+        if !st.is_dir && st.size > 10000 {
+            << cands[i] + ""
+        }
+    }
+    << ""
+}
+
+fn download_file_to(url_s &string, dst &string, proxy &string) int {
+    st := core.try_stat_ex(dst)
+    if !st.is_dir && st.size > 100000 {
+        << st.size
+    }
+    $c := http.new_client()
+    c.set_timeout(30 * 1000000000)
+    c.set_disable_compression(true)
+    if proxy.len > 0 { c.set_proxy(proxy + "") }
+    resp := c.get(url_s + "") >>>
+    if resp.status_code() != 200 {
+        >> errors.new("download failed (" + *url_s + "): HTTP " + strconv.itoa(resp.status_code()))
+    }
+    body := resp.body()
+    body_len := body.len
+    tmp := *dst + ".part"
+    _ := os.write(strings.clone(&tmp), body) >>>
+    _ := os.rename(tmp, *dst + "") >>>
+    << body_len
+}
+
+fn try_download_file_to(url_s &string, dst &string, proxy &string, err_out $&string) int {
+    << download_file_to(url_s, dst, proxy) >>> (e) {
+        *err_out = e.msg()
+        << 0
+    }
+}
+
+pub fn download_from_mirrors(cfg &core.EngineConfig, rel_path &string, dst &string) int {
+    st := core.try_stat_ex(dst)
+    if !st.is_dir && st.size > 100000 {
+        << st.size
+    }
+    $mirrors := core.clone_strings(&cfg.alpine_mirrors)
+    if mirrors.len == 0 {
+        mirrors = ["https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/"]
+    }
+    $last_err := "no mirror reachable"
+    for i in 0:mirrors.len {
+        base := core.normalize_mirror_url(&mirrors[i], true)
+        u := base + *rel_path
+        $one_err := ""
+        sz := try_download_file_to(&u, dst, &cfg.proxy, $&one_err)
+        if one_err.len == 0 && sz > 100000 {
+            << sz
+        }
+        if one_err.len > 0 {
+            last_err = one_err
+        }
+    }
+    >> errors.new("failed downloading " + *rel_path + ": " + last_err)
+}
+
+pub fn machine_api_url(cfg &core.EngineConfig) string {
+    << "http://127.0.0.1:" + strconv.itoa(cfg.api_port)
+}
+
+pub fn vm_http_get(cfg &core.EngineConfig, path string) http.Response {
+    $c := http.new_client()
+    c.set_timeout(120 * 1000000000)
+    c.set_dial_timeout(3 * 1000000000)
+    << c.get(machine_api_url(cfg) + path) >>>
+}
+
+pub fn vm_http_post_json(cfg &core.EngineConfig, path string, body &string) http.Response {
+    $c := http.new_client()
+    c.set_timeout(300 * 1000000000)
+    c.set_dial_timeout(3 * 1000000000)
+    << c.do_extra("POST", machine_api_url(cfg) + path, "Content-Type: application/json\r\n", body) >>>
+}
+
+pub fn vm_http_delete(cfg &core.EngineConfig, path string) http.Response {
+    $c := http.new_client()
+    c.set_timeout(30 * 1000000000)
+    empty := ""
+    << c.do_extra("DELETE", machine_api_url(cfg) + path, "", &empty) >>>
+}
+
+pub fn machine_ping(cfg &core.EngineConfig) bool {
+    resp := try_vm_get(cfg, "/_ping")
+    << resp.status_code() == 200 && strings.contains(&resp.body(), "OK")
+}
+
+pub fn machine_status(cfg &core.EngineConfig) core.MachineStatus {
+    $ms := core.empty_machine_status()
+    ms.api_port = cfg.api_port
+    ms.api_url = machine_api_url(cfg)
+    ms.cpus = cfg.vm_cpus
+    ms.memory_mb = cfg.vm_memory_mb
+    initrd_sub := "machine/xubox-initrd.img"
+    ir_p := core.path_join2(&cfg.root_dir, &initrd_sub)
+    ir_st := core.try_stat_ex(&ir_p)
+    ms.initrd_ready = !ir_st.is_dir && ir_st.size > 1000000
+    pid_sub := "machine/vm.pid"
+    pid_p := core.path_join2(&cfg.root_dir, &pid_sub)
+    pid_raw := core.try_read_str(&pid_p)
+    ms.pid = core.try_atoi(&pid_raw, 0)
+    if machine_ping(cfg) {
+        ms.running = true
+        ms.version = core.XUBOX_VERSION
+    }
+    << ms
+}
+
+pub fn machine_init(cfg &core.EngineConfig) int {
+    if const @target_os == "linux" {
+        << 0
+    }
+    core.ensure_store_dirs(&cfg.root_dir) >>>
+    $guest_arch := "arm64"
+    $alpine_arch := "aarch64"
+    if const @target_os == "windows" {
+        guest_arch = "x64"
+        alpine_arch = "x86_64"
+    } else if const @target_arch == "x64" {
+        guest_arch = "x64"
+        alpine_arch = "x86_64"
+    }
+    guest_bin := find_linux_guest_bin(&guest_arch)
+    if guest_bin.len == 0 {
+        >> errors.new("missing Linux guest binary xubox-linux-" + guest_arch + " (run 'make linux')")
+    }
+    cache_sub := "machine/cache"
+    cdir := core.path_join2(&cfg.root_dir, &cache_sub)
+    os.mkdir_all(strings.clone(&cdir)) >>>
+    vml_name := "vmlinuz-virt-" + alpine_arch
+    ini_name := "initramfs-virt-" + alpine_arch
+    mdl_name := "modloop-virt-" + alpine_arch
+    vml := core.path_join2(&cdir, &vml_name)
+    ini := core.path_join2(&cdir, &ini_name)
+    mdl := core.path_join2(&cdir, &mdl_name)
+
+    println("[xubox machine] checking Alpine 3.20 virt kernel & modloop (" + alpine_arch + ")...")
+    rel_vml := alpine_arch + "/netboot/vmlinuz-virt"
+    rel_ini := alpine_arch + "/netboot/initramfs-virt"
+    rel_mdl := alpine_arch + "/netboot/modloop-virt"
+    _ := download_from_mirrors(cfg, &rel_vml, &vml) >>>
+    _ := download_from_mirrors(cfg, &rel_ini, &ini) >>>
+    _ := download_from_mirrors(cfg, &rel_mdl, &mdl) >>>
+
+    println("[xubox machine] building pure-Xu 070701 cpio.gz initrd overlay...")
+    base_initrd := os.read(ini) >>>
+    guest_bytes := os.read(guest_bin) >>>
+    init_sh := microvm_init_script()
+    overlay_gz := build_xubox_cpio_gz(&init_sh, &guest_bytes) >>>
+    combined := base_initrd + overlay_gz
+    combined_len := combined.len
+    out_sub := "machine/xubox-initrd.img"
+    out_p := core.path_join2(&cfg.root_dir, &out_sub)
+    _ := os.write(strings.clone(&out_p), combined) >>>
+    println("[xubox machine] ready: " + out_p + " (" + core.format_bytes_human(combined_len) + ")")
+    << 0
+}
+
+pub fn machine_start(cfg &core.EngineConfig) core.MachineStatus {
+    if machine_ping(cfg) {
+        << machine_status(cfg)
+    }
+    initrd_sub := "machine/xubox-initrd.img"
+    initrd_p := core.path_join2(&cfg.root_dir, &initrd_sub)
+    ir_st := core.try_stat_ex(&initrd_p)
+    if ir_st.size < 1000000 {
+        _ := machine_init(cfg) >>>
+    }
+
+    lsub := "machine/vm.log"
+    psub := "machine/vm.pid"
+    log_p := core.path_join2(&cfg.root_dir, &lsub)
+    pid_p := core.path_join2(&cfg.root_dir, &psub)
+    _ := core.try_remove(&pid_p)
+    _ := core.try_remove(&log_p)
+
+    // Launch xubox's own built-in pure-Xu hardware-accelerated micro-VMM (__vmm)
+    self_bin := os.args()[0] + ""
+    $cmd := exec.command(
+        self_bin,
+        "__vmm",
+        "--root", cfg.root_dir + "",
+        "--api-port", strconv.itoa(cfg.api_port),
+        "--cpus", strconv.itoa(cfg.vm_cpus),
+        "--mem", strconv.itoa(cfg.vm_memory_mb)
+    )
+    _ := cmd.start() >>> (e) {
+        >> errors.new("failed to spawn built-in pure-Xu VMM (__vmm): " + e.msg())
+    }
+
+    $accel_name := "hvf"
+    if const @target_os == "windows" { accel_name = "whpx" }
+    else if const @target_os == "linux" { accel_name = "kvm" }
+
+    // Poll until VM daemon responds /_ping -> OK
+    for _ in 0:120 {
+        if machine_ping(cfg) {
+            sync_config_to_vm(cfg)
+            import_host_containers_to_vm(cfg)
+            $ms := machine_status(cfg)
+            ms.accel = accel_name
+            << ms
+        }
+        time.sleep(250 * 1000000)
+    }
+    tail_log := core.try_read_str(&log_p)
+    >> errors.new("pure-Xu micro-VMM booted but API did not respond in time:\n" + tail_log)
+}
+
+pub fn machine_stop(cfg &core.EngineConfig) int {
+    pid_sub := "machine/vm.pid"
+    pid_p := core.path_join2(&cfg.root_dir, &pid_sub)
+    pid_raw := core.try_read_str(&pid_p)
+    pid := core.try_atoi(&strings.trim_space(&pid_raw), 0)
+    if pid > 0 {
+        _ := core.try_kill_pid(pid, 15)
+        for _ in 0:20 {
+            if !machine_ping(cfg) { <- }
+            time.sleep(100 * 1000000)
+        }
+        if machine_ping(cfg) {
+            _ := core.try_kill_pid(pid, 9)
+        }
+    }
+    _ := core.try_remove(&pid_p)
+    cleanup_all_port_proxies(&cfg.root_dir)
+    mark_host_containers_stopped(&cfg.root_dir)
+    << 0
+}
+
+// Host-side HTTP 101 TCP tunnel proxy (used by `xubox __proxy` for `-p host:ctr` on macOS/Windows)
+fn proxy_tunnel_client(client_fd int, api_host string, api_port int, target_ip_port string) {
+    vm_addr := api_host + ":" + strconv.itoa(api_port)
+    vm_fd := core.try_net_dial_ns(&vm_addr, 5 * 1000000000)
+    if vm_fd < 0 {
+        core.try_net_close(client_fd)
+        <<
+    }
+    req_txt := "GET /xubox/v1/tunnel?target=" + target_ip_port + " HTTP/1.1\r\n" +
+               "Host: " + api_host + "\r\n" +
+               "Upgrade: tcp-tunnel\r\nConnection: Upgrade\r\n\r\n"
+    _ := core.try_net_write(vm_fd, &req_txt)
+    hdr := core.try_net_read(vm_fd, 4096)
+    if !strings.contains(&hdr, "101") {
+        core.try_net_close(vm_fd)
+        core.try_net_close(client_fd)
+        <<
+    }
+    eoh := strings.index_of(&hdr, "\r\n\r\n")
+    if eoh >= 0 && eoh + 4 < hdr.len {
+        extra := hdr[(eoh + 4):hdr.len]
+        _ := core.try_net_write(client_fd, &extra)
+    }
+    core.tcp_bidirectional_relay(client_fd, vm_fd)
+}
+
+pub fn run_host_tunnel_proxy(host_ip string, host_port int, api_port int, target_ip_port string, pid_file string) int {
+    $hip := strings.trim_space(&host_ip)
+    if hip.len == 0 { hip = "0.0.0.0" }
+    listen_addr := hip + ":" + strconv.itoa(host_port)
+    $lst := net.listen_on("tcp", listen_addr + "") >>>
+    lfd := lst.detach_fd()
+    if lfd < 0 {
+        >> errors.new("failed to bind host proxy " + listen_addr)
+    }
+    if pid_file.len > 0 {
+        p_str := strconv.itoa(os.getpid())
+        _ := core.try_write_str(&pid_file, &p_str)
+    }
+    while true {
+        cfd := net.accept(lfd)
+        if cfd < 0 {
+            time.sleep(20 * 1000000)
+            ->
+        }
+        xu proxy_tunnel_client(cfd, "127.0.0.1", api_port, target_ip_port + "")
+    }
+    << 0
+}
+
+pub fn try_vm_get(cfg &core.EngineConfig, path string) http.Response {
+    << vm_http_get(cfg, path) >>> (e) {
+        _ := e.msg()
+        << http.new_response()
+    }
+}
+
+pub fn try_vm_post(cfg &core.EngineConfig, path string, body &string) http.Response {
+    << vm_http_post_json(cfg, path, body) >>> (e) {
+        _ := e.msg()
+        << http.new_response()
+    }
+}
+
+pub fn try_vm_delete(cfg &core.EngineConfig, path string) http.Response {
+    << vm_http_delete(cfg, path) >>> (e) {
+        _ := e.msg()
+        << http.new_response()
+    }
+}
+
+pub fn try_machine_stop(cfg &core.EngineConfig) int {
+    << machine_stop(cfg) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}

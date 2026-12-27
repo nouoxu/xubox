@@ -1,0 +1,240 @@
+@internal/cluster
+
+#internal/core
+#net
+#strconv
+#strings
+#time
+
+struct ActiveLbEntry {
+    key string
+    host_ip string
+    port int
+    listen_addr string
+    lfd int
+    upd_ch chan string
+    quit_ch chan int
+}
+
+fn encode_lb_endpoints(eps &[]string) string {
+    $out := ""
+    for i in 0:eps.len {
+        if i > 0 { out = out + "\n" }
+        out = out + eps[i]
+    }
+    << out
+}
+
+fn decode_lb_endpoints(raw &string) []string {
+    $out := []string{}
+    if raw.len == 0 { << out }
+    parts := strings.split(raw, "\n")
+    for i in 0:parts.len {
+        p := strings.trim_space(&parts[i])
+        if p.len > 0 { out.push(p) }
+    }
+    << out
+}
+
+fn lb_connect_first(eps &[]string, rr $&int) int {
+    if eps.len == 0 { << -1 }
+    start := (*rr) % eps.len
+    *rr = (*rr + 1) % eps.len
+    for offset in 0:eps.len {
+        idx := (start + offset) % eps.len
+        ep := eps[idx] + ""
+        fd := core.try_net_dial_ns(&ep, 1500 * 1000000)
+        if fd >= 0 { << fd }
+    }
+    << -1
+}
+
+fn lb_relay_bg(a int, b int) {
+    core.tcp_bidirectional_relay(a, b)
+}
+
+fn lb_accept_loop(lfd int, init_eps []string, upd_ch chan string, quit_ch chan int) {
+    $eps := core.clone_strings(&init_eps)
+    $rr := 0
+    while true {
+        $stop := false
+        select {
+            _ := <- quit_ch { stop = true }
+            else { }
+        }
+        if stop { <- }
+        while true {
+            $got := false
+            select {
+                ne := <- upd_ch {
+                    eps = decode_lb_endpoints(&ne)
+                    got = true
+                }
+                else { }
+            }
+            if !got { <- }
+        }
+        cfd := core.try_net_accept(lfd)
+        $stop2 := false
+        select {
+            _ := <- quit_ch { stop2 = true }
+            else { }
+        }
+        if stop2 {
+            if cfd >= 0 { core.try_net_close(cfd) }
+            <-
+        }
+        while true {
+            $got2 := false
+            select {
+                ne := <- upd_ch {
+                    eps = decode_lb_endpoints(&ne)
+                    got2 = true
+                }
+                else { }
+            }
+            if !got2 { <- }
+        }
+        if cfd < 0 {
+            time.sleep(20 * 1000000)
+            ->
+        }
+        up_fd := lb_connect_first(&eps, $&rr)
+        if up_fd < 0 {
+            core.try_net_close(cfd)
+            ->
+        }
+        xu lb_relay_bg(cfd, up_fd)
+    }
+    core.try_net_close(lfd)
+}
+
+fn try_listen_lb(addr &string) int {
+    $tl := net.listen_on("tcp", addr + "") >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+    << tl.detach_fd()
+}
+
+pub fn start_single_service_lb(listen_addr string, init_eps []string, upd_ch chan string, quit_ch chan int) string {
+    $tl := net.listen_on("tcp", listen_addr + "") >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+    bound := tl.addr()
+    lfd := tl.detach_fd()
+    xu lb_accept_loop(lfd, init_eps, upd_ch, quit_ch)
+    << bound
+}
+
+fn find_active_lb(entries &[]ActiveLbEntry, key &string) int {
+    for i in 0:entries.len {
+        if entries[i].key == *key { << i }
+    }
+    << -1
+}
+
+fn push_lb_update(ch chan string, eps &[]string) {
+    msg := encode_lb_endpoints(eps)
+    select {
+        ch <- msg + "" { }
+        else {
+            select { _ := <- ch { } else { } }
+            select { ch <- msg + "" { } else { } }
+        }
+    }
+}
+
+pub fn run_service_lb_actor(root string, notify_ch chan int, stop_ch chan int) {
+    $entries := []ActiveLbEntry{}
+    while true {
+        st := load_cluster_state(&root)
+        $desired_keys := []string{}
+        for i in 0:st.services.len {
+            sv := &st.services[i]
+            if sv.port <= 0 { -> }
+            $hip := strings.trim_space(&sv.host_ip)
+            if hip.len == 0 { hip = "0.0.0.0" }
+            key := sv.namespace + "/" + sv.name + ":" + hip + ":" + strconv.itoa(sv.port)
+            desired_keys.push(key + "")
+            idx := find_active_lb(&entries, &key)
+            if idx >= 0 {
+                push_lb_update(entries[idx].upd_ch, &sv.endpoints)
+            } else {
+                laddr := hip + ":" + strconv.itoa(sv.port)
+                lfd := try_listen_lb(&laddr)
+                if lfd >= 0 {
+                    uch := chan string{cap: 4}
+                    qch := chan int{cap: 1}
+                    xu lb_accept_loop(lfd, core.clone_strings(&sv.endpoints), uch, qch)
+                    entries.push(ActiveLbEntry{
+                        key: key,
+                        host_ip: hip,
+                        port: sv.port,
+                        listen_addr: laddr,
+                        lfd: lfd,
+                        upd_ch: uch,
+                        quit_ch: qch
+                    })
+                }
+            }
+        }
+        // Close listeners for removed services
+        $kept := []ActiveLbEntry{}
+        for i in 0:entries.len {
+            $still := false
+            for j in 0:desired_keys.len {
+                if desired_keys[j] == entries[i].key {
+                    still = true
+                    <-
+                }
+            }
+            if still {
+                kept.push(ActiveLbEntry{
+                    key: entries[i].key + "",
+                    host_ip: entries[i].host_ip + "",
+                    port: entries[i].port,
+                    listen_addr: entries[i].listen_addr + "",
+                    lfd: entries[i].lfd,
+                    upd_ch: entries[i].upd_ch,
+                    quit_ch: entries[i].quit_ch
+                })
+            } else {
+                select { entries[i].quit_ch <- 1 { } else { } }
+                $wake := entries[i].listen_addr + ""
+                if strings.has_prefix(&wake, "0.0.0.0:") {
+                    wake = "127.0.0.1:" + wake[8:wake.len]
+                }
+                core.wake_tcp_listener(&wake)
+                core.try_net_close(entries[i].lfd)
+            }
+        }
+        entries = kept
+
+        timer := time.milliseconds(3000) >>> (e) {
+            _ := e.msg()
+            time.sleep(3000 * 1000000)
+            ->
+        }
+        $tm := timer.timer()
+        $quit := false
+        select {
+            _ := <- stop_ch {
+                tm.stop()
+                quit = true
+            }
+            _ := <- notify_ch {
+                tm.stop()
+            }
+            _ := <- tm.c {
+                tm.stop()
+            }
+        }
+        if quit { <- }
+    }
+    for i in 0:entries.len {
+        select { entries[i].quit_ch <- 1 { } else { } }
+        core.try_net_close(entries[i].lfd)
+    }
+}

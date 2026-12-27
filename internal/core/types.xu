@@ -1,0 +1,597 @@
+@internal/core
+
+#strconv
+#strings
+
+pub const XUBOX_VERSION = "0.1.0"
+
+pub const XUBOX_DOCKER_API_VERSION = "1.45"
+
+pub const XUBOX_DEFAULT_API_PORT = 23750
+
+pub const XUBOX_DEFAULT_BRIDGE = "xubox0"
+
+pub const XUBOX_DEFAULT_SUBNET = "172.20.0.0/16"
+
+pub const XUBOX_DEFAULT_GATEWAY = "172.20.0.1"
+
+pub const XUBOX_DEFAULT_REGISTRY = "registry-1.docker.io"
+
+// Container states
+pub const CTR_CREATED = "created"
+
+pub const CTR_RUNNING = "running"
+
+pub const CTR_EXITED = "exited"
+
+pub const CTR_STOPPED = "stopped"
+
+pub const CTR_ERROR = "error"
+
+pub struct UidGid {
+    pub uid int
+    pub gid int
+}
+
+pub struct IpAlloc {
+    pub ip string
+    pub gateway string
+}
+
+pub struct ExecResult {
+    pub exit_code int
+    pub output string
+}
+
+pub struct BuildCacheHit {
+    pub blob_digest string
+    pub diff_id string
+    pub size int
+}
+
+pub struct KeyVal {
+    pub key string
+    pub val string
+}
+
+pub struct OciDescriptor {
+    pub media_type string
+    pub digest string
+    pub size int
+    pub os_name string
+    pub arch string
+    pub variant string
+}
+
+pub struct OciManifest {
+    pub schema_version int
+    pub media_type string
+    pub config_digest string
+    pub config_size int
+    pub config_media_type string
+    pub layers []OciDescriptor
+    pub raw_json string
+}
+
+pub struct ImageConfig {
+    pub os_name string
+    pub arch string
+    pub entrypoint []string
+    pub cmd []string
+    pub env []string
+    pub workdir string
+    pub user string
+    pub exposed_ports []string
+    pub volumes []string
+    pub labels []KeyVal
+    pub diff_ids []string
+    pub created string
+}
+
+pub struct LocalImage {
+    pub id string
+    pub repo_tag string
+    pub digest string
+    pub config_digest string
+    pub os_name string
+    pub arch string
+    pub size int
+    pub layers []string
+    pub chain_ids []string
+    pub created string
+    pub signed bool
+    pub config ImageConfig
+}
+
+pub struct PortMapping {
+    pub host_ip string
+    pub host_port int
+    pub container_port int
+    pub proto string
+}
+
+pub struct VolumeMount {
+    pub source string
+    pub target string
+    pub read_only bool
+    pub is_named bool
+}
+
+pub struct ResourceLimits {
+    pub memory_bytes int
+    pub cpus_milli int
+    pub pids_limit int
+}
+
+pub struct ContainerSpec {
+    pub id string
+    pub name string
+    pub image string
+    pub image_digest string
+    pub hostname string
+    pub entrypoint []string
+    pub cmd []string
+    pub env []string
+    pub workdir string
+    pub user string
+    pub ports []PortMapping
+    pub volumes []VolumeMount
+    pub network string
+    pub ip_addr string
+    pub gateway string
+    pub dns []string
+    pub restart_policy string
+    pub log_max_bytes int
+    pub tty bool
+    pub stdin_open bool
+    pub auto_remove bool
+    pub privileged bool
+    pub limits ResourceLimits
+    pub created string
+    pub labels []KeyVal
+}
+
+pub struct ContainerState {
+    pub id string
+    pub status string
+    pub pid int
+    pub shim_pid int
+    pub exit_code int
+    pub started_at string
+    pub finished_at string
+    pub error string
+    pub overlay_active bool
+    pub ip_addr string
+}
+
+pub struct ContainerStats {
+    pub id string
+    pub name string
+    pub cpu_usec int
+    pub mem_current int
+    pub mem_limit int
+    pub pids_current int
+    pub pids_limit int
+}
+
+pub struct NetworkInfo {
+    pub name string
+    pub driver string
+    pub bridge string
+    pub subnet string
+    pub gateway string
+    pub next_ip int
+    pub created string
+}
+
+pub struct VolumeInfo {
+    pub name string
+    pub mountpoint string
+    pub driver string
+    pub created string
+}
+
+pub struct BuildInstr {
+    pub op string
+    pub arg string
+    pub from_stage string
+    pub args_list []string
+}
+
+pub struct BuildStage {
+    pub name string
+    pub base_image string
+    pub platform string
+    pub instrs []BuildInstr
+    pub mem_bytes int
+    pub cpus_milli int
+}
+
+pub struct ComposeService {
+    pub name string
+    pub image string
+    pub build_dir string
+    pub dockerfile string
+    pub container_name string
+    pub command []string
+    pub env []string
+    pub ports []string
+    pub volumes []string
+    pub depends_on []string
+    pub networks []string
+    pub memory string
+    pub cpus string
+    pub restart string
+}
+
+pub struct ComposeProject {
+    pub name string
+    pub dir string
+    pub services []ComposeService
+    pub networks []string
+    pub volumes []string
+}
+
+pub struct MachineStatus {
+    pub backend string
+    pub running bool
+    pub pid int
+    pub api_url string
+    pub api_port int
+    pub cpus int
+    pub memory_mb int
+    pub accel string
+    pub initrd_ready bool
+    pub version string
+    pub error string
+}
+
+pub struct EngineConfig {
+    pub root_dir string
+    pub api_port int
+    pub registry_mirror string
+    pub registry_mirrors []string
+    pub alpine_mirrors []string
+    pub proxy string
+    pub vm_cpus int
+    pub vm_memory_mb int
+    pub vm_disk_gb int
+    pub default_network string
+    pub auto_start_vm bool
+    pub default_registry_user string
+    pub default_host_ip string
+    pub container_dns []string
+    pub default_memory_bytes int
+    pub default_cpus_milli int
+    pub default_pids_limit int
+    pub default_restart string
+    pub log_max_bytes int
+    pub language string
+}
+
+pub struct ClusterRowSummary {
+    pub kind string
+    pub namespace string
+    pub name string
+    pub image_or_role string
+    pub ready_text string
+    pub endpoints_text string
+}
+
+pub struct EngineSnapshot {
+    pub backend string
+    pub running bool
+    pub api_url string
+    pub engine_version string
+    pub containers []ContainerSpec
+    pub states []ContainerState
+    pub images []LocalImage
+    pub networks []NetworkInfo
+    pub volumes []VolumeInfo
+    pub cluster_role string
+    pub cluster_node_count int
+    pub cluster_name string
+    pub cluster_token string
+    pub cluster_adv_url string
+    pub cluster_join_hint string
+    pub cluster_rows []ClusterRowSummary
+    pub last_error string
+    pub running_count int
+}
+
+pub fn empty_image_config() ImageConfig {
+    << ImageConfig{
+        os_name: "linux",
+        arch: default_container_arch(),
+        entrypoint: []string{},
+        cmd: []string{},
+        env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+        workdir: "/",
+        user: "",
+        exposed_ports: []string{},
+        volumes: []string{},
+        labels: []KeyVal{},
+        diff_ids: []string{},
+        created: ""
+    }
+}
+
+pub fn empty_local_image() LocalImage {
+    << LocalImage{
+        id: "",
+        repo_tag: "",
+        digest: "",
+        config_digest: "",
+        os_name: "linux",
+        arch: default_container_arch(),
+        size: 0,
+        layers: []string{},
+        chain_ids: []string{},
+        created: "",
+        signed: false,
+        config: empty_image_config()
+    }
+}
+
+pub fn empty_limits() ResourceLimits {
+    << ResourceLimits{
+        memory_bytes: 0,
+        cpus_milli: 0,
+        pids_limit: 0
+    }
+}
+
+pub fn empty_container_spec() ContainerSpec {
+    << ContainerSpec{
+        id: "",
+        name: "",
+        image: "",
+        image_digest: "",
+        hostname: "",
+        entrypoint: []string{},
+        cmd: []string{},
+        env: []string{},
+        workdir: "/",
+        user: "",
+        ports: []PortMapping{},
+        volumes: []VolumeMount{},
+        network: "bridge",
+        ip_addr: "",
+        gateway: "",
+        dns: []string{},
+        restart_policy: "",
+        log_max_bytes: 0,
+        tty: false,
+        stdin_open: false,
+        auto_remove: false,
+        privileged: false,
+        limits: empty_limits(),
+        created: "",
+        labels: []KeyVal{}
+    }
+}
+
+pub fn empty_container_state(id string) ContainerState {
+    << ContainerState{
+        id: id + "",
+        status: CTR_CREATED,
+        pid: 0,
+        shim_pid: 0,
+        exit_code: 0,
+        started_at: "",
+        finished_at: "",
+        error: "",
+        overlay_active: false,
+        ip_addr: ""
+    }
+}
+
+pub fn empty_machine_status() MachineStatus {
+    << MachineStatus{
+        backend: current_host_backend(),
+        running: false,
+        pid: 0,
+        api_url: "http://127.0.0.1:" + strconv.itoa(XUBOX_DEFAULT_API_PORT),
+        api_port: XUBOX_DEFAULT_API_PORT,
+        cpus: 2,
+        memory_mb: 1024,
+        accel: "",
+        initrd_ready: false,
+        version: "",
+        error: ""
+    }
+}
+
+pub fn empty_engine_snapshot() EngineSnapshot {
+    << EngineSnapshot{
+        backend: current_host_backend(),
+        running: false,
+        api_url: "http://127.0.0.1:" + strconv.itoa(XUBOX_DEFAULT_API_PORT),
+        engine_version: XUBOX_VERSION,
+        containers: []ContainerSpec{},
+        states: []ContainerState{},
+        images: []LocalImage{},
+        networks: []NetworkInfo{},
+        volumes: []VolumeInfo{},
+        cluster_role: "standalone",
+        cluster_node_count: 1,
+        cluster_name: "",
+        cluster_token: "",
+        cluster_adv_url: "",
+        cluster_join_hint: "",
+        cluster_rows: []ClusterRowSummary{},
+        last_error: "",
+        running_count: 0
+    }
+}
+
+pub fn default_container_arch() string {
+    if const @target_arch == "arm64" {
+        << "arm64"
+    }
+    if const @target_arch == "x64" {
+        << "amd64"
+    }
+    if const @target_arch == "riscv64" {
+        << "riscv64"
+    }
+    << "amd64"
+}
+
+pub fn current_host_os_name() string {
+    if const @target_os == "macos" { << "macos" }
+    if const @target_os == "windows" { << "windows" }
+    if const @target_os == "linux" { << "linux" }
+    << "unknown"
+}
+
+pub fn current_host_backend() string {
+    if const @target_os == "linux" { << "linux-native" }
+    if const @target_os == "macos" { << "macos-hvf-vmm" }
+    if const @target_os == "windows" { << "windows-whpx-vmm" }
+    << "unknown"
+}
+
+pub fn short_id(id &string) string {
+    $s := id + ""
+    if strings.has_prefix(&s, "sha256:") {
+        s = s[7:s.len]
+    }
+    if s.len > 12 {
+        << s[0:12]
+    }
+    << s
+}
+
+pub fn strip_sha256_prefix(d &string) string {
+    if strings.has_prefix(d, "sha256:") {
+        << (*d)[7:d.len]
+    }
+    << d + ""
+}
+
+pub fn clone_strings(src &[]string) []string {
+    $out := []string{}
+    for i in 0:src.len {
+        out.push(src[i] + "")
+    }
+    << out
+}
+
+pub fn clone_kvs(src &[]KeyVal) []KeyVal {
+    $out := []KeyVal{}
+    for i in 0:src.len {
+        out.push(KeyVal{key: src[i].key + "", val: src[i].val + ""})
+    }
+    << out
+}
+
+pub fn clone_ports(src &[]PortMapping) []PortMapping {
+    $out := []PortMapping{}
+    for i in 0:src.len {
+        p := &src[i]
+        out.push(PortMapping{
+            host_ip: p.host_ip + "",
+            host_port: p.host_port,
+            container_port: p.container_port,
+            proto: p.proto + ""
+        })
+    }
+    << out
+}
+
+pub fn clone_volumes(src &[]VolumeMount) []VolumeMount {
+    $out := []VolumeMount{}
+    for i in 0:src.len {
+        v := &src[i]
+        out.push(VolumeMount{
+            source: v.source + "",
+            target: v.target + "",
+            read_only: v.read_only,
+            is_named: v.is_named
+        })
+    }
+    << out
+}
+
+pub fn clone_image_config(c &ImageConfig) ImageConfig {
+    << ImageConfig{
+        os_name: c.os_name + "",
+        arch: c.arch + "",
+        entrypoint: clone_strings(&c.entrypoint),
+        cmd: clone_strings(&c.cmd),
+        env: clone_strings(&c.env),
+        workdir: c.workdir + "",
+        user: c.user + "",
+        exposed_ports: clone_strings(&c.exposed_ports),
+        volumes: clone_strings(&c.volumes),
+        labels: clone_kvs(&c.labels),
+        diff_ids: clone_strings(&c.diff_ids),
+        created: c.created + ""
+    }
+}
+
+pub fn clone_local_image(im &LocalImage) LocalImage {
+    << LocalImage{
+        id: im.id + "",
+        repo_tag: im.repo_tag + "",
+        digest: im.digest + "",
+        config_digest: im.config_digest + "",
+        os_name: im.os_name + "",
+        arch: im.arch + "",
+        size: im.size,
+        layers: clone_strings(&im.layers),
+        chain_ids: clone_strings(&im.chain_ids),
+        created: im.created + "",
+        signed: im.signed,
+        config: clone_image_config(&im.config)
+    }
+}
+
+pub fn format_bytes_human(n int) string {
+    if n < 0 { << "0 B" }
+    if n < 1024 { << strconv.itoa(n) + " B" }
+    if n < 1048576 {
+        kb := n / 1024
+        rem := ((n % 1024) * 10) / 1024
+        << strconv.itoa(kb) + "." + strconv.itoa(rem) + " KiB"
+    }
+    if n < 1073741824 {
+        mb := n / 1048576
+        rem := ((n % 1048576) * 10) / 1048576
+        << strconv.itoa(mb) + "." + strconv.itoa(rem) + " MiB"
+    }
+    gb := n / 1073741824
+    rem := ((n % 1073741824) * 10) / 1073741824
+    << strconv.itoa(gb) + "." + strconv.itoa(rem) + " GiB"
+}
+
+pub fn bool_to_str(b bool) string {
+    if b { << "true" }
+    << "false"
+}
+
+pub fn clone_engine_config(c &EngineConfig) EngineConfig {
+    << EngineConfig{
+        root_dir: c.root_dir + "",
+        api_port: c.api_port,
+        registry_mirror: c.registry_mirror + "",
+        registry_mirrors: clone_strings(&c.registry_mirrors),
+        alpine_mirrors: clone_strings(&c.alpine_mirrors),
+        proxy: c.proxy + "",
+        vm_cpus: c.vm_cpus,
+        vm_memory_mb: c.vm_memory_mb,
+        vm_disk_gb: c.vm_disk_gb,
+        default_network: c.default_network + "",
+        auto_start_vm: c.auto_start_vm,
+        default_registry_user: c.default_registry_user + "",
+        default_host_ip: c.default_host_ip + "",
+        container_dns: clone_strings(&c.container_dns),
+        default_memory_bytes: c.default_memory_bytes,
+        default_cpus_milli: c.default_cpus_milli,
+        default_pids_limit: c.default_pids_limit,
+        default_restart: c.default_restart + "",
+        log_max_bytes: c.log_max_bytes,
+        language: c.language + ""
+    }
+}

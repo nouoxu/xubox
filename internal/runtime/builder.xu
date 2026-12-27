@@ -1,0 +1,392 @@
+@internal/runtime
+
+#crypto/blake3
+#encoding/xun
+#errors
+#internal/core
+#internal/oci
+#os
+#path/filepath
+#strconv
+#strings
+#time
+
+pub fn copy_file_bytes(src &string, dst &string) int {
+    body := os.read(src + "") >>>
+    pdir := filepath.dir(dst)
+    if pdir.len > 0 && pdir != "." {
+        os.mkdir_all(pdir) >>>
+    }
+    blen := body.len
+    _ := os.write(dst + "", body) >>>
+    if const @target_os != "windows" {
+        st := core.try_lstat(src)
+        if st.mode > 0 {
+            _ := core.try_chmod(dst, st.mode & 0xfff)
+        }
+    }
+    << blen
+}
+
+pub fn copy_tree_recursive(src &string, dst &string) int {
+    st := os.lstat(src + "") >>>
+    if !st.is_dir {
+        << copy_file_bytes(src, dst) >>>
+    }
+    os.mkdir_all(dst + "") >>>
+    ents := os.entries(src + "") >>>
+    $total := 0
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        if nm == "." || nm == ".." { -> }
+        s_child := core.path_join2(src, &nm)
+        d_child := core.path_join2(dst, &nm)
+        total += copy_tree_recursive(&s_child, &d_child) >>>
+    }
+    << total
+}
+
+fn hash_tree_into(base &string, rel &string, h $&blake3.Hasher) {
+    $full := base + ""
+    if rel.len > 0 { full = core.path_join2(base, rel) }
+    st := core.try_lstat(&full)
+    if st.size == 0 && !st.is_dir {
+        <<
+    }
+    if !st.is_dir {
+        _ := h.write_str("F:" + *rel + "\n")
+        body := core.try_read_str(&full)
+        _ := h.write(&body)
+        _ := h.write_str("\n")
+        <<
+    }
+    _ := h.write_str("D:" + *rel + "\n")
+    ents := core.try_entries(&full)
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        if nm == "." || nm == ".." { -> }
+        $ch_rel := nm + ""
+        if rel.len > 0 { ch_rel = *rel + "/" + nm }
+        hash_tree_into(base, &ch_rel, h)
+    }
+}
+
+pub fn blake3_tree_digest(path &string) string {
+    $h := blake3.new()
+    empty := ""
+    hash_tree_into(path, &empty, $&h)
+    << h.sum()
+}
+
+fn build_cache_lookup(root &string, key &string) core.BuildCacheHit {
+    sub := "build_cache/" + *key + ".xun"
+    p := core.path_join2(root, &sub)
+    raw := core.try_read_str(&p)
+    if raw.len == 0 { << core.BuildCacheHit{blob_digest: "", diff_id: "", size: 0} }
+    d := xun.parse(&raw)
+    if !d.ok() { << core.BuildCacheHit{blob_digest: "", diff_id: "", size: 0} }
+    rt := d.root()
+    ld := core.xun_get_str(&d, rt, "blob_digest", "")
+    dd := core.xun_get_str(&d, rt, "diff_id", "")
+    sz := core.xun_get_int(&d, rt, "size", 0)
+    if ld.len > 0 && oci.store_has_blob(root, &ld) {
+        << core.BuildCacheHit{blob_digest: ld, diff_id: dd, size: sz}
+    }
+    << core.BuildCacheHit{blob_digest: "", diff_id: "", size: 0}
+}
+
+fn build_cache_save(root &string, key &string, blob_digest &string, diff_id &string, sz int) {
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    _ := d.add_str(rt, "blob_digest", blob_digest + "")
+    _ := d.add_str(rt, "diff_id", diff_id + "")
+    _ := d.add_int(rt, "size", sz)
+    sub := "build_cache/" + *key + ".xun"
+    p := core.path_join2(root, &sub)
+    txt := d.to_xun()
+    _ := core.try_write_str(&p, &txt)
+}
+
+fn set_env_kv(env $&[]string, key &string, val &string) {
+    prefix := *key + "="
+    for i in 0:env.len {
+        if strings.has_prefix(&env[i], prefix) {
+            env[i] = prefix + *val
+            <<
+        }
+    }
+    env.push(prefix + *val)
+}
+
+fn commit_image_from_layers(
+    root &string,
+    tag &string,
+    cfg_in &core.ImageConfig,
+    layer_digests &[]string,
+    layer_sizes &[]int,
+    chain_ids &[]string,
+    total_sz int
+) core.LocalImage {
+    $cfg := core.clone_image_config(cfg_in)
+    cfg.created = time.now_time().format_rfc3339()
+    cfg_raw := oci.encode_image_config_json(&cfg)
+    empty_exp := ""
+    cfg_digest := oci.store_put_blob(root, &cfg_raw, &empty_exp) >>>
+    mf_raw := oci.encode_oci_manifest_json(&cfg_digest, cfg_raw.len, layer_digests, layer_sizes)
+    mf_digest := oci.store_put_blob(root, &mf_raw, &empty_exp) >>>
+
+    $im := core.empty_local_image()
+    im.id = core.short_id(&cfg_digest)
+    im.repo_tag = oci.normalize_image_tag(tag)
+    im.digest = mf_digest
+    im.config_digest = cfg_digest
+    im.os_name = cfg.os_name + ""
+    im.arch = cfg.arch + ""
+    im.size = total_sz + cfg_raw.len
+    im.layers = core.clone_strings(layer_digests)
+    im.chain_ids = core.clone_strings(chain_ids)
+    im.created = cfg.created + ""
+    im.config = cfg
+    _ := oci.upsert_local_image(root, &im) >>>
+        << im
+}
+
+pub fn build_image_from_dir(
+    root &string,
+    context_dir &string,
+    file_path &string,
+    tag_in &string,
+    proxy &string
+) core.LocalImage {
+    core.ensure_store_dirs(root) >>>
+    $bp := file_path + ""
+    $is_xun := false
+    if bp.len == 0 {
+        xf := "Boxfile.xun"
+        cand_x := core.path_join2(context_dir, &xf)
+        df := "Dockerfile"
+        cand_d := core.path_join2(context_dir, &df)
+        st_x := core.try_lstat(&cand_x)
+        if !st_x.is_dir && st_x.size > 0 {
+            bp = cand_x
+            is_xun = true
+        } else {
+            bp = cand_d
+        }
+    } else {
+        low := strings.to_lower(&bp)
+        if strings.has_suffix(&low, ".xun") { is_xun = true }
+    }
+    raw_spec := os.read(bp) >>>
+    $stages := []core.BuildStage{}
+    if is_xun {
+        stages = core.parse_boxfile_xun(&raw_spec) >>>
+    } else {
+        stages = core.parse_dockerfile(&raw_spec) >>>
+    }
+    if stages.len == 0 { >> errors.new("build spec contains no FROM/base stages") }
+
+    $stage_names := []string{}
+    $stage_images := []core.LocalImage{}
+    $stage_roots := []string{}
+    build_tmp_sub := "build_cache/work_" + core.random_hex_id(6)
+    build_tmp := core.path_join2(root, &build_tmp_sub)
+    os.mkdir_all(strings.clone(&build_tmp)) >>>
+
+    for si in 0:stages.len {
+        st := &stages[si]
+        $cfg := core.empty_image_config()
+        $layer_digests := []string{}
+        $layer_sizes := []int{}
+        $chain_ids := []string{}
+        $prev_chain := ""
+        $total_sz := 0
+
+        if st.base_image != "scratch" {
+            // Check if referencing an earlier build stage
+            $base_im := core.empty_local_image()
+            $found_stage := false
+            for ps in 0:stage_names.len {
+                if stage_names[ps] == st.base_image {
+                    base_im = core.clone_local_image(&stage_images[ps])
+                    found_stage = true
+                    <-
+                }
+            }
+            if !found_stage {
+                base_im = oci.try_find_local_image(root, &st.base_image)
+                if base_im.digest.len == 0 {
+                    want_arch := core.default_container_arch()
+                    base_im = oci.registry_pull(root, &st.base_image, &want_arch, proxy) >>>
+                }
+            }
+            cfg = core.clone_image_config(&base_im.config)
+            layer_digests = core.clone_strings(&base_im.layers)
+            chain_ids = core.clone_strings(&base_im.chain_ids)
+            for li in 0:layer_digests.len {
+                lsz := oci.store_get_blob_size(root, &layer_digests[li])
+                layer_sizes.push(lsz)
+                total_sz += lsz
+            }
+            if chain_ids.len > 0 { prev_chain = chain_ids[chain_ids.len - 1] + "" }
+        }
+
+        // Process each instruction
+        for ii in 0:st.instrs.len {
+            ins := &st.instrs[ii]
+            if ins.op == "WORKDIR" {
+                $wd := strings.trim_space(&ins.arg)
+                if wd.len > 0 {
+                    if !strings.has_prefix(&wd, "/") {
+                        wd = strings.trim_right(&cfg.workdir, "/") + "/" + wd
+                    }
+                    cfg.workdir = wd
+                }
+            } else if ins.op == "ENV" {
+                eq := strings.index_byte(&ins.arg, 61)
+                if eq > 0 {
+                    k := strings.trim_space(&ins.arg[0:eq])
+                    v := strings.trim(&strings.trim_space(&ins.arg[(eq + 1):ins.arg.len]), "\"'")
+                    set_env_kv($&cfg.env, &k, &v)
+                }
+            } else if ins.op == "USER" {
+                cfg.user = strings.trim_space(&ins.arg)
+            } else if ins.op == "EXPOSE" {
+                p := strings.trim_space(&ins.arg)
+                if p.len > 0 { cfg.exposed_ports.push(p) }
+            } else if ins.op == "ENTRYPOINT" {
+                cfg.entrypoint = core.clone_strings(&ins.args_list)
+            } else if ins.op == "CMD" {
+                cfg.cmd = core.clone_strings(&ins.args_list)
+            } else if ins.op == "COPY" || ins.op == "ADD" {
+                if ins.args_list.len >= 2 {
+                    src_rel := ins.args_list[0] + ""
+                    dst_abs := ins.args_list[ins.args_list.len - 1] + ""
+                    $src_full := core.path_join2(context_dir, &src_rel)
+                    if ins.from_stage.len > 0 {
+                        // Extract referenced earlier stage rootfs
+                        $sidx := -1
+                        for ps in 0:stage_names.len {
+                            if stage_names[ps] == ins.from_stage { sidx = ps <- }
+                        }
+                        if sidx < 0 { >> errors.new("COPY --from unknown stage: " + ins.from_stage) }
+                        if stage_roots[sidx].len == 0 {
+                            sroot := strings.clone(&build_tmp) + "/stage_" + strconv.itoa(sidx)
+                            _ := oci.materialize_rootfs(root, &stage_images[sidx], &sroot) >>>
+                            stage_roots[sidx] = sroot
+                        }
+                        trimmed_src := strings.trim_left(&src_rel, "/")
+                        src_full = core.path_join2(&stage_roots[sidx], &trimmed_src)
+                    }
+                    src_hash := blake3_tree_digest(&src_full)
+                    cache_key := blake3.sum256(prev_chain + "|COPY|" + src_hash + "|" + dst_abs + "|" + cfg.workdir)
+                    cached := build_cache_lookup(root, &cache_key)
+                    if cached.blob_digest.len > 0 {
+                        layer_digests.push(cached.blob_digest + "")
+                        layer_sizes.push(cached.size)
+                        total_sz += cached.size
+                        cfg.diff_ids.push(cached.diff_id + "")
+                        cid := oci.compute_chain_id(&prev_chain, &cached.diff_id)
+                        chain_ids.push(strings.clone(&cid))
+                        prev_chain = cid
+                    } else {
+                        bt_c := strings.clone(&build_tmp)
+                        delta_dir := bt_c + "/delta_" + strconv.itoa(si) + "_" + strconv.itoa(ii)
+                        os.mkdir_all(strings.clone(&delta_dir)) >>>
+                        $target_in_layer := dst_abs + ""
+                        if !strings.has_prefix(&target_in_layer, "/") {
+                            target_in_layer = strings.trim_right(&cfg.workdir, "/") + "/" + target_in_layer
+                        }
+                        $dst_full := delta_dir + "/" + strings.trim_left(&target_in_layer, "/")
+                        if strings.has_suffix(&dst_abs, "/") && !os.is_dir(src_full) {
+                            bn := filepath.base(&src_full)
+                            dst_full = core.path_join2(&dst_full, &bn)
+                        }
+                        _ := copy_tree_recursive(&src_full, &dst_full) >>>
+                        pk := oci.pack_dir_to_layer_targz(&delta_dir) >>>
+                        empty_exp := ""
+                        ldig := oci.store_put_blob(root, &pk.compressed_bytes, &empty_exp) >>>
+                        build_cache_save(root, &cache_key, &ldig, &pk.uncompressed_digest, pk.compressed_size)
+                        layer_digests.push(ldig)
+                        layer_sizes.push(pk.compressed_size)
+                        total_sz += pk.compressed_size
+                        cfg.diff_ids.push(pk.uncompressed_digest + "")
+                        cid := oci.compute_chain_id(&prev_chain, &pk.uncompressed_digest)
+                        chain_ids.push(strings.clone(&cid))
+                        prev_chain = cid
+                    }
+                }
+            } else if ins.op == "RUN" {
+                cache_key := blake3.sum256(prev_chain + "|RUN|" + ins.arg + "|" + cfg.workdir + "|" + strings.join(core.clone_strings(&cfg.env), ";"))
+                cached := build_cache_lookup(root, &cache_key)
+                if cached.blob_digest.len > 0 {
+                    layer_digests.push(cached.blob_digest + "")
+                    layer_sizes.push(cached.size)
+                    total_sz += cached.size
+                    cfg.diff_ids.push(cached.diff_id + "")
+                    cid := oci.compute_chain_id(&prev_chain, &cached.diff_id)
+                    chain_ids.push(strings.clone(&cid))
+                    prev_chain = cid
+                } else {
+                    if const @target_os == "linux" {
+                        // Snapshot intermediate image, run step inside isolated container, pack upper diff
+                        tmp_tag := "xubox-build-tmp:" + core.random_hex_id(6)
+                        _ := commit_image_from_layers(root, &tmp_tag, &cfg, &layer_digests, &layer_sizes, &chain_ids, total_sz) >>>
+                        $cspec := core.empty_container_spec()
+                        cspec.image = tmp_tag + ""
+                        cspec.cmd = core.clone_strings(&ins.args_list)
+                        cspec.env = core.clone_strings(&cfg.env)
+                        cspec.workdir = cfg.workdir + ""
+                        cspec.network = "host"
+                        cspec.auto_remove = false
+                        created := create_container_record(root, &cspec) >>>
+                        ecode := linux_run_container_sync(root, &created.id, true) >>>
+                        if ecode != 0 {
+                            logs := try_read_container_logs(root, &created.id, 40)
+                            _ := try_linux_remove_container(root, &created.id, true)
+                            _ := oci.try_remove_local_image(root, &tmp_tag)
+                            >> errors.new("RUN step failed (exit " + strconv.itoa(ecode) + "): " + ins.arg + "\n" + logs)
+                        }
+                        csub := "containers/" + created.id + "/upper"
+                        upper_dir := core.path_join2(root, &csub)
+                        st_up := core.try_stat_ex(&upper_dir)
+                        if st_up.is_dir {
+                            ents := core.try_entries(&upper_dir)
+                            if ents.len > 0 {
+                                pk := oci.pack_dir_to_layer_targz(&upper_dir) >>>
+                                empty_exp := ""
+                                ldig := oci.store_put_blob(root, &pk.compressed_bytes, &empty_exp) >>>
+                                build_cache_save(root, &cache_key, &ldig, &pk.uncompressed_digest, pk.compressed_size)
+                                layer_digests.push(ldig)
+                                layer_sizes.push(pk.compressed_size)
+                                total_sz += pk.compressed_size
+                                cfg.diff_ids.push(pk.uncompressed_digest + "")
+                                cid := oci.compute_chain_id(&prev_chain, &pk.uncompressed_digest)
+                                chain_ids.push(strings.clone(&cid))
+                                prev_chain = cid
+                            }
+                        }
+                        _ := try_linux_remove_container(root, &created.id, true)
+                        _ := oci.try_remove_local_image(root, &tmp_tag)
+                    } else {
+                        >> errors.new("RUN instructions require Linux engine (use macOS/Windows VM bridge)")
+                    }
+                }
+            }
+        }
+
+        $stage_tag := "xubox-stage-" + strconv.itoa(si) + ":latest"
+        if si == stages.len - 1 {
+            stage_tag = oci.normalize_image_tag(tag_in)
+        }
+        committed := commit_image_from_layers(root, &stage_tag, &cfg, &layer_digests, &layer_sizes, &chain_ids, total_sz) >>>
+        stage_names.push(st.name + "")
+        stage_images.push(core.clone_local_image(&committed))
+        stage_roots.push("")
+    }
+
+    _ := core.try_remove_all(&build_tmp)
+    last_i := stage_images.len - 1
+    << core.clone_local_image(&stage_images[last_i])
+}

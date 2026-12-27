@@ -1,0 +1,169 @@
+# XuBox
+
+English | [简体中文](README.zh-CN.md)
+
+**Zero-GC, Single-Binary, Cross-Platform Container Engine & Native Desktop App Written in Pure Xu.**
+
+XuBox is a Docker/OCI-compatible container engine built with the [Xu](https://xulang.org) programming language (`v0.21.1+`), targeting **macOS**, **Linux**, and **Windows** with a native zero-WebView Desktop GUI (`XuBox.app`, `XuBox.exe`, Linux desktop).
+
+> Academic papers, protocols, and standards acknowledgments: see [REFERENCES.md](REFERENCES.md).
+
+## Key Features
+
+- **Single-Binary Pure-Xu Architecture (Zero GC, Zero QEMU, Zero Third-Party Subprocesses)**: Xu starts strictly single-threaded (`G_MT_ACTIVE == 0`), allowing `xubox __shim` to call Linux namespace / `pivot_root` / `ioctl` syscalls directly in pure Xu, while macOS/Windows run a built-in pure-Xu hardware-accelerated micro-VMM (`xubox __vmm`) with zero external binaries (`no QEMU`, `no wsl.exe`, `no nsenter`, `no ip`).
+- **Compile-Time Resource Safety (`@obligation`)**: File locks (`StoreLock`) and mount leases (`MountObligation`) must be explicitly released, committed, or rolled back on every control-flow path (`XU024`).
+- **Route-A Cross-Platform Execution**:
+  - **Linux**: Native kernel isolation (`__shim` -> forked PID 1, namespaces, OverlayFS with CoW fallback, `pivot_root`, cgroups v2, pure-Xu `ioctl` bridge/loopback setup, built-in container DNS, M:N TCP port forwarding).
+  - **macOS**: Built-in pure-Xu ARM64 micro-VMM (`Hypervisor.framework` `hv_vcpu_run` + hardware `GICv3`, pure-Xu FDT v17 builder, 16550A UART, VirtIO-MMIO v2 Blk/9P2000.L/Net/RNG, user-mode ARP/ICMP/UDP-DNS/TCP-NAT, HTTP `101` TCP port tunneling, and pure-Xu `070701` `cpio.gz` initramfs overlay).
+  - **Windows**: Built-in pure-Xu `WinHvPlatform.dll` (WHPX) VMM backend architecture with direct 64-bit `bzImage` loader and the same pure-Xu VirtIO-MMIO / 9P / NAT stack.
+- **3-Layer XUN Configuration & Host Persistence**:
+  - Global engine & container defaults in `config.xun` (`registry_mirrors`, `alpine_mirrors`, VM settings, and `containers:` defaults).
+  - Declarative single-container (`container.xun` via `xubox run -c`), image build (`Boxfile.xun`), and multi-container Compose (`compose.xun` / `docker-compose.yml`).
+  - Per-container `containers/<id>/config.xun` and `state.xun` persisted directly on the host filesystem (even across micro-VM restarts) and viewable via `xubox inspect` or the Desktop App inspector.
+- **OCI Registry v1.1 + Multi-Stage Builds + Compose**:
+  - Direct pull/push against Docker Hub, GHCR, and local registries (Bearer auth, cross-host redirect header stripping, multi-arch manifest index, concurrent `xu.scope` blob downloads, SHA-256 verification, PAX tar + GZIP/ZSTD + `.wh.*` whiteout handling).
+- **Hybrid Post-Quantum Image Signing (`Ed25519 + ML-DSA-65`)**: Sign and verify OCI manifests with both RFC 8032 Ed25519 and NIST FIPS 204 ML-DSA-65 (`xubox sign` / `xubox verify`).
+- **Pure-Xu K8s-Style Cluster Orchestration**: Declarative `.xun` cluster manifests (`configs`, `secrets`, `deployments`, `services`, `probe`), desired-state reconciler loop with rolling updates (on image or Config/Secret change), readiness probes (`http`/`tcp`/`exec`), Pod-IP alias networking, built-in M:N L4 Round-Robin TCP Service load balancing, and multi-node scheduling (`xubox cluster init|join|nodes|status|reconcile|leave`).
+- **Docker-Compatible REST API (`xubox serve`)**: `/_ping`, `/version`, `/info`, `/images/*`, `/containers/*`, `/networks`, `/volumes`, plus `/xubox/v1/*` structured RPC (including config/container sync, inspect, and cluster control plane/agent routes) and `/xubox/v1/tunnel` raw TCP upgrade.
+- **Native Zero-WebView Desktop Workbench GUI**: Left-sidebar Ocean-Slate workbench built with Xu `#ui` + `#ui/draw` + `#ui/widgets` (`--desktop --no-webview`), featuring live search/filtering, vector icons, collapsible quick-create, `.xun` config launch, multi-line log/config/exec console, container default policy settings, and live hot-switchable multi-language UI (`auto`, `zh-CN`, `zh-TW`, `en-US`, `ja-JP`).
+
+## Project Structure
+
+```text
+main.xu                 # Single-binary entry dispatcher (__shim, __vmm, __proxy, UI, selftest, CLI)
+config.xun              # Default XUN config template (mirrors, VM, proxy, containers defaults)
+examples/               # Declarative config templates (container.xun, compose.xun, Boxfile.xun, cluster.xun)
+internal/
+  core/                 # Types, @obligation StoreLock, XUN config/index/spec parsers, JSON & OS helpers
+  oci/                  # Content-addressable blobs, tar/whiteout layers, save/load, PQ sign, Registry v2
+  vmm/                  # Pure-Xu micro-VMM: FDT v17/zboot/bzImage, UART, VirtIO-MMIO, 9P, NAT, HVF/WHPX/KVM
+  runtime/              # Linux FFI & @obligation MountObligation, cgroups v2, net ioctl, container, build, compose
+  cluster/              # Pure-Xu K8s-style orchestrator: manifests, scheduler, L4 round-robin LB, reconciler
+  daemon/               # Pure-Xu initramfs overlay, VM lifecycle, host<->VM config sync, port proxy, REST API
+  cli/                  # CLI subcommands (run -c, ps, inspect, apply/get/scale/describe/delete/cluster, config)
+  desktop/              # Native zero-WebView Ocean-Slate Workbench GUI (helpers, model, layout, events, app)
+  selftest/             # Offline, headless UI PNG export & live micro-VMM verification suite
+```
+
+## Build & Test
+
+```sh
+make check              # Static type, borrow, and @obligation check
+make linux              # Cross-compile dist/xubox-linux-arm64 & dist/xubox-linux-x64
+make build              # Build Linux guests + host ./xubox CLI
+make app                # Package macOS ./XuBox.app (native Draw-only GUI + bundled guest)
+make win                # Cross-compile Windows CLI (x64/arm64) + native dist/XuBox.exe
+make macos-universal-cli # Cross-compile dist/xubox-macos-arm64 & dist/xubox-macos-x64
+make all                # Run check + build + app + win + macos-universal-cli
+make test               # Run offline end-to-end selftest (including hostless GUI test)
+make test-vm            # Boot real Alpine Linux micro-VM & verify end-to-end container flow
+```
+
+## Quick Start
+
+```sh
+# macOS / Windows: initialize & start the Linux micro-VM (also auto-starts on run/pull)
+./xubox machine init
+./xubox machine start
+
+# Run a container from a declarative XUN config file
+./xubox run -d --config examples/container.xun
+./xubox ps
+./xubox inspect xubox-nginx
+./xubox logs xubox-nginx
+./xubox exec xubox-nginx nginx -v
+
+# Pull, sign, verify, and run an ad-hoc container
+./xubox pull alpine:latest
+./xubox sign alpine:latest
+./xubox verify alpine:latest
+./xubox run --rm --hostname xubox-demo --memory 64m alpine:latest sh -c "uname -s && hostname"
+
+# Build & Compose with XUN configs
+./xubox build -f examples/Boxfile.xun -t myapp:dev .
+./xubox up -f examples/compose.xun
+
+# Pure-Xu K8s-style cluster orchestration (single-node or multi-node)
+./xubox apply -f examples/cluster.xun
+./xubox get all
+./xubox scale web 4
+./xubox describe web
+./xubox cluster init --name dev-cluster
+# On another node:
+# ./xubox cluster join http://<LEADER_IP>:23750 --token <JOIN_TOKEN> --advertise http://<WORKER_IP>:23750
+
+# Launch native Desktop App (macOS)
+open ./XuBox.app
+```
+
+## Configuration (`config.xun`, `container.xun`, `compose.xun`)
+
+1. **Global engine & container defaults (`config.xun`)** — seeded on first run from [config.xun](config.xun) to `~/.xubox/config.xun` (macOS), `~/.local/share/xubox/config.xun` or `/var/lib/xubox/config.xun` (Linux), or `%LOCALAPPDATA%\XuBox\config.xun` (Windows):
+
+```xun
+api_port: !i 23750
+language: auto    # auto | zh-CN | zh-TW | en-US | ja-JP
+registry_mirrors:
+  - https://docker.1ms.run
+  - https://docker.m.daocloud.io
+alpine_mirrors:
+  - https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.20/releases/
+  - https://mirrors.aliyun.com/alpine/v3.20/releases/
+  - https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/
+proxy:
+vm_cpus: !i 2
+vm_memory_mb: !i 1024
+vm_disk_gb: !i 20
+default_network: bridge
+auto_start_vm: !b true
+default_registry_user:
+containers:
+  default_host_ip: 0.0.0.0
+  dns: []
+  default_memory:
+  default_cpus:
+  default_pids_limit: !i 0
+  default_restart: "no"
+  log_max_size: !sz 10MiB
+```
+
+Manage `config.xun` directly via CLI (automatically synced to the running micro-VM) or in the Desktop App's **引擎设置** tab:
+
+```sh
+./xubox config show
+./xubox config path
+./xubox config init --force
+./xubox config set default_host_ip 0.0.0.0
+./xubox config set containers.default_memory 256MiB
+./xubox config set containers.dns "223.5.5.5,1.1.1.1"
+./xubox config set containers.log_max_size 20MiB
+./xubox config set-mirrors "https://mirror1.example.com,https://mirror2.example.com"
+./xubox config add-mirror https://mirror3.example.com
+./xubox config clear-mirrors
+```
+
+2. **Declarative single-container config ([examples/container.xun](examples/container.xun))**:
+
+```sh
+./xubox run -d --config examples/container.xun
+```
+
+3. **Per-container persisted configs (`containers/<id>/config.xun` & `state.xun`)**:
+
+```sh
+./xubox inspect xubox-nginx           # Print config.xun & state.xun
+./xubox inspect --path xubox-nginx    # Print host config.xun path
+./xubox inspect --json xubox-nginx    # Print Docker-compatible summary JSON
+```
+
+4. **Multi-container Compose ([examples/compose.xun](examples/compose.xun)) & Image build ([examples/Boxfile.xun](examples/Boxfile.xun))**:
+
+```sh
+./xubox up -f examples/compose.xun
+./xubox down -f examples/compose.xun
+./xubox build -f examples/Boxfile.xun -t myweb:dev .
+```
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

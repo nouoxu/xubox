@@ -1,0 +1,250 @@
+@internal/runtime
+
+#ffi
+
+// Linux mount flags
+const MS_RDONLY = 1
+
+const MS_NOSUID = 2
+
+const MS_NODEV = 4
+
+const MS_NOEXEC = 8
+
+const MS_REMOUNT = 32
+
+const MS_BIND = 4096
+
+const MS_MOVE = 8192
+
+const MS_REC = 16384
+
+const MS_PRIVATE = 262144
+
+const MS_SLAVE = 524288
+
+const MNT_DETACH = 2
+
+// Linux clone/unshare namespace flags
+const CLONE_NEWNS = 0x00020000
+
+const CLONE_NEWCGROUP = 0x02000000
+
+const CLONE_NEWUTS = 0x04000000
+
+const CLONE_NEWIPC = 0x08000000
+
+const CLONE_NEWUSER = 0x10000000
+
+const CLONE_NEWPID = 0x20000000
+
+const CLONE_NEWNET = 0x40000000
+
+const PR_SET_CHILD_SUBREAPER = 36
+
+const PR_SET_NO_NEW_PRIVS = 38
+
+// Dynamic C-ABI signatures resolved BEFORE pivot_root so container execution
+// works even inside `FROM scratch` images with no libc.
+extern "C" fn lx_mount(fp c_ptr, src c_ptr, dst c_ptr, fstype c_ptr, flags u64, data c_ptr) c_int = dynamic
+
+extern "C" fn lx_umount2(fp c_ptr, target c_ptr, flags c_int) c_int = dynamic
+
+extern "C" fn lx_chdir(fp c_ptr, path c_ptr) c_int = dynamic
+
+extern "C" fn lx_chroot(fp c_ptr, path c_ptr) c_int = dynamic
+
+extern "C" fn lx_sethostname(fp c_ptr, name c_ptr, len u64) c_int = dynamic
+
+extern "C" fn lx_unshare(fp c_ptr, flags c_int) c_int = dynamic
+
+extern "C" fn lx_setns(fp c_ptr, fd c_int, nstype c_int) c_int = dynamic
+
+extern "C" fn lx_prctl(fp c_ptr, opt c_int, a2 u64, a3 u64, a4 u64, a5 u64) c_int = dynamic
+
+extern "C" fn lx_setuid(fp c_ptr, uid u32) c_int = dynamic
+
+extern "C" fn lx_setgid(fp c_ptr, gid u32) c_int = dynamic
+
+extern "C" fn lx_setsid(fp c_ptr) c_int = dynamic
+
+extern "C" fn lx_fork(fp c_ptr) c_int = dynamic
+
+extern "C" fn lx_waitpid(fp c_ptr, pid c_int, status c_ptr, options c_int) c_int = dynamic
+
+extern "C" fn lx_execve(fp c_ptr, path c_ptr, argv c_ptr, envp c_ptr) c_int = dynamic
+
+extern "C" fn lx_syscall3(fp c_ptr, num int, a1 int, a2 int, a3 int) int = dynamic
+
+extern "C" fn lx_open2(fp c_ptr, path c_ptr, flags c_int) c_int = dynamic
+
+extern "C" fn lx_close(fp c_ptr, fd c_int) c_int = dynamic
+
+extern "C" fn lx_dup2(fp c_ptr, oldfd c_int, newfd c_int) c_int = dynamic
+
+extern "C" fn lx_read(fp c_ptr, fd c_int, buf c_ptr, n u64) int = dynamic
+
+extern "C" fn lx_write(fp c_ptr, fd c_int, buf c_ptr, n u64) int = dynamic
+
+extern "C" fn lx_mknod(fp c_ptr, path c_ptr, mode u32, dev u64) c_int = dynamic
+
+extern "C" fn lx_exit(fp c_ptr, code c_int) = dynamic
+
+extern "C" fn lx_mkdir(fp c_ptr, path c_ptr, mode u32) c_int = dynamic
+
+extern "C" fn lx_unlink(fp c_ptr, path c_ptr) c_int = dynamic
+
+extern "C" fn lx_lchown(fp c_ptr, path c_ptr, uid u32, gid u32) c_int = dynamic
+
+extern "C" fn lx_symlink(fp c_ptr, target c_ptr, linkpath c_ptr) c_int = dynamic
+
+struct LinuxSyms {
+    mount_fn c_ptr
+    umount2_fn c_ptr
+    chdir_fn c_ptr
+    chroot_fn c_ptr
+    sethostname_fn c_ptr
+    unshare_fn c_ptr
+    setns_fn c_ptr
+    prctl_fn c_ptr
+    setuid_fn c_ptr
+    setgid_fn c_ptr
+    setsid_fn c_ptr
+    fork_fn c_ptr
+    waitpid_fn c_ptr
+    execve_fn c_ptr
+    syscall_fn c_ptr
+    open_fn c_ptr
+    close_fn c_ptr
+    dup2_fn c_ptr
+    read_fn c_ptr
+    write_fn c_ptr
+    mknod_fn c_ptr
+    exit_fn c_ptr
+    mkdir_fn c_ptr
+    unlink_fn c_ptr
+    lchown_fn c_ptr
+    symlink_fn c_ptr
+}
+
+fn sym_resolve(name string) c_ptr {
+    unsafe { << ffi.dlsym_default(&name) }
+}
+
+fn load_linux_syms() LinuxSyms {
+    << LinuxSyms{
+        mount_fn: sym_resolve("mount"),
+        umount2_fn: sym_resolve("umount2"),
+        chdir_fn: sym_resolve("chdir"),
+        chroot_fn: sym_resolve("chroot"),
+        sethostname_fn: sym_resolve("sethostname"),
+        unshare_fn: sym_resolve("unshare"),
+        setns_fn: sym_resolve("setns"),
+        prctl_fn: sym_resolve("prctl"),
+        setuid_fn: sym_resolve("setuid"),
+        setgid_fn: sym_resolve("setgid"),
+        setsid_fn: sym_resolve("setsid"),
+        fork_fn: sym_resolve("fork"),
+        waitpid_fn: sym_resolve("waitpid"),
+        execve_fn: sym_resolve("execve"),
+        syscall_fn: sym_resolve("syscall"),
+        open_fn: sym_resolve("open"),
+        close_fn: sym_resolve("close"),
+        dup2_fn: sym_resolve("dup2"),
+        read_fn: sym_resolve("read"),
+        write_fn: sym_resolve("write"),
+        mknod_fn: sym_resolve("mknod"),
+        exit_fn: sym_resolve("_exit"),
+        mkdir_fn: sym_resolve("mkdir"),
+        unlink_fn: sym_resolve("unlink"),
+        lchown_fn: sym_resolve("lchown"),
+        symlink_fn: sym_resolve("symlink")
+    }
+}
+
+fn lx_make_symlink(s &LinuxSyms, target string, linkpath string) {
+    if ffi.is_null(s.symlink_fn) { << }
+    unsafe {
+        ct := ffi.cstring(&target)
+        cl := ffi.cstring(&linkpath)
+        _ := lx_unlink(s.unlink_fn, cl)
+        _ := lx_symlink(s.symlink_fn, ct, cl)
+        ffi.free(ct)
+        ffi.free(cl)
+    }
+}
+
+pub fn linux_umount_detach(target &string) {
+    if const @target_os != "linux" {
+        _ := target
+        <<
+    }
+    fn_u := sym_resolve("umount2")
+    if ffi.is_null(fn_u) {
+        <<
+    }
+    unsafe {
+        cs := ffi.cstring(target)
+        _ := lx_umount2(fn_u, cs, i32(MNT_DETACH))
+        ffi.free(cs)
+    }
+}
+
+fn lx_do_mount(s &LinuxSyms, src string, dst string, fstype string, flags int, data string) int {
+    if ffi.is_null(s.mount_fn) { << -1 }
+    unsafe {
+        cs := ffi.cstring(&src)
+        cd := ffi.cstring(&dst)
+        cf := ffi.cstring(&fstype)
+        cdata := ffi.cstring(&data)
+        rc := int(lx_mount(s.mount_fn, cs, cd, cf, u64(flags), cdata))
+        ffi.free(cs)
+        ffi.free(cd)
+        ffi.free(cf)
+        ffi.free(cdata)
+        << rc
+    }
+}
+
+fn lx_make_devnode(s &LinuxSyms, path string, mode int, major int, minor int) {
+    if ffi.is_null(s.mknod_fn) {
+        <<
+    }
+    dev := ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & 0xfff00) << 12)
+    unsafe {
+        cp := ffi.cstring(&path)
+        _ := lx_mknod(s.mknod_fn, cp, u32(mode), u64(dev))
+        ffi.free(cp)
+    }
+}
+
+fn lx_mkdir_p_raw(s &LinuxSyms, path string) {
+    if ffi.is_null(s.mkdir_fn) {
+        <<
+    }
+    unsafe {
+        cp := ffi.cstring(&path)
+        _ := lx_mkdir(s.mkdir_fn, cp, u32(493)) // 0755
+        ffi.free(cp)
+    }
+}
+
+// Compile-time linear obligation for Linux mount points.
+// Must either commit() to hand ownership to the running shim, or rollback()
+// to detach the mount and avoid zombie mounts on failure.
+@obligation
+pub struct MountObligation {
+    pub target string
+    pub mounted bool
+}
+
+pub fn (m MountObligation) commit() {
+    _ := m.target
+    _ := m.mounted
+}
+
+pub fn (m MountObligation) rollback() {
+    if m.mounted {
+        linux_umount_detach(&m.target)
+    }
+}

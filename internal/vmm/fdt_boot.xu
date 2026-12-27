@@ -1,0 +1,505 @@
+@internal/vmm
+
+#compress/gzip
+#errors
+#ffi
+
+// Pure-Xu VMM Physical Memory Map & Boot Constants (ARM64 virt & x86_64)
+pub const VMM_GICD_BASE = 0x08000000
+
+pub const VMM_GICD_SIZE = 0x00010000
+
+pub const VMM_GICR_BASE = 0x080A0000
+
+pub const VMM_GICR_SIZE = 0x00020000
+
+pub const VMM_UART_BASE = 0x09000000
+
+pub const VMM_UART_SIZE = 0x00000100
+
+pub const VMM_UART_IRQ = 33
+
+pub const VMM_VIRTIO_BLK_BASE = 0x0a000000
+
+pub const VMM_VIRTIO_9P_BASE = 0x0a000200
+
+pub const VMM_VIRTIO_NET_BASE = 0x0a000400
+
+pub const VMM_VIRTIO_RNG_BASE = 0x0a000600
+
+pub const VMM_VIRTIO_SIZE = 0x00000200
+
+pub const VMM_VIRTIO_BLK_IRQ = 48
+
+pub const VMM_VIRTIO_9P_IRQ = 49
+
+pub const VMM_VIRTIO_NET_IRQ = 50
+
+pub const VMM_VIRTIO_RNG_IRQ = 51
+
+pub const VMM_RAM_BASE = 0x40000000
+
+pub const VMM_KERNEL_OFF = 0x00200000
+
+pub const VMM_INITRD_OFF = 0x04000000
+
+pub const VMM_DTB_OFF = 0x07e00000
+
+// x86_64 direct-boot VirtIO-MMIO base addresses (IRQ 5..8)
+pub const VMM_X64_VIRTIO_BLK_BASE = 0xd0000000
+
+pub const VMM_X64_VIRTIO_9P_BASE = 0xd0000200
+
+pub const VMM_X64_VIRTIO_NET_BASE = 0xd0000400
+
+pub const VMM_X64_VIRTIO_RNG_BASE = 0xd0000600
+
+// ===== Little/Big-Endian Binary Helpers (Shared across VMM modules) =====
+
+pub fn vmm_u16_le(s &string, off int) int {
+    if off < 0 || off + 2 > s.len { << 0 }
+    << ((*s)[off] & 255) | (((*s)[off + 1] & 255) << 8)
+}
+
+pub fn vmm_u32_le(s &string, off int) int {
+    if off < 0 || off + 4 > s.len { << 0 }
+    b0 := (*s)[off] & 255
+    b1 := (*s)[off + 1] & 255
+    b2 := (*s)[off + 2] & 255
+    b3 := (*s)[off + 3] & 255
+    << b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn vmm_u64_le(s &string, off int) int {
+    lo := vmm_u32_le(s, off)
+    hi := vmm_u32_le(s, off + 4)
+    << (lo & 0xffffffff) | (hi << 32)
+}
+
+pub fn vmm_u16_be(s &string, off int) int {
+    if off < 0 || off + 2 > s.len { << 0 }
+    << (((*s)[off] & 255) << 8) | ((*s)[off + 1] & 255)
+}
+
+pub fn vmm_u32_be(s &string, off int) int {
+    if off < 0 || off + 4 > s.len { << 0 }
+    b0 := (*s)[off] & 255
+    b1 := (*s)[off + 1] & 255
+    b2 := (*s)[off + 2] & 255
+    b3 := (*s)[off + 3] & 255
+    << (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn vmm_push_u16_le(out $&string, v int) {
+    out.push_byte(v & 255)
+    out.push_byte((v >> 8) & 255)
+}
+
+pub fn vmm_push_u32_le(out $&string, v int) {
+    out.push_byte(v & 255)
+    out.push_byte((v >> 8) & 255)
+    out.push_byte((v >> 16) & 255)
+    out.push_byte((v >> 24) & 255)
+}
+
+pub fn vmm_push_u64_le(out $&string, v int) {
+    vmm_push_u32_le(out, v & 0xffffffff)
+    vmm_push_u32_le(out, (v >> 32) & 0xffffffff)
+}
+
+pub fn vmm_push_u16_be(out $&string, v int) {
+    out.push_byte((v >> 8) & 255)
+    out.push_byte(v & 255)
+}
+
+pub fn vmm_push_u32_be(out $&string, v int) {
+    out.push_byte((v >> 24) & 255)
+    out.push_byte((v >> 16) & 255)
+    out.push_byte((v >> 8) & 255)
+    out.push_byte(v & 255)
+}
+
+pub fn vmm_push_u64_be(out $&string, v int) {
+    vmm_push_u32_be(out, (v >> 32) & 0xffffffff)
+    vmm_push_u32_be(out, v & 0xffffffff)
+}
+
+pub fn vmm_push_cstr(out $&string, s string) {
+    for i in 0:s.len {
+        out.push_byte(s[i] & 255)
+    }
+    out.push_byte(0)
+}
+
+pub fn vmm_pad4(out $&string) {
+    while (out.len & 3) != 0 {
+        out.push_byte(0)
+    }
+}
+
+// ===== ARM64 Kernel Image / EFI zboot Extractor =====
+
+pub fn extract_arm64_kernel_image(raw &string) string {
+    if raw.len < 64 {
+        >> errors.new("vmm: kernel image too small")
+    }
+    // Check raw ARM64 Image magic "ARMd" (0x644d5241) at offset 0x38
+    if vmm_u32_le(raw, 0x38) == 0x644d5241 {
+        << raw + ""
+    }
+    // Check EFI zboot header: "MZ" at 0..2, "zimg" at 4..8
+    b0 := (*raw)[0] & 255
+    b1 := (*raw)[1] & 255
+    if b0 == 77 && b1 == 90 && (*raw)[4] == 122 && (*raw)[5] == 105 && (*raw)[6] == 109 && (*raw)[7] == 103 {
+        off := vmm_u32_le(raw, 8)
+        sz := vmm_u32_le(raw, 12)
+        if off <= 0 || sz <= 0 || off + sz > raw.len {
+            >> errors.new("vmm: invalid EFI zboot payload bounds")
+        }
+        payload := (*raw)[off:(off + sz)]
+        img := gzip.decompress(&payload) >>> (e) {
+            >> errors.new("vmm: failed to decompress zboot gzip kernel: " + e.msg())
+        }
+        if img.len < 64 || vmm_u32_le(&img, 0x38) != 0x644d5241 {
+            >> errors.new("vmm: decompressed zboot kernel is not a valid ARM64 Image")
+        }
+        << img
+    }
+    // Check plain gzip Image.gz
+    if b0 == 0x1f && b1 == 0x8b {
+        img := gzip.decompress(raw) >>>
+        if img.len >= 64 && vmm_u32_le(&img, 0x38) == 0x644d5241 {
+            << img
+        }
+    }
+    >> errors.new("vmm: unsupported ARM64 kernel format")
+}
+
+pub fn arm64_kernel_text_offset(img &string) int {
+    if img.len < 64 { << 0 }
+    img_sz := vmm_u64_le(img, 16)
+    if img_sz == 0 { << 0x80000 }
+    << vmm_u64_le(img, 8)
+}
+
+// ===== Pure-Xu Flattened Device Tree (FDT v17) Builder =====
+
+struct FdtBuilder {
+    structs string
+    strtab string
+}
+
+fn new_fdt_builder() FdtBuilder {
+    << FdtBuilder{structs: "", strtab: ""}
+}
+
+fn fdt_intern_str(f $&FdtBuilder, name string) int {
+    // Search existing NUL-terminated entries
+    $i := 0
+    while i < f.strtab.len {
+        $j := i
+        while j < f.strtab.len && (f.strtab[j] & 255) != 0 {
+            j += 1
+        }
+        if (j - i) == name.len {
+            $eq := true
+            for k in 0:name.len {
+                if (f.strtab[i + k] & 255) != (name[k] & 255) {
+                    eq = false
+                    <-
+                }
+            }
+            if eq { << i }
+        }
+        i = j + 1
+    }
+    off := f.strtab.len
+    vmm_push_cstr($&f.strtab, name)
+    << off
+}
+
+fn fdt_begin_node(f $&FdtBuilder, name string) {
+    vmm_push_u32_be($&f.structs, 1)
+    vmm_push_cstr($&f.structs, name)
+    vmm_pad4($&f.structs)
+}
+
+fn fdt_end_node(f $&FdtBuilder) {
+    vmm_push_u32_be($&f.structs, 2)
+}
+
+fn fdt_prop_raw(f $&FdtBuilder, name string, data &string) {
+    soff := fdt_intern_str(f, name)
+    vmm_push_u32_be($&f.structs, 3)
+    vmm_push_u32_be($&f.structs, data.len)
+    vmm_push_u32_be($&f.structs, soff)
+    f.structs = f.structs + *data
+    vmm_pad4($&f.structs)
+}
+
+fn fdt_prop_empty(f $&FdtBuilder, name string) {
+    empty := ""
+    fdt_prop_raw(f, name, &empty)
+}
+
+fn fdt_prop_str(f $&FdtBuilder, name string, val string) {
+    $d := ""
+    vmm_push_cstr($&d, val)
+    fdt_prop_raw(f, name, &d)
+}
+
+fn fdt_prop_u32(f $&FdtBuilder, name string, val int) {
+    $d := ""
+    vmm_push_u32_be($&d, val)
+    fdt_prop_raw(f, name, &d)
+}
+
+fn fdt_prop_u64(f $&FdtBuilder, name string, val int) {
+    $d := ""
+    vmm_push_u64_be($&d, val)
+    fdt_prop_raw(f, name, &d)
+}
+
+fn fdt_prop_reg2(f $&FdtBuilder, addr int, size int) {
+    $d := ""
+    vmm_push_u64_be($&d, addr)
+    vmm_push_u64_be($&d, size)
+    fdt_prop_raw(f, "reg", &d)
+}
+
+fn fdt_prop_spi_irq(f $&FdtBuilder, spi int) {
+    $d := ""
+    vmm_push_u32_be($&d, 0)   // GIC_SPI
+    vmm_push_u32_be($&d, spi)
+    vmm_push_u32_be($&d, 4)   // IRQ_TYPE_LEVEL_HIGH
+    fdt_prop_raw(f, "interrupts", &d)
+}
+
+fn fdt_add_virtio_mmio_node(f $&FdtBuilder, node_name string, base int, spi int) {
+    fdt_begin_node(f, node_name)
+    fdt_prop_str(f, "compatible", "virtio,mmio")
+    fdt_prop_reg2(f, base, VMM_VIRTIO_SIZE)
+    fdt_prop_spi_irq(f, spi)
+    fdt_prop_empty(f, "dma-coherent")
+    fdt_end_node(f)
+}
+
+fn fdt_finish(f $&FdtBuilder) string {
+    vmm_push_u32_be($&f.structs, 9) // FDT_END
+    off_rsv := 40
+    off_struct := 56
+    off_str := off_struct + f.structs.len
+    tot := off_str + f.strtab.len
+    $out := ""
+    vmm_push_u32_be($&out, 0xd00dfeed)
+    vmm_push_u32_be($&out, tot)
+    vmm_push_u32_be($&out, off_struct)
+    vmm_push_u32_be($&out, off_str)
+    vmm_push_u32_be($&out, off_rsv)
+    vmm_push_u32_be($&out, 17) // version
+    vmm_push_u32_be($&out, 16) // last_comp_version
+    vmm_push_u32_be($&out, 0)  // boot_cpuid_phys
+    vmm_push_u32_be($&out, f.strtab.len)
+    vmm_push_u32_be($&out, f.structs.len)
+    // Empty 16-byte memory reservation terminator at offset 40..56
+    vmm_push_u64_be($&out, 0)
+    vmm_push_u64_be($&out, 0)
+    $full := out + f.structs + f.strtab
+    << full
+}
+
+pub fn build_arm64_virt_dtb(ram_size int, initrd_gpa int, initrd_end_gpa int, bootargs string) string {
+    $f := new_fdt_builder()
+    fdt_begin_node($&f, "")
+    fdt_prop_str($&f, "compatible", "linux,dummy-virt")
+    fdt_prop_u32($&f, "#address-cells", 2)
+    fdt_prop_u32($&f, "#size-cells", 2)
+    fdt_prop_u32($&f, "interrupt-parent", 1)
+
+    // chosen
+    fdt_begin_node($&f, "chosen")
+    fdt_prop_str($&f, "bootargs", bootargs)
+    fdt_prop_str($&f, "stdout-path", "/uart@9000000")
+    if initrd_end_gpa > initrd_gpa {
+        fdt_prop_u64($&f, "linux,initrd-start", initrd_gpa)
+        fdt_prop_u64($&f, "linux,initrd-end", initrd_end_gpa)
+    }
+    fdt_end_node($&f)
+
+    // memory@40000000
+    fdt_begin_node($&f, "memory@40000000")
+    fdt_prop_str($&f, "device_type", "memory")
+    fdt_prop_reg2($&f, VMM_RAM_BASE, ram_size)
+    fdt_end_node($&f)
+
+    // cpus
+    fdt_begin_node($&f, "cpus")
+    fdt_prop_u32($&f, "#address-cells", 1)
+    fdt_prop_u32($&f, "#size-cells", 0)
+    fdt_begin_node($&f, "cpu@0")
+    fdt_prop_str($&f, "device_type", "cpu")
+    fdt_prop_str($&f, "compatible", "arm,arm-v8")
+    fdt_prop_u32($&f, "reg", 0)
+    fdt_end_node($&f)
+    fdt_end_node($&f)
+
+    // psci
+    fdt_begin_node($&f, "psci")
+    fdt_prop_str($&f, "compatible", "arm,psci-0.2")
+    fdt_prop_str($&f, "method", "hvc")
+    fdt_end_node($&f)
+
+    // GICv3 interrupt controller
+    fdt_begin_node($&f, "intc@8000000")
+    fdt_prop_str($&f, "compatible", "arm,gic-v3")
+    fdt_prop_u32($&f, "#interrupt-cells", 3)
+    fdt_prop_empty($&f, "interrupt-controller")
+    fdt_prop_u32($&f, "phandle", 1)
+    $g_reg := ""
+    vmm_push_u64_be($&g_reg, VMM_GICD_BASE)
+    vmm_push_u64_be($&g_reg, VMM_GICD_SIZE)
+    vmm_push_u64_be($&g_reg, VMM_GICR_BASE)
+    vmm_push_u64_be($&g_reg, VMM_GICR_SIZE)
+    fdt_prop_raw($&f, "reg", &g_reg)
+    fdt_end_node($&f)
+
+    // ARMv8 architected timer (PPI 13/14/11/10 -> INTID 29/30/27/26)
+    fdt_begin_node($&f, "timer")
+    fdt_prop_str($&f, "compatible", "arm,armv8-timer")
+    fdt_prop_empty($&f, "always-on")
+    $t_irq := ""
+    vmm_push_u32_be($&t_irq, 1)
+    vmm_push_u32_be($&t_irq, 13)
+    vmm_push_u32_be($&t_irq, 4)
+    vmm_push_u32_be($&t_irq, 1)
+    vmm_push_u32_be($&t_irq, 14)
+    vmm_push_u32_be($&t_irq, 4)
+    vmm_push_u32_be($&t_irq, 1)
+    vmm_push_u32_be($&t_irq, 11)
+    vmm_push_u32_be($&t_irq, 4)
+    vmm_push_u32_be($&t_irq, 1)
+    vmm_push_u32_be($&t_irq, 10)
+    vmm_push_u32_be($&t_irq, 4)
+    fdt_prop_raw($&f, "interrupts", &t_irq)
+    fdt_end_node($&f)
+
+    // Fixed clock reference
+    fdt_begin_node($&f, "apb-pclk")
+    fdt_prop_str($&f, "compatible", "fixed-clock")
+    fdt_prop_u32($&f, "#clock-cells", 0)
+    fdt_prop_u32($&f, "clock-frequency", 3686400)
+    fdt_prop_u32($&f, "phandle", 2)
+    fdt_end_node($&f)
+
+    // 16550A UART console (ttyS0)
+    fdt_begin_node($&f, "uart@9000000")
+    fdt_prop_str($&f, "compatible", "ns16550a")
+    fdt_prop_reg2($&f, VMM_UART_BASE, VMM_UART_SIZE)
+    fdt_prop_u32($&f, "clock-frequency", 3686400)
+    fdt_prop_u32($&f, "reg-shift", 0)
+    fdt_prop_u32($&f, "reg-io-width", 1)
+    fdt_prop_spi_irq($&f, 1)
+    fdt_end_node($&f)
+
+    // 4 modern VirtIO-MMIO v2 transports (Blk, 9P, Net, RNG)
+    fdt_add_virtio_mmio_node($&f, "virtio_mmio@a000000", VMM_VIRTIO_BLK_BASE, 16)
+    fdt_add_virtio_mmio_node($&f, "virtio_mmio@a000200", VMM_VIRTIO_9P_BASE, 17)
+    fdt_add_virtio_mmio_node($&f, "virtio_mmio@a000400", VMM_VIRTIO_NET_BASE, 18)
+    fdt_add_virtio_mmio_node($&f, "virtio_mmio@a000600", VMM_VIRTIO_RNG_BASE, 19)
+
+    fdt_end_node($&f)
+    << fdt_finish($&f)
+}
+
+// ===== x86_64 Direct 64-bit Linux bzImage Boot Loader (for WHPX / Intel HVF / KVM) =====
+
+pub fn setup_x86_64_linux_boot(ram_hva c_ptr, ram_size int, bzimage &string, initrd &string, cmdline string) int {
+    if bzimage.len < 0x400 {
+        >> errors.new("vmm: bzImage too small")
+    }
+    if vmm_u32_le(bzimage, 0x202) != 0x53726448 {
+        >> errors.new("vmm: invalid bzImage HdrS signature")
+    }
+    $setup_sects := (*bzimage)[0x1f1] & 255
+    if setup_sects == 0 { setup_sects = 4 }
+    hdr_end := (setup_sects + 1) * 512
+    if hdr_end >= bzimage.len {
+        >> errors.new("vmm: bzImage setup header exceeds file")
+    }
+    kernel_gpa := 0x00100000
+    initrd_gpa := 0x04000000
+    bp_gpa := 0x00007000
+    cmd_gpa := 0x00020000
+    gdt_gpa := 0x00001000
+    pml4_gpa := 0x00009000
+    pdpt_gpa := 0x0000a000
+    pd0_gpa := 0x0000b000
+
+    k_len := bzimage.len - hdr_end
+    if kernel_gpa + k_len >= initrd_gpa || initrd_gpa + initrd.len >= ram_size {
+        >> errors.new("vmm: guest RAM too small for x86_64 kernel/initrd")
+    }
+    unsafe {
+        // 1. Copy protected-mode kernel payload to 0x100000
+        k_src := c_ptr(int(ffi.str_ptr(bzimage)) + hdr_end)
+        ffi.memcpy(c_ptr(int(ram_hva) + kernel_gpa), k_src, k_len)
+
+        // 2. Copy initrd to 0x04000000
+        if initrd.len > 0 {
+            ffi.memcpy(c_ptr(int(ram_hva) + initrd_gpa), ffi.str_ptr(initrd), initrd.len)
+        }
+
+        // 3. Copy cmdline to 0x20000
+        ffi.memset(c_ptr(int(ram_hva) + cmd_gpa), 0, 4096)
+        ffi.memcpy(c_ptr(int(ram_hva) + cmd_gpa), ffi.str_ptr(&cmdline), cmdline.len)
+
+        // 4. Write Linux zero-page boot_params at 0x7000
+        bp := c_ptr(int(ram_hva) + bp_gpa)
+        ffi.memset(bp, 0, 4096)
+        hdr_copy_len := 0x290 - 0x1f1
+        if 0x290 <= bzimage.len {
+            ffi.memcpy(c_ptr(int(bp) + 0x1f1), c_ptr(int(ffi.str_ptr(bzimage)) + 0x1f1), hdr_copy_len)
+        }
+        ffi.write_u8(bp, 0x210, u8(0xff))            // type_of_loader = undefined
+        ffi.write_u8(bp, 0x211, u8(0x81))            // LOADED_HIGH | KEEP_SEGMENTS
+        ffi.write_u32(bp, 0x218, u32(initrd_gpa))    // ramdisk_image
+        ffi.write_u32(bp, 0x21c, u32(initrd.len))    // ramdisk_size
+        ffi.write_u32(bp, 0x228, u32(cmd_gpa))       // cmd_line_ptr
+        ffi.write_u32(bp, 0x238, u32(cmdline.len))   // cmdline_size
+
+        // e820 table (2 entries: 0..640KiB RAM, 1MiB..ram_size RAM)
+        ffi.write_u8(bp, 0x1e8, u8(2))
+        e0 := c_ptr(int(bp) + 0x2d0)
+        ffi.write_u64(e0, 0, u64(0))
+        ffi.write_u64(e0, 8, u64(0x9fc00))
+        ffi.write_u32(e0, 16, u32(1))
+        e1 := c_ptr(int(bp) + 0x2d0 + 20)
+        ffi.write_u64(e1, 0, u64(0x100000))
+        ffi.write_u64(e1, 8, u64(ram_size - 0x100000))
+        ffi.write_u32(e1, 16, u32(1))
+
+        // 5. Minimal 64-bit GDT at 0x1000 (null, code64=0x08, data64=0x10)
+        gdt := c_ptr(int(ram_hva) + gdt_gpa)
+        ffi.memset(gdt, 0, 64)
+        ffi.write_u64(gdt, 8, u64(0x00af9a000000ffff))
+        ffi.write_u64(gdt, 16, u64(0x00cf92000000ffff))
+
+        // 6. Identity-mapped 4-level page tables covering 0..4 GiB with 2 MiB pages
+        pml4 := c_ptr(int(ram_hva) + pml4_gpa)
+        pdpt := c_ptr(int(ram_hva) + pdpt_gpa)
+        ffi.memset(pml4, 0, 4096)
+        ffi.memset(pdpt, 0, 4096)
+        ffi.write_u64(pml4, 0, u64(pdpt_gpa | 3))
+        for p in 0:4 {
+            pd_gpa := pd0_gpa + p * 4096
+            ffi.write_u64(pdpt, p * 8, u64(pd_gpa | 3))
+            pd := c_ptr(int(ram_hva) + pd_gpa)
+            ffi.memset(pd, 0, 4096)
+            for i in 0:512 {
+                addr := (p * 0x40000000) + (i * 0x200000)
+                ffi.write_u64(pd, i * 8, u64(addr | 0x83))
+            }
+        }
+    }
+    << kernel_gpa + 0x200
+}

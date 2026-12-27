@@ -1,0 +1,142 @@
+@internal/daemon
+
+#encoding/json
+#internal/core
+#strings
+
+pub fn sync_config_to_vm(cfg &core.EngineConfig) {
+    if const @target_os == "linux" {
+        _ := cfg
+        <<
+    }
+    if !machine_ping(cfg) { << }
+    cp := core.config_path_for(&cfg.root_dir)
+    raw := core.try_read_str(&cp)
+    if raw.len == 0 { << }
+    body := "{\"config_xun\":" + json.quote(&raw) + "}"
+    _ := try_vm_post(cfg, "/xubox/v1/config_sync", &body)
+}
+
+pub fn import_host_containers_to_vm(cfg &core.EngineConfig) {
+    if const @target_os == "linux" {
+        _ := cfg
+        <<
+    }
+    if !machine_ping(cfg) { << }
+    cids := core.list_container_ids(&cfg.root_dir)
+    for i in 0:cids.len {
+        id := cids[i] + ""
+        cp := core.container_config_path(&cfg.root_dir, &id)
+        sp_raw := core.try_read_str(&cp)
+        if sp_raw.len == 0 { -> }
+        stp := core.container_state_path(&cfg.root_dir, &id)
+        st_raw := core.try_read_str(&stp)
+        body := "{\"id\":" + json.quote(&id) +
+                ",\"config_xun\":" + json.quote(&sp_raw) +
+                ",\"state_xun\":" + json.quote(&st_raw) + "}"
+        _ := try_vm_post(cfg, "/xubox/v1/containers/import", &body)
+    }
+}
+
+fn str_list_contains(items &[]string, target &string) bool {
+    for i in 0:items.len {
+        if items[i] == *target { << true }
+    }
+    << false
+}
+
+pub fn sync_vm_containers_to_host(cfg &core.EngineConfig) {
+    if const @target_os == "linux" {
+        _ := cfg
+        <<
+    }
+    if !machine_ping(cfg) { << }
+    r := try_vm_get(cfg, "/xubox/v1/containers/export")
+    if r.status_code() != 200 { << }
+    rb := r.body()
+    d := json.parse(&rb)
+    if !d.ok() || !d.is_list(d.root()) { << }
+
+    $remote_ids := []string{}
+    for i in 0:d.count(d.root()) {
+        it := d.at(d.root(), i)
+        cid := core.json_get_str(&d, it, "Id", "")
+        if cid.len == 0 { -> }
+        remote_ids.push(cid + "")
+        csub := "containers/" + cid
+        cdir := core.path_join2(&cfg.root_dir, &csub)
+        _ := core.try_mkdir_all(&cdir)
+        cfg_xun := core.json_get_str(&d, it, "ConfigXun", "")
+        st_xun := core.json_get_str(&d, it, "StateXun", "")
+        if cfg_xun.len > 0 {
+            cp := core.container_config_path(&cfg.root_dir, &cid)
+            if core.try_read_str(&cp) != cfg_xun {
+                _ := core.write_text_atomic(cp, &cfg_xun) >>> (e) {
+                    _ := e.msg()
+                    ->
+                }
+            }
+        }
+        if st_xun.len > 0 {
+            stp := core.container_state_path(&cfg.root_dir, &cid)
+            if core.try_read_str(&stp) != st_xun {
+                _ := core.write_text_atomic(stp, &st_xun) >>> (e) {
+                    _ := e.msg()
+                    ->
+                }
+            }
+        }
+    }
+
+    // Remove host container directories no longer present in VM
+    local_ids := core.list_container_ids(&cfg.root_dir)
+    for i in 0:local_ids.len {
+        lid := local_ids[i] + ""
+        if !str_list_contains(&remote_ids, &lid) {
+            lsub := "containers/" + lid
+            ldir := core.path_join2(&cfg.root_dir, &lsub)
+            _ := core.try_remove_all(&ldir)
+        }
+    }
+
+    // Persist VM cluster state.xun to host ~/.xubox/cluster/state.xun
+    cr := try_vm_get(cfg, "/xubox/v1/cluster/status")
+    if cr.status_code() == 200 {
+        cb := cr.body()
+        cd := json.parse(&cb)
+        if cd.ok() {
+            sx := core.json_get_str(&cd, cd.root(), "StateXun", "")
+            if sx.len > 0 {
+                csub := "cluster"
+                cdir := core.path_join2(&cfg.root_dir, &csub)
+                _ := core.try_mkdir_all(&cdir)
+                sp_sub := "cluster/state.xun"
+                sp_p := core.path_join2(&cfg.root_dir, &sp_sub)
+                if core.try_read_str(&sp_p) != sx {
+                    _ := core.write_text_atomic(sp_p, &sx) >>> (e) {
+                        _ := e.msg()
+                        <<
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn mark_host_containers_stopped(root_dir &string) {
+    if const @target_os == "linux" {
+        _ := root_dir
+        <<
+    }
+    cids := core.list_container_ids(root_dir)
+    for i in 0:cids.len {
+        id := cids[i] + ""
+        $st := core.load_container_state(root_dir, &id)
+        if st.status == core.CTR_RUNNING {
+            st.status = core.CTR_STOPPED
+            st.pid = 0
+            st.shim_pid = 0
+            _ := core.try_save_container_state(root_dir, &st)
+        }
+    }
+}

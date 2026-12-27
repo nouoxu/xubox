@@ -1,0 +1,397 @@
+@internal/desktop
+
+#math
+#time
+#ui
+#ui/draw
+#ui/layout
+#ui/widgets
+
+pub fn try_table_selected_row(s $&widgets.Screen, id int) int {
+    << s.table_selected_row(id) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_screen_text(s $&widgets.Screen, id int) string {
+    << s.text_value(id) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn try_screen_selected(s $&widgets.Screen, id int) int {
+    << s.selected(id) >>> (e) {
+        _ := e.msg()
+        << 0
+    }
+}
+
+pub fn try_screen_toggle(s $&widgets.Screen, id int) bool {
+    << s.toggle_value(id) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+}
+
+pub fn try_screen_event(s $&widgets.Screen, ev &ui.Event) []widgets.Action {
+    << s.event(ev) >>> (e) {
+        _ := e.msg()
+        << []widgets.Action{}
+    }
+}
+
+pub fn try_set_text(s $&widgets.Screen, id int, txt string) {
+    s.set_text(id, txt) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_value(s $&widgets.Screen, id int, txt string) {
+    s.set_value(id, txt) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_enabled(s $&widgets.Screen, id int, en bool) {
+    s.set_enabled(id, en) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_read_only(s $&widgets.Screen, id int, ro bool) {
+    s.set_read_only(id, ro) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_selected_button(s $&widgets.Screen, id int, sel bool) {
+    s.set_selected_button(id, sel) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_badge_tone(s $&widgets.Screen, id int, tone int) {
+    s.set_badge_tone(id, tone) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_table_rows(s $&widgets.Screen, id int, rows int) {
+    s.set_table_rows(id, rows) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_table_cell_sparse(s $&widgets.Screen, id int, r int, c int, txt string) {
+    s.set_table_cell_sparse(id, r, c, txt) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_table_status(s $&widgets.Screen, id int, txt string) {
+    s.set_table_status(id, txt) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_selected(s $&widgets.Screen, id int, idx int) {
+    s.set_selected(id, idx) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_visible(s $&widgets.Screen, id int, vis bool) {
+    s.set_visible(id, vis) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_description(s $&widgets.Screen, id int, txt string) {
+    s.set_description(id, txt) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_field_decoration(s $&widgets.Screen, id int, dec &widgets.FieldDecoration) {
+    s.set_field_decoration(id, dec) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_table_header(s $&widgets.Screen, id int, col int, txt string) {
+    s.set_table_header(id, col, txt) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_option_text(s $&widgets.Screen, id int, idx int, txt string) {
+    s.set_option_text(id, idx, txt) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn xb_field_dec(label string, helper string) widgets.FieldDecoration {
+    $d := widgets.field_decoration(&label)
+    d.helper = helper + ""
+    d.error = ""
+    d.clearable = true
+    d.reserve_helper = false
+    d.floating = widgets.LABEL_STATIC
+    << d
+}
+
+pub fn xb_inline_dec(placeholder string) widgets.FieldDecoration {
+    $d := widgets.field_decoration(&placeholder)
+    d.helper = ""
+    d.error = ""
+    d.clearable = true
+    d.reserve_helper = false
+    d.floating = widgets.LABEL_NEVER
+    << d
+}
+
+pub fn try_screen_advance(s $&widgets.Screen, now time.Instant) time.Instant {
+    << s.advance(now) >>> (e) {
+        _ := e.msg()
+        << time.zero_instant()
+    }
+}
+
+pub fn try_screen_render(s $&widgets.Screen) {
+    _ := s.render() >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_layout_desktop_ui(m $&DesktopUI, s $&widgets.Screen) {
+    _ := layout_desktop_ui(m, s) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_request_of(ev &ui.Event, fallback_req ui.Request) ui.RequestResult {
+    << ui.request_of(ev) >>> (e) {
+        _ := e.msg()
+        << ui.RequestResult{request: fallback_req, status: ui.REQUEST_FAILED, value: ""}
+    }
+}
+
+pub fn try_file_paths(res &ui.RequestResult) []string {
+    << ui.file_paths(res) >>> (e) {
+        _ := e.msg()
+        << []string{}
+    }
+}
+
+pub fn try_patch_control(s $&widgets.Screen, id int, patch &widgets.ControlStylePatch) {
+    s.set_control_style_patch(id, patch) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+// ===== Ocean-Slate Developer Workbench Theme & Surface Patches =====
+
+fn apply_ocean_palette(c $&widgets.ControlStyle, is_input bool) {
+    c.palette.normal = draw.rgb(23, 31, 48)
+    c.palette.hovered = draw.rgb(32, 43, 66)
+    c.palette.pressed = draw.rgb(18, 24, 38)
+    c.palette.disabled = draw.rgb(18, 23, 35)
+    c.palette.foreground = draw.rgb(241, 245, 249)
+    c.palette.muted = draw.rgb(148, 163, 184)
+    c.palette.placeholder = draw.rgb(138, 153, 176)
+    c.palette.accent = draw.rgb(37, 99, 235)
+    c.palette.on_accent = draw.rgb(255, 255, 255)
+    c.palette.focus = draw.rgb(96, 165, 250)
+    c.palette.selection = draw.rgb(37, 99, 235)
+    c.palette.selection_text = draw.rgb(255, 255, 255)
+    c.palette.border = draw.rgb(44, 57, 80)
+    c.palette.invalid = draw.rgb(239, 68, 68)
+    c.palette.invalid_fill = draw.rgb(69, 18, 24)
+    if is_input {
+        c.palette.normal = draw.rgb(14, 20, 34)
+        c.palette.hovered = draw.rgb(19, 27, 45)
+        c.palette.read_only = draw.rgb(10, 14, 23)
+    }
+}
+
+pub fn xubox_dark_styles() widgets.Styles {
+    $st := widgets.dark_styles()
+    st.background = draw.rgb(11, 15, 24)
+    st.font = widgets.font_style(13.0)
+    apply_ocean_palette($&st.button, false)
+    apply_ocean_palette($&st.checkbox, false)
+    apply_ocean_palette($&st.input, true)
+    apply_ocean_palette($&st.text_area, true)
+    apply_ocean_palette($&st.progress, false)
+    apply_ocean_palette($&st.scroll, false)
+
+    st.button.font = widgets.font_style(13.0)
+    st.button.padding = layout.Insets{left: 10.0, top: 6.0, right: 10.0, bottom: 6.0}
+    st.button.icon_size = 15.0
+    st.button.gap = 6.0
+    st.button.min_width = 56.0
+    st.button.min_height = 34.0
+
+    st.input.font = widgets.font_style(13.0)
+    st.input.padding = layout.Insets{left: 10.0, top: 6.0, right: 10.0, bottom: 6.0}
+    st.input.min_height = 34.0
+
+    st.checkbox.font = widgets.font_style(13.0)
+    st.checkbox.padding = layout.Insets{left: 8.0, top: 5.0, right: 8.0, bottom: 5.0}
+
+    st.text_area.font = widgets.font_style(12.5)
+    st.text_area.padding = layout.Insets{left: 10.0, top: 8.0, right: 10.0, bottom: 8.0}
+
+    $hover := widgets.state_paint(widgets.STATE_HOVERED)
+    hover.unless = widgets.STATE_DISABLED | widgets.STATE_INVALID | widgets.STATE_READ_ONLY
+    hover.fields = widgets.PAINT_BORDER
+    hover.border = draw.rgb(96, 165, 250)
+    $focus := widgets.state_paint(widgets.STATE_FOCUSED)
+    focus.unless = widgets.STATE_DISABLED | widgets.STATE_INVALID
+    focus.fields = widgets.PAINT_BORDER
+    focus.border = draw.rgb(96, 165, 250)
+    st.button.states = [hover, focus]
+    st.input.states = [hover, focus]
+    st.text_area.states = [hover, focus]
+    st.button.radius = 7.0
+    st.input.radius = 7.0
+    st.text_area.radius = 8.0
+    << st
+}
+
+pub fn patch_sidebar_card(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS
+    p.normal = draw.rgb(14, 20, 32)
+    p.border = draw.rgb(32, 43, 64)
+    p.border_width = 1.0
+    p.radius = 0.0
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_panel_card(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS
+    p.normal = draw.rgb(17, 24, 39)
+    p.border = draw.rgb(38, 50, 72)
+    p.border_width = 1.0
+    p.radius = 10.0
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_console_area(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_FOREGROUND |
+               widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS |
+               widgets.STYLE_PATCH_FONT_SIZE
+    p.normal = draw.rgb(10, 14, 23)
+    p.hovered = draw.rgb(12, 17, 28)
+    p.foreground = draw.rgb(226, 232, 240)
+    p.border = draw.rgb(36, 48, 70)
+    p.border_width = 1.0
+    p.radius = 8.0
+    p.font_size = 12.5
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_primary_button(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_PRESSED |
+               widgets.STYLE_PATCH_DISABLED | widgets.STYLE_PATCH_FOREGROUND |
+               widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS
+    p.normal = draw.rgb(37, 99, 235)
+    p.hovered = draw.rgb(59, 130, 246)
+    p.pressed = draw.rgb(29, 78, 216)
+    p.disabled = draw.rgb(22, 32, 50)
+    p.foreground = draw.rgb(255, 255, 255)
+    p.border = draw.rgb(59, 130, 246)
+    p.border_width = 1.0
+    p.radius = 7.0
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_danger_outline_button(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_PRESSED |
+               widgets.STYLE_PATCH_FOREGROUND | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH |
+               widgets.STYLE_PATCH_RADIUS
+    p.normal = draw.rgba(127, 29, 29, 32)
+    p.hovered = draw.rgba(185, 28, 28, 72)
+    p.pressed = draw.rgba(153, 27, 27, 108)
+    p.foreground = draw.rgb(252, 165, 165)
+    p.border = draw.rgb(153, 45, 58)
+    p.border_width = 1.0
+    p.radius = 7.0
+    try_patch_control(s, id, &p)
+}
+
+pub fn style_sidebar_nav_button(s $&widgets.Screen, id int, active bool) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_PRESSED |
+               widgets.STYLE_PATCH_FOREGROUND | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH |
+               widgets.STYLE_PATCH_RADIUS | widgets.STYLE_PATCH_PADDING | widgets.STYLE_PATCH_ALIGN
+    p.align_x = 0.0
+    p.align_y = 0.5
+    p.padding = layout.Insets{left: 12.0, top: 6.0, right: 10.0, bottom: 6.0}
+    p.radius = 8.0
+    if active {
+        p.normal = draw.rgb(26, 44, 80)
+        p.hovered = draw.rgb(33, 55, 98)
+        p.pressed = draw.rgb(22, 38, 70)
+        p.foreground = draw.rgb(248, 250, 252)
+        p.border = draw.rgb(59, 130, 246)
+        p.border_width = 1.0
+    } else {
+        p.normal = draw.rgba(0, 0, 0, 0)
+        p.hovered = draw.rgb(22, 31, 48)
+        p.pressed = draw.rgb(26, 36, 56)
+        p.foreground = draw.rgb(156, 171, 194)
+        p.border = draw.rgba(0, 0, 0, 0)
+        p.border_width = 0.0
+    }
+    try_patch_control(s, id, &p)
+}
+
+pub fn cjk_aware_badge_size(s $&widgets.Screen, id int, txt &string, is_hostless bool) layout.Size {
+    b := s.badge_size(id) >>> (e) {
+        _ := e.msg()
+        << layout.Size{width: 84.0, height: 24.0}
+    }
+    if !is_hostless { << b }
+    $ascii_chars := 0.0
+    $cjk_chars := 0.0
+    for i in 0:txt.len {
+        by := txt[i] & 255
+        if by < 128 {
+            ascii_chars += 1.0
+        } else if (by & 192) != 128 {
+            cjk_chars += 1.0
+        }
+    }
+    w_cjk := cjk_chars * 13.0 + ascii_chars * 7.2
+    w_builtin := cjk_chars * 7.3 + ascii_chars * 7.2
+    << layout.Size{
+        width: math.max(b.width, 38.0 + 2.0 * w_cjk - w_builtin),
+        height: math.max(b.height, 24.0)
+    }
+}

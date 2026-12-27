@@ -1,0 +1,574 @@
+@internal/vmm
+
+#errors
+#ffi
+#internal/cli
+#internal/core
+#os
+#strconv
+#sync/pool
+#time
+
+// ===== Pure-Xu Hardware Hypervisor Backends (Zero C, Zero QEMU, Zero Third-Party) =====
+// - macOS ARM64: Hypervisor.framework (hv_vm_create + GICv3 + hv_vcpu_run)
+// - macOS x86_64: Hypervisor.framework (hv_vcpu_run)
+// - Windows: WinHvPlatform.dll (WHPX)
+// - Linux: /dev/kvm ioctl
+
+const HV_EXIT_CANCELED = 0
+
+const HV_EXIT_EXCEPTION = 1
+
+const HV_EXIT_VTIMER = 2
+
+const HV_REG_PC = 31
+
+const HV_REG_CPSR = 34
+
+const HV_SYS_REG_MPIDR_EL1 = 0xc005
+
+const HV_MEM_RWX = 7
+
+// PSCI 1.0 function IDs
+const PSCI_VERSION = 0x84000000
+
+const PSCI_MIGRATE_INFO_TYPE = 0x84000006
+
+const PSCI_SYSTEM_OFF = 0x84000008
+
+const PSCI_SYSTEM_RESET = 0x84000009
+
+const PSCI_FEATURES = 0x8400000a
+
+const SMCCC_VERSION = 0x80000000
+
+// Dynamic C-ABI signatures for Apple Hypervisor.framework (ARM64)
+extern "C" fn hv_vm_create_fn(fp c_ptr, config c_ptr) c_int = dynamic
+
+extern "C" fn hv_vm_destroy_fn(fp c_ptr) c_int = dynamic
+
+extern "C" fn hv_vm_alloc_fn(fp c_ptr, uvap c_ptr, size u64, flags u64) c_int = dynamic
+
+extern "C" fn hv_vm_dealloc_fn(fp c_ptr, uva c_ptr, size u64) c_int = dynamic
+
+extern "C" fn hv_vm_map_fn(fp c_ptr, uva c_ptr, ipa u64, size u64, flags u64) c_int = dynamic
+
+extern "C" fn hv_gic_cfg_create_fn(fp c_ptr) c_ptr = dynamic
+
+extern "C" fn hv_gic_cfg_set_addr_fn(fp c_ptr, cfg c_ptr, addr u64) c_int = dynamic
+
+extern "C" fn hv_gic_create_fn(fp c_ptr, cfg c_ptr) c_int = dynamic
+
+extern "C" fn hv_gic_set_spi_fn(fp c_ptr, intid u32, level u8) c_int = dynamic
+
+extern "C" fn hv_vcpu_create_fn(fp c_ptr, vcpu_out c_ptr, exit_out c_ptr, cfg c_ptr) c_int = dynamic
+
+extern "C" fn hv_vcpu_destroy_fn(fp c_ptr, vcpu u64) c_int = dynamic
+
+extern "C" fn hv_vcpu_get_reg_fn(fp c_ptr, vcpu u64, reg u32, val_out c_ptr) c_int = dynamic
+
+extern "C" fn hv_vcpu_set_reg_fn(fp c_ptr, vcpu u64, reg u32, val u64) c_int = dynamic
+
+extern "C" fn hv_vcpu_set_sys_reg_fn(fp c_ptr, vcpu u64, reg u16, val u64) c_int = dynamic
+
+extern "C" fn hv_vcpu_set_vtimer_mask_fn(fp c_ptr, vcpu u64, masked u8) c_int = dynamic
+
+extern "C" fn hv_vcpu_run_fn(fp c_ptr, vcpu u64) c_int = dynamic
+
+extern "C" fn hv_vcpus_exit_fn(fp c_ptr, vcpus c_ptr, count u32) c_int = dynamic
+
+// Dynamic C-ABI signatures for Linux /dev/kvm & Windows WHPX
+extern "C" fn kvm_open_fn(fp c_ptr, path c_ptr, flags c_int) c_int = dynamic
+
+extern "C" fn kvm_ioctl_fn(fp c_ptr, fd c_int, req u64, arg u64) c_int = dynamic
+
+extern "C" fn kvm_close_fn(fp c_ptr, fd c_int) c_int = dynamic
+
+extern "C" fn whp_create_part_fn(fp c_ptr, out c_ptr) c_int = dynamic
+
+extern "C" fn whp_delete_part_fn(fp c_ptr, part c_ptr) c_int = dynamic
+
+fn hv_sym(h c_ptr, name string) c_ptr {
+    unsafe {
+        p := ffi.dlsym(h, &name)
+        if ffi.is_null(p) {
+            >> errors.new("vmm: missing Hypervisor.framework symbol: " + name)
+        }
+        << p
+    }
+}
+
+fn hv_wake_worker(vcpu_ptr_i int, exit_fp_i int, wake_ch chan int, stop_ch chan int) {
+    vcpu_ptr := c_ptr(vcpu_ptr_i)
+    exit_fp := c_ptr(exit_fp_i)
+    while true {
+        select {
+            _ := <- stop_ch {
+                unsafe { _ := hv_vcpus_exit_fn(exit_fp, vcpu_ptr, u32(1)) }
+                <<
+            }
+            _ := <- wake_ch {
+                unsafe { _ := hv_vcpus_exit_fn(exit_fp, vcpu_ptr, u32(1)) }
+            }
+        }
+    }
+}
+
+fn vmm_update_spi(spi_fp c_ptr, intid int, level bool) {
+    $lv := u8(0)
+    if level { lv = u8(1) }
+    unsafe { _ := hv_gic_set_spi_fn(spi_fp, u32(intid), lv) }
+}
+
+fn vmm_sync_vio_irq(spi_fp c_ptr, d &VirtioMmioDev) {
+    vmm_update_spi(spi_fp, d.irq_intid, d.int_status != 0)
+}
+
+fn run_vmm_macos_arm64(root &string, api_port int, mem_mb int) int {
+    csub := "machine/cache"
+    cdir := core.path_join2(root, &csub)
+    vml_n := "vmlinuz-virt-aarch64"
+    mdl_n := "modloop-virt-aarch64"
+    ini_s := "machine/xubox-initrd.img"
+    log_s := "machine/vm.log"
+    vml_p := core.path_join2(&cdir, &vml_n)
+    mdl_p := core.path_join2(&cdir, &mdl_n)
+    ini_p := core.path_join2(root, &ini_s)
+    log_p := core.path_join2(root, &log_s)
+
+    vml_raw := os.read(vml_p) >>> (e) { >> errors.new("vmm: missing kernel: " + e.msg()) }
+    k_img := extract_arm64_kernel_image(&vml_raw) >>>
+    k_text_off := arm64_kernel_text_offset(&k_img)
+    initrd := os.read(ini_p) >>> (e) { >> errors.new("vmm: missing initrd: " + e.msg()) }
+    modloop := os.read(mdl_p) >>> (e) { >> errors.new("vmm: missing modloop: " + e.msg()) }
+
+    $ram_mb := mem_mb
+    if ram_mb < 256 { ram_mb = 256 }
+    if ram_mb > 8192 { ram_mb = 8192 }
+    ram_size := ram_mb * 1024 * 1024
+    initrd_gpa := VMM_RAM_BASE + VMM_INITRD_OFF
+    initrd_end := initrd_gpa + initrd.len
+    if VMM_INITRD_OFF + initrd.len + 0x1000000 >= ram_size {
+        >> errors.new("vmm: guest RAM too small for initrd")
+    }
+    host_epoch := time.now_time().sec
+    bootargs := "console=ttyS0,115200 earlycon=uart,mmio,0x09000000 panic=0 xubox_epoch=" + strconv.itoa(host_epoch)
+    dtb := build_arm64_virt_dtb(ram_size, initrd_gpa, initrd_end, bootargs)
+
+    // Load Apple Hypervisor.framework dynamically (zero C wrapper)
+    fw_path := "/System/Library/Frameworks/Hypervisor.framework/Hypervisor"
+    $hv := ffi.null()
+    unsafe { hv = ffi.dlopen(&fw_path) }
+    if ffi.is_null(hv) {
+        >> errors.new("vmm: failed to load Apple Hypervisor.framework")
+    }
+    f_vm_create := hv_sym(hv, "hv_vm_create") >>>
+    f_vm_destroy := hv_sym(hv, "hv_vm_destroy") >>>
+    f_vm_alloc := hv_sym(hv, "hv_vm_allocate") >>>
+    f_vm_dealloc := hv_sym(hv, "hv_vm_deallocate") >>>
+    f_vm_map := hv_sym(hv, "hv_vm_map") >>>
+    f_gic_cfg := hv_sym(hv, "hv_gic_config_create") >>>
+    f_gic_dist := hv_sym(hv, "hv_gic_config_set_distributor_base") >>>
+    f_gic_redist := hv_sym(hv, "hv_gic_config_set_redistributor_base") >>>
+    f_gic_create := hv_sym(hv, "hv_gic_create") >>>
+    f_gic_spi := hv_sym(hv, "hv_gic_set_spi") >>>
+    f_vcpu_create := hv_sym(hv, "hv_vcpu_create") >>>
+    f_vcpu_destroy := hv_sym(hv, "hv_vcpu_destroy") >>>
+    f_get_reg := hv_sym(hv, "hv_vcpu_get_reg") >>>
+    f_set_reg := hv_sym(hv, "hv_vcpu_set_reg") >>>
+    f_set_sys := hv_sym(hv, "hv_vcpu_set_sys_reg") >>>
+    f_vtimer_mask := hv_sym(hv, "hv_vcpu_set_vtimer_mask") >>>
+    f_run := hv_sym(hv, "hv_vcpu_run") >>>
+    f_exit := hv_sym(hv, "hv_vcpus_exit") >>>
+
+    // Create VM instance
+    unsafe {
+        rc := int(hv_vm_create_fn(f_vm_create, ffi.null()))
+        if rc != 0 {
+            >> errors.new("vmm: hv_vm_create failed (rc=" + strconv.itoa(rc) + ") — ensure com.apple.security.hypervisor entitlement")
+        }
+    }
+
+    // Create hardware-accelerated GICv3 interrupt controller
+    unsafe {
+        gcfg := hv_gic_cfg_create_fn(f_gic_cfg)
+        _ := hv_gic_cfg_set_addr_fn(f_gic_dist, gcfg, u64(VMM_GICD_BASE))
+        _ := hv_gic_cfg_set_addr_fn(f_gic_redist, gcfg, u64(VMM_GICR_BASE))
+        rc := int(hv_gic_create_fn(f_gic_create, gcfg))
+        if rc != 0 {
+            _ := hv_vm_destroy_fn(f_vm_destroy)
+            >> errors.new("vmm: hv_gic_create failed (rc=" + strconv.itoa(rc) + ")")
+        }
+    }
+
+    // Allocate and map guest RAM
+    $ram_hva := ffi.null()
+    unsafe {
+        ram_ptr_box := ffi.calloc(8)
+        rc := int(hv_vm_alloc_fn(f_vm_alloc, ram_ptr_box, u64(ram_size), u64(0)))
+        if rc == 0 {
+            ram_hva = ffi.read_ptr(ram_ptr_box, 0)
+        }
+        ffi.free(ram_ptr_box)
+        if rc != 0 || ffi.is_null(ram_hva) {
+            _ := hv_vm_destroy_fn(f_vm_destroy)
+            >> errors.new("vmm: hv_vm_allocate failed")
+        }
+        rc_m := int(hv_vm_map_fn(f_vm_map, ram_hva, u64(VMM_RAM_BASE), u64(ram_size), u64(HV_MEM_RWX)))
+        if rc_m != 0 {
+            _ := hv_vm_dealloc_fn(f_vm_dealloc, ram_hva, u64(ram_size))
+            _ := hv_vm_destroy_fn(f_vm_destroy)
+            >> errors.new("vmm: hv_vm_map failed")
+        }
+        // Copy kernel Image, initrd, and FDT into guest physical memory
+        ffi.memcpy(c_ptr(int(ram_hva) + VMM_KERNEL_OFF), ffi.str_ptr(&k_img), k_img.len)
+        ffi.memcpy(c_ptr(int(ram_hva) + VMM_INITRD_OFF), ffi.str_ptr(&initrd), initrd.len)
+        ffi.memcpy(c_ptr(int(ram_hva) + VMM_DTB_OFF), ffi.str_ptr(&dtb), dtb.len)
+    }
+
+    // Copy modloop squashfs into unmanaged C heap buffer for zero-copy VirtIO-Blk reads
+    modloop_len := modloop.len
+    $modloop_ptr := ffi.null()
+    unsafe {
+        modloop_ptr = ffi.malloc(modloop_len)
+        ffi.memcpy(modloop_ptr, ffi.str_ptr(&modloop), modloop_len)
+    }
+
+    // Initialize pure-Xu virtual devices
+    $uart := new_uart16550(&log_p)
+    $blk_dev := new_virtio_blk_dev(VMM_VIRTIO_BLK_IRQ, modloop_len)
+    $p9_dev := new_virtio_9p_dev(VMM_VIRTIO_9P_IRQ, "hostshare")
+    $p9_st := new_p9_state("/Users")
+    $net_dev := new_virtio_net_dev(VMM_VIRTIO_NET_IRQ)
+    $rng_dev := new_virtio_rng_dev(VMM_VIRTIO_RNG_IRQ)
+
+    // Channels between pinned vCPU OS thread and M:N NAT worker
+    tx_ch := chan string{cap: 1024}
+    rx_ch := chan string{cap: 1024}
+    wake_ch := chan int{cap: 8}
+    nat_stop := chan int{cap: 1}
+    wake_stop := chan int{cap: 1}
+
+    // Create vCPU on current (main) OS thread BEFORE spawning background workers
+    $vcpu_box := ffi.null()
+    $exit_ptr := ffi.null()
+    $vcpu_id := 0
+    unsafe {
+        vcpu_box = ffi.calloc(8)
+        exit_box := ffi.calloc(8)
+        rc := int(hv_vcpu_create_fn(f_vcpu_create, vcpu_box, exit_box, ffi.null()))
+        if rc == 0 {
+            vcpu_id = int(ffi.read_u64(vcpu_box, 0))
+            exit_ptr = ffi.read_ptr(exit_box, 0)
+        }
+        ffi.free(exit_box)
+        if rc != 0 || ffi.is_null(exit_ptr) {
+            ffi.free(vcpu_box)
+            ffi.free(modloop_ptr)
+            _ := hv_vm_dealloc_fn(f_vm_dealloc, ram_hva, u64(ram_size))
+            _ := hv_vm_destroy_fn(f_vm_destroy)
+            >> errors.new("vmm: hv_vcpu_create failed")
+        }
+        _ := hv_vcpu_set_sys_reg_fn(f_set_sys, u64(vcpu_id), u16(HV_SYS_REG_MPIDR_EL1), u64(0x80000000))
+        _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(HV_REG_CPSR), u64(0x3c5))
+        _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(HV_REG_PC), u64(VMM_RAM_BASE + VMM_KERNEL_OFF + k_text_off))
+        _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(0), u64(VMM_RAM_BASE + VMM_DTB_OFF))
+        _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(1), u64(0))
+        _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(2), u64(0))
+        _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(3), u64(0))
+    }
+
+    // Start M:N NAT & vCPU-wake coroutines (main thread never parks on channels!)
+    _ := pool.set_max_procs(4)
+    xu run_vmm_nat_worker(api_port, 23750, tx_ch, rx_ch, wake_ch, nat_stop)
+    xu hv_wake_worker(int(vcpu_box), int(f_exit), wake_ch, wake_stop)
+
+    $val_box := ffi.null()
+    unsafe { val_box = ffi.calloc(8) }
+
+    // Non-yielding pinned vCPU run loop
+    $running := true
+    while running {
+        if vio_net_drain_rx($&net_dev, ram_hva, VMM_RAM_BASE, ram_size, rx_ch) {
+            vmm_sync_vio_irq(f_gic_spi, &net_dev)
+        }
+        $rc := 0
+        unsafe { rc = int(hv_vcpu_run_fn(f_run, u64(vcpu_id))) }
+        if rc != 0 {
+            <-
+        }
+        $reason := 0
+        unsafe { reason = int(ffi.read_u32(exit_ptr, 0)) }
+        if reason == HV_EXIT_CANCELED {
+            ->
+        }
+        if reason == HV_EXIT_VTIMER {
+            unsafe { _ := hv_vcpu_set_vtimer_mask_fn(f_vtimer_mask, u64(vcpu_id), u8(0)) }
+            ->
+        }
+        if reason != HV_EXIT_EXCEPTION {
+            <-
+        }
+        $esr := 0
+        $ipa := 0
+        unsafe {
+            esr = int(ffi.read_u64(exit_ptr, 8))
+            ipa = int(ffi.read_u64(exit_ptr, 24))
+        }
+        ec := (esr >> 26) & 0x3f
+        if ec == 0x24 {
+            // Data Abort from lower EL (MMIO access)
+            is_write := ((esr >> 6) & 1) != 0
+            sas := (esr >> 22) & 3
+            acc_size := 1 << sas
+            srt := (esr >> 16) & 0x1f
+            $wval := 0
+            if is_write && srt < 31 {
+                unsafe {
+                    _ := hv_vcpu_get_reg_fn(f_get_reg, u64(vcpu_id), u32(srt), val_box)
+                    wval = int(ffi.read_u64(val_box, 0))
+                }
+            }
+            $rval := 0
+            if ipa >= VMM_UART_BASE && ipa < VMM_UART_BASE + VMM_UART_SIZE {
+                off := ipa - VMM_UART_BASE
+                if is_write { uart_mmio_write($&uart, off, wval) }
+                else { rval = uart_mmio_read($&uart, off) }
+                vmm_update_spi(f_gic_spi, VMM_UART_IRQ, uart.tx_irq_pending)
+            } else if ipa >= VMM_VIRTIO_BLK_BASE && ipa < VMM_VIRTIO_BLK_BASE + VMM_VIRTIO_SIZE {
+                off := ipa - VMM_VIRTIO_BLK_BASE
+                if is_write {
+                    q := vio_mmio_write($&blk_dev, off, wval)
+                    if q >= 0 {
+                        vio_blk_process($&blk_dev, ram_hva, VMM_RAM_BASE, ram_size, modloop_ptr, modloop_len)
+                    }
+                    vmm_sync_vio_irq(f_gic_spi, &blk_dev)
+                } else {
+                    rval = vio_mmio_read($&blk_dev, off, acc_size)
+                }
+            } else if ipa >= VMM_VIRTIO_9P_BASE && ipa < VMM_VIRTIO_9P_BASE + VMM_VIRTIO_SIZE {
+                off := ipa - VMM_VIRTIO_9P_BASE
+                if is_write {
+                    q := vio_mmio_write($&p9_dev, off, wval)
+                    if q >= 0 {
+                        vio_9p_process($&p9_dev, $&p9_st, ram_hva, VMM_RAM_BASE, ram_size)
+                    }
+                    vmm_sync_vio_irq(f_gic_spi, &p9_dev)
+                } else {
+                    rval = vio_mmio_read($&p9_dev, off, acc_size)
+                }
+            } else if ipa >= VMM_VIRTIO_NET_BASE && ipa < VMM_VIRTIO_NET_BASE + VMM_VIRTIO_SIZE {
+                off := ipa - VMM_VIRTIO_NET_BASE
+                if is_write {
+                    q := vio_mmio_write($&net_dev, off, wval)
+                    if q == 1 {
+                        vio_net_handle_tx($&net_dev, ram_hva, VMM_RAM_BASE, ram_size, tx_ch)
+                    } else if q == 0 {
+                        _ := vio_net_drain_rx($&net_dev, ram_hva, VMM_RAM_BASE, ram_size, rx_ch)
+                    }
+                    vmm_sync_vio_irq(f_gic_spi, &net_dev)
+                } else {
+                    rval = vio_mmio_read($&net_dev, off, acc_size)
+                }
+            } else if ipa >= VMM_VIRTIO_RNG_BASE && ipa < VMM_VIRTIO_RNG_BASE + VMM_VIRTIO_SIZE {
+                off := ipa - VMM_VIRTIO_RNG_BASE
+                if is_write {
+                    q := vio_mmio_write($&rng_dev, off, wval)
+                    if q >= 0 {
+                        vio_rng_process($&rng_dev, ram_hva, VMM_RAM_BASE, ram_size)
+                    }
+                    vmm_sync_vio_irq(f_gic_spi, &rng_dev)
+                } else {
+                    rval = vio_mmio_read($&rng_dev, off, acc_size)
+                }
+            }
+            if !is_write && srt < 31 {
+                unsafe { _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(srt), u64(rval)) }
+            }
+            unsafe {
+                _ := hv_vcpu_get_reg_fn(f_get_reg, u64(vcpu_id), u32(HV_REG_PC), val_box)
+                pc := int(ffi.read_u64(val_box, 0))
+                _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(HV_REG_PC), u64(pc + 4))
+            }
+        } else if ec == 0x16 || ec == 0x17 {
+            // HVC64 / SMC64 (ARM PSCI 1.0)
+            $fn_id := 0
+            unsafe {
+                _ := hv_vcpu_get_reg_fn(f_get_reg, u64(vcpu_id), u32(0), val_box)
+                fn_id = int(ffi.read_u64(val_box, 0)) & 0xffffffff
+            }
+            $ret := -1
+            if fn_id == PSCI_VERSION { ret = 0x00010000 }
+            else if fn_id == SMCCC_VERSION { ret = 0x00010001 }
+            else if fn_id == PSCI_MIGRATE_INFO_TYPE { ret = 2 }
+            else if fn_id == PSCI_FEATURES { ret = -1 }
+            else if fn_id == PSCI_SYSTEM_OFF || fn_id == PSCI_SYSTEM_RESET {
+                running = false
+                ret = 0
+            }
+            unsafe {
+                _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(0), u64(ret))
+                if ec == 0x17 {
+                    _ := hv_vcpu_get_reg_fn(f_get_reg, u64(vcpu_id), u32(HV_REG_PC), val_box)
+                    pc := int(ffi.read_u64(val_box, 0))
+                    _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(HV_REG_PC), u64(pc + 4))
+                }
+            }
+        } else if ec == 0x18 {
+            // Trapped MRS / MSR
+            srt := (esr >> 5) & 0x1f
+            if (esr & 1) == 1 && srt < 31 {
+                unsafe { _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(srt), u64(0)) }
+            }
+            unsafe {
+                _ := hv_vcpu_get_reg_fn(f_get_reg, u64(vcpu_id), u32(HV_REG_PC), val_box)
+                pc := int(ffi.read_u64(val_box, 0))
+                _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(HV_REG_PC), u64(pc + 4))
+            }
+        } else if ec == 0x01 {
+            // Trapped WFI / WFE
+            unsafe {
+                _ := hv_vcpu_get_reg_fn(f_get_reg, u64(vcpu_id), u32(HV_REG_PC), val_box)
+                pc := int(ffi.read_u64(val_box, 0))
+                _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(HV_REG_PC), u64(pc + 4))
+            }
+        } else {
+            <-
+        }
+    }
+
+    uart_flush($&uart)
+    select { nat_stop <- 1 { } else { } }
+    select { wake_stop <- 1 { } else { } }
+    unsafe {
+        ffi.free(val_box)
+        ffi.free(modloop_ptr)
+        _ := hv_vcpu_destroy_fn(f_vcpu_destroy, u64(vcpu_id))
+        ffi.free(vcpu_box)
+        _ := hv_vm_dealloc_fn(f_vm_dealloc, ram_hva, u64(ram_size))
+        _ := hv_vm_destroy_fn(f_vm_destroy)
+    }
+    << 0
+}
+
+fn run_vmm_windows_whpx(root &string, api_port int, mem_mb int) int {
+    _ := api_port
+    _ := mem_mb
+    dll := "WinHvPlatform.dll"
+    $whp := ffi.null()
+    unsafe { whp = ffi.dlopen(&dll) }
+    if ffi.is_null(whp) {
+        >> errors.new("vmm: WinHvPlatform.dll not available (enable Windows Hypervisor Platform feature)")
+    }
+    s_create := "WHvCreatePartition"
+    s_del := "WHvDeletePartition"
+    $f_create := ffi.null()
+    $f_del := ffi.null()
+    unsafe {
+        f_create = ffi.dlsym(whp, &s_create)
+        f_del = ffi.dlsym(whp, &s_del)
+    }
+    if ffi.is_null(f_create) || ffi.is_null(f_del) {
+        >> errors.new("vmm: missing WHPX symbols in WinHvPlatform.dll")
+    }
+    csub := "machine/cache"
+    cdir := core.path_join2(root, &csub)
+    vml_n := "vmlinuz-virt-x86_64"
+    vml_p := core.path_join2(&cdir, &vml_n)
+    _ := os.read(vml_p) >>> (e) { >> errors.new("vmm: missing x86_64 kernel: " + e.msg()) }
+    unsafe {
+        pbox := ffi.calloc(8)
+        rc := int(whp_create_part_fn(f_create, pbox))
+        part := ffi.read_ptr(pbox, 0)
+        ffi.free(pbox)
+        if rc != 0 {
+            >> errors.new("vmm: WHvCreatePartition failed (hr=" + strconv.itoa(rc) + ")")
+        }
+        _ := whp_delete_part_fn(f_del, part)
+    }
+    >> errors.new("vmm: Windows WHPX partition verified; x86_64 full WHvRunVirtualProcessor loop pending Windows host validation")
+}
+
+fn run_vmm_linux_kvm(root &string, api_port int, mem_mb int) int {
+    _ := root
+    _ := api_port
+    _ := mem_mb
+    s_open := "open"
+    s_ioctl := "ioctl"
+    s_close := "close"
+    $f_open := ffi.null()
+    $f_ioctl := ffi.null()
+    $f_close := ffi.null()
+    unsafe {
+        f_open = ffi.dlsym_default(&s_open)
+        f_ioctl = ffi.dlsym_default(&s_ioctl)
+        f_close = ffi.dlsym_default(&s_close)
+    }
+    if ffi.is_null(f_open) || ffi.is_null(f_ioctl) || ffi.is_null(f_close) {
+        >> errors.new("vmm: libc open/ioctl/close unavailable")
+    }
+    kvm_p := "/dev/kvm"
+    $fd := -1
+    unsafe {
+        ck := ffi.cstring(&kvm_p)
+        fd = int(kvm_open_fn(f_open, ck, i32(2))) // O_RDWR
+        ffi.free(ck)
+        if fd >= 0 {
+            _ := kvm_close_fn(f_close, i32(fd))
+        }
+    }
+    >> errors.new("vmm: Linux uses native kernel container namespaces (linux-native)")
+}
+
+pub fn run_vmm_daemon(args &[]string) int {
+    $root := core.default_root_dir()
+    $api_port := core.XUBOX_DEFAULT_API_PORT
+    $mem_mb := 1024
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--root" { root = cli.cli_next(args, $&i) }
+        else if a == "--api-port" {
+            ap_s := cli.cli_next(args, $&i)
+            api_port = core.try_atoi(&ap_s, core.XUBOX_DEFAULT_API_PORT)
+        } else if a == "--mem" {
+            mm_s := cli.cli_next(args, $&i)
+            mem_mb = core.try_atoi(&mm_s, 1024)
+        } else if a == "--cpus" {
+            _ := cli.cli_next(args, $&i)
+        }
+        i += 1
+    }
+    psub := "machine/vm.pid"
+    pid_p := core.path_join2(&root, &psub)
+    pid_s := strconv.itoa(os.getpid()) + "\n"
+    _ := core.try_write_str(&pid_p, &pid_s)
+
+    $rc := 0
+    if const @target_os == "macos" {
+        if const @target_arch == "arm64" {
+            rc = run_vmm_macos_arm64(&root, api_port, mem_mb) >>> (e) {
+                eprintln(e.msg())
+                _ := core.try_remove(&pid_p)
+                << 1
+            }
+        } else {
+            eprintln("vmm: macOS x86_64 HVF loop requires Intel Mac host verification")
+            rc = 1
+        }
+    } else if const @target_os == "windows" {
+        rc = run_vmm_windows_whpx(&root, api_port, mem_mb) >>> (e) {
+            eprintln(e.msg())
+            _ := core.try_remove(&pid_p)
+            << 1
+        }
+    } else {
+        rc = run_vmm_linux_kvm(&root, api_port, mem_mb) >>> (e) {
+            eprintln(e.msg())
+            _ := core.try_remove(&pid_p)
+            << 1
+        }
+    }
+    _ := core.try_remove(&pid_p)
+    << rc
+}

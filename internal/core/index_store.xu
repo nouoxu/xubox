@@ -1,0 +1,580 @@
+@internal/core
+
+#crypto/rand
+#crypto/sha256
+#encoding/hex
+#encoding/xun
+#errors
+#os
+#strconv
+#strings
+#time
+
+pub fn ensure_store_dirs(root &string) int {
+    subs := [
+        "blobs/sha256",
+        "layers",
+        "images",
+        "containers",
+        "networks",
+        "volumes",
+        "signatures",
+        "keys",
+        "build_cache",
+        "machine/cache",
+        "run",
+        "proxies",
+        "cluster",
+        "cluster/mounts"
+    ]
+    for i in 0:subs.len {
+        sub := subs[i] + ""
+        p := path_join2(root, &sub)
+        os.mkdir_all(p) >>>
+    }
+    << 0
+}
+
+pub fn random_hex_id(bytes_n int) string {
+    $n := bytes_n
+    if n < 4 { n = 4 }
+    raw := rand.read(n) >>> (e) {
+        _ := e.msg()
+        seed := strconv.itoa(time.now()) + ":" + strconv.itoa(os.getpid())
+        h := sha256.sum256(seed)
+        if n * 2 <= h.len { << h[0:(n * 2)] }
+        << h
+    }
+    << hex.encode_to_string(raw)
+}
+
+pub fn save_images_index(root &string, imgs &[]LocalImage) int {
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    lst := d.add_list(rt, "images")
+    for i in 0:imgs.len {
+        im := &imgs[i]
+        it := d.push_dict(lst)
+        _ := d.add_str(it, "id", im.id + "")
+        _ := d.add_str(it, "repo_tag", im.repo_tag + "")
+        _ := d.add_str(it, "digest", im.digest + "")
+        _ := d.add_str(it, "config_digest", im.config_digest + "")
+        _ := d.add_str(it, "os", im.os_name + "")
+        _ := d.add_str(it, "arch", im.arch + "")
+        _ := d.add_int(it, "size", im.size)
+        _ := d.add_str(it, "created", im.created + "")
+        _ := d.add_bool(it, "signed", im.signed)
+        l_arr := d.add_list(it, "layers")
+        for j in 0:im.layers.len { _ := d.push_str(l_arr, im.layers[j] + "") }
+        c_arr := d.add_list(it, "chain_ids")
+        for j in 0:im.chain_ids.len { _ := d.push_str(c_arr, im.chain_ids[j] + "") }
+        cf := d.add_dict(it, "config")
+        _ := d.add_str(cf, "workdir", im.config.workdir + "")
+        _ := d.add_str(cf, "user", im.config.user + "")
+        ep := d.add_list(cf, "entrypoint")
+        for j in 0:im.config.entrypoint.len { _ := d.push_str(ep, im.config.entrypoint[j] + "") }
+        cm := d.add_list(cf, "cmd")
+        for j in 0:im.config.cmd.len { _ := d.push_str(cm, im.config.cmd[j] + "") }
+        ev := d.add_list(cf, "env")
+        for j in 0:im.config.env.len { _ := d.push_str(ev, im.config.env[j] + "") }
+        ex := d.add_list(cf, "exposed_ports")
+        for j in 0:im.config.exposed_ports.len { _ := d.push_str(ex, im.config.exposed_ports[j] + "") }
+        di := d.add_list(cf, "diff_ids")
+        for j in 0:im.config.diff_ids.len { _ := d.push_str(di, im.config.diff_ids[j] + "") }
+    }
+    sub := "images/index.xun"
+    p := path_join2(root, &sub)
+    txt := d.to_xun()
+    << write_text_atomic(p, &txt) >>>
+}
+
+pub fn load_images_index(root &string) []LocalImage {
+    $out := []LocalImage{}
+    sub := "images/index.xun"
+    p := path_join2(root, &sub)
+    raw := os.read(p) >>> (e) {
+        _ := e.msg()
+        << out
+    }
+    d := xun.parse(&raw)
+    if !d.ok() { << out }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) { << out }
+    lst := d.get(rt, "images")
+    if lst < 0 || !d.is_list(lst) { << out }
+    cnt := d.count(lst)
+    for i in 0:cnt {
+        it := d.at(lst, i)
+        if !d.is_dict(it) { -> }
+        $im := empty_local_image()
+        im.id = xun_get_str(&d, it, "id", "")
+        im.repo_tag = xun_get_str(&d, it, "repo_tag", "")
+        im.digest = xun_get_str(&d, it, "digest", "")
+        im.config_digest = xun_get_str(&d, it, "config_digest", "")
+        im.os_name = xun_get_str(&d, it, "os", "linux")
+        im.arch = xun_get_str(&d, it, "arch", default_container_arch())
+        im.size = xun_get_int(&d, it, "size", 0)
+        im.created = xun_get_str(&d, it, "created", "")
+        im.signed = xun_get_bool(&d, it, "signed", false)
+        im.layers = xun_get_str_list(&d, it, "layers")
+        im.chain_ids = xun_get_str_list(&d, it, "chain_ids")
+        cf := d.get(it, "config")
+        if cf >= 0 && d.is_dict(cf) {
+            im.config.workdir = xun_get_str(&d, cf, "workdir", "/")
+            im.config.user = xun_get_str(&d, cf, "user", "")
+            im.config.entrypoint = xun_get_str_list(&d, cf, "entrypoint")
+            im.config.cmd = xun_get_str_list(&d, cf, "cmd")
+            im.config.env = xun_get_str_list(&d, cf, "env")
+            im.config.exposed_ports = xun_get_str_list(&d, cf, "exposed_ports")
+            im.config.diff_ids = xun_get_str_list(&d, cf, "diff_ids")
+        }
+        im.config.os_name = im.os_name + ""
+        im.config.arch = im.arch + ""
+        out.push(im)
+    }
+    << out
+}
+
+pub fn container_config_path(root &string, id &string) string {
+    sub := "containers/" + *id + "/config.xun"
+    << path_join2(root, &sub)
+}
+
+pub fn container_state_path(root &string, id &string) string {
+    sub := "containers/" + *id + "/state.xun"
+    << path_join2(root, &sub)
+}
+
+pub fn encode_container_spec_xun(spec &ContainerSpec) string {
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    _ := d.add_str(rt, "id", spec.id + "")
+    _ := d.add_str(rt, "name", spec.name + "")
+    _ := d.add_str(rt, "image", spec.image + "")
+    _ := d.add_str(rt, "image_digest", spec.image_digest + "")
+    _ := d.add_str(rt, "hostname", spec.hostname + "")
+    _ := d.add_str(rt, "workdir", spec.workdir + "")
+    _ := d.add_str(rt, "user", spec.user + "")
+    _ := d.add_str(rt, "network", spec.network + "")
+    _ := d.add_str(rt, "ip_addr", spec.ip_addr + "")
+    _ := d.add_str(rt, "gateway", spec.gateway + "")
+    _ := d.add_str(rt, "restart_policy", spec.restart_policy + "")
+    _ := d.add_int(rt, "log_max_bytes", spec.log_max_bytes)
+    _ := d.add_bool(rt, "tty", spec.tty)
+    _ := d.add_bool(rt, "stdin_open", spec.stdin_open)
+    _ := d.add_bool(rt, "auto_remove", spec.auto_remove)
+    _ := d.add_bool(rt, "privileged", spec.privileged)
+    _ := d.add_str(rt, "created", spec.created + "")
+    dns_n := d.add_list(rt, "dns")
+    for i in 0:spec.dns.len { _ := d.push_str(dns_n, spec.dns[i] + "") }
+    ep := d.add_list(rt, "entrypoint")
+    for i in 0:spec.entrypoint.len { _ := d.push_str(ep, spec.entrypoint[i] + "") }
+    cm := d.add_list(rt, "cmd")
+    for i in 0:spec.cmd.len { _ := d.push_str(cm, spec.cmd[i] + "") }
+    ev := d.add_list(rt, "env")
+    for i in 0:spec.env.len { _ := d.push_str(ev, spec.env[i] + "") }
+    pts := d.add_list(rt, "ports")
+    for i in 0:spec.ports.len {
+        pm := &spec.ports[i]
+        it := d.push_dict(pts)
+        _ := d.add_str(it, "host_ip", pm.host_ip + "")
+        _ := d.add_int(it, "host_port", pm.host_port)
+        _ := d.add_int(it, "container_port", pm.container_port)
+        _ := d.add_str(it, "proto", pm.proto + "")
+    }
+    vols := d.add_list(rt, "volumes")
+    for i in 0:spec.volumes.len {
+        vm := &spec.volumes[i]
+        it := d.push_dict(vols)
+        _ := d.add_str(it, "source", vm.source + "")
+        _ := d.add_str(it, "target", vm.target + "")
+        _ := d.add_bool(it, "read_only", vm.read_only)
+        _ := d.add_bool(it, "is_named", vm.is_named)
+    }
+    lim := d.add_dict(rt, "limits")
+    _ := d.add_int(lim, "memory_bytes", spec.limits.memory_bytes)
+    _ := d.add_int(lim, "cpus_milli", spec.limits.cpus_milli)
+    _ := d.add_int(lim, "pids_limit", spec.limits.pids_limit)
+    if spec.labels.len > 0 {
+        lbls := d.add_dict(rt, "labels")
+        for i in 0:spec.labels.len {
+            kv := &spec.labels[i]
+            _ := d.add_str(lbls, kv.key + "", kv.val + "")
+        }
+    }
+    << d.to_xun()
+}
+
+pub fn parse_container_spec_xun(raw &string, fallback_id &string) ContainerSpec {
+    d := xun.parse(raw)
+    if !d.ok() { >> errors.new("invalid container config: " + d.error()) }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) { >> errors.new("invalid container config root") }
+    $sp := empty_container_spec()
+    sp.id = xun_get_str(&d, rt, "id", *fallback_id + "")
+    sp.name = xun_get_str(&d, rt, "name", "")
+    sp.image = xun_get_str(&d, rt, "image", "")
+    sp.image_digest = xun_get_str(&d, rt, "image_digest", "")
+    sp.hostname = xun_get_str(&d, rt, "hostname", "")
+    sp.workdir = xun_get_str(&d, rt, "workdir", "/")
+    sp.user = xun_get_str(&d, rt, "user", "")
+    sp.network = xun_get_str(&d, rt, "network", "bridge")
+    sp.ip_addr = xun_get_str(&d, rt, "ip_addr", "")
+    sp.gateway = xun_get_str(&d, rt, "gateway", "")
+    sp.restart_policy = xun_get_str(&d, rt, "restart_policy", "")
+    sp.log_max_bytes = xun_get_int(&d, rt, "log_max_bytes", 0)
+    sp.tty = xun_get_bool(&d, rt, "tty", false)
+    sp.stdin_open = xun_get_bool(&d, rt, "stdin_open", false)
+    sp.auto_remove = xun_get_bool(&d, rt, "auto_remove", false)
+    sp.privileged = xun_get_bool(&d, rt, "privileged", false)
+    sp.created = xun_get_str(&d, rt, "created", "")
+    sp.dns = xun_get_str_list(&d, rt, "dns")
+    sp.entrypoint = xun_get_str_list(&d, rt, "entrypoint")
+    sp.cmd = xun_get_str_list(&d, rt, "cmd")
+    sp.env = xun_get_str_list(&d, rt, "env")
+    pts := d.get(rt, "ports")
+    if pts >= 0 && d.is_list(pts) {
+        for i in 0:d.count(pts) {
+            it := d.at(pts, i)
+            if d.is_dict(it) {
+                sp.ports.push(PortMapping{
+                    host_ip: xun_get_str(&d, it, "host_ip", "0.0.0.0"),
+                    host_port: xun_get_int(&d, it, "host_port", 0),
+                    container_port: xun_get_int(&d, it, "container_port", 0),
+                    proto: xun_get_str(&d, it, "proto", "tcp")
+                })
+            }
+        }
+    }
+    vols := d.get(rt, "volumes")
+    if vols >= 0 && d.is_list(vols) {
+        for i in 0:d.count(vols) {
+            it := d.at(vols, i)
+            if d.is_dict(it) {
+                sp.volumes.push(VolumeMount{
+                    source: xun_get_str(&d, it, "source", ""),
+                    target: xun_get_str(&d, it, "target", ""),
+                    read_only: xun_get_bool(&d, it, "read_only", false),
+                    is_named: xun_get_bool(&d, it, "is_named", false)
+                })
+            }
+        }
+    }
+    lim := d.get(rt, "limits")
+    if lim >= 0 && d.is_dict(lim) {
+        sp.limits.memory_bytes = xun_get_int(&d, lim, "memory_bytes", 0)
+        sp.limits.cpus_milli = xun_get_int(&d, lim, "cpus_milli", 0)
+        sp.limits.pids_limit = xun_get_int(&d, lim, "pids_limit", 0)
+    }
+    lbl_n := d.get(rt, "labels")
+    if lbl_n >= 0 && d.is_dict(lbl_n) {
+        for i in 0:d.count(lbl_n) {
+            it := d.at(lbl_n, i)
+            sp.labels.push(KeyVal{key: d.key(it), val: d.as_str(it)})
+        }
+    }
+    << sp
+}
+
+pub fn save_container_spec(root &string, spec &ContainerSpec) int {
+    p := container_config_path(root, &spec.id)
+    txt := encode_container_spec_xun(spec)
+    << write_text_atomic(p, &txt) >>>
+}
+
+pub fn load_container_spec(root &string, id &string) ContainerSpec {
+    p := container_config_path(root, id)
+    raw := os.read(p) >>>
+    << parse_container_spec_xun(&raw, id) >>>
+}
+
+pub fn encode_container_state_xun(st &ContainerState) string {
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    _ := d.add_str(rt, "id", st.id + "")
+    _ := d.add_str(rt, "status", st.status + "")
+    _ := d.add_int(rt, "pid", st.pid)
+    _ := d.add_int(rt, "shim_pid", st.shim_pid)
+    _ := d.add_int(rt, "exit_code", st.exit_code)
+    _ := d.add_str(rt, "started_at", st.started_at + "")
+    _ := d.add_str(rt, "finished_at", st.finished_at + "")
+    _ := d.add_str(rt, "error", st.error + "")
+    _ := d.add_bool(rt, "overlay_active", st.overlay_active)
+    _ := d.add_str(rt, "ip_addr", st.ip_addr + "")
+    << d.to_xun()
+}
+
+pub fn parse_container_state_xun(raw &string, fallback_id &string) ContainerState {
+    $st := empty_container_state(*fallback_id + "")
+    d := xun.parse(raw)
+    if !d.ok() { << st }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) { << st }
+    st.id = xun_get_str(&d, rt, "id", *fallback_id + "")
+    st.status = xun_get_str(&d, rt, "status", CTR_CREATED)
+    st.pid = xun_get_int(&d, rt, "pid", 0)
+    st.shim_pid = xun_get_int(&d, rt, "shim_pid", 0)
+    st.exit_code = xun_get_int(&d, rt, "exit_code", 0)
+    st.started_at = xun_get_str(&d, rt, "started_at", "")
+    st.finished_at = xun_get_str(&d, rt, "finished_at", "")
+    st.error = xun_get_str(&d, rt, "error", "")
+    st.overlay_active = xun_get_bool(&d, rt, "overlay_active", false)
+    st.ip_addr = xun_get_str(&d, rt, "ip_addr", "")
+    << st
+}
+
+pub fn save_container_state(root &string, st &ContainerState) int {
+    p := container_state_path(root, &st.id)
+    txt := encode_container_state_xun(st)
+    << write_text_atomic(p, &txt) >>>
+}
+
+pub fn load_container_state(root &string, id &string) ContainerState {
+    p := container_state_path(root, id)
+    raw := os.read(p) >>> (e) {
+        _ := e.msg()
+        << empty_container_state(*id + "")
+    }
+    << parse_container_state_xun(&raw, id)
+}
+
+pub fn save_networks_index(root &string, nets &[]NetworkInfo) int {
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    lst := d.add_list(rt, "networks")
+    for i in 0:nets.len {
+        nw := &nets[i]
+        it := d.push_dict(lst)
+        _ := d.add_str(it, "name", nw.name + "")
+        _ := d.add_str(it, "driver", nw.driver + "")
+        _ := d.add_str(it, "bridge", nw.bridge + "")
+        _ := d.add_str(it, "subnet", nw.subnet + "")
+        _ := d.add_str(it, "gateway", nw.gateway + "")
+        _ := d.add_int(it, "next_ip", nw.next_ip)
+        _ := d.add_str(it, "created", nw.created + "")
+    }
+    sub := "networks/index.xun"
+    p := path_join2(root, &sub)
+    txt := d.to_xun()
+    << write_text_atomic(p, &txt) >>>
+}
+
+pub fn load_networks_index(root &string) []NetworkInfo {
+    $out := []NetworkInfo{}
+    sub := "networks/index.xun"
+    p := path_join2(root, &sub)
+    raw := os.read(p) >>> (e) {
+        _ := e.msg()
+        << out
+    }
+    d := xun.parse(&raw)
+    if !d.ok() { << out }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) { << out }
+    lst := d.get(rt, "networks")
+    if lst < 0 || !d.is_list(lst) { << out }
+    for i in 0:d.count(lst) {
+        it := d.at(lst, i)
+        if !d.is_dict(it) { -> }
+        out.push(NetworkInfo{
+            name: xun_get_str(&d, it, "name", ""),
+            driver: xun_get_str(&d, it, "driver", "bridge"),
+            bridge: xun_get_str(&d, it, "bridge", XUBOX_DEFAULT_BRIDGE),
+            subnet: xun_get_str(&d, it, "subnet", XUBOX_DEFAULT_SUBNET),
+            gateway: xun_get_str(&d, it, "gateway", XUBOX_DEFAULT_GATEWAY),
+            next_ip: xun_get_int(&d, it, "next_ip", 2),
+            created: xun_get_str(&d, it, "created", "")
+        })
+    }
+    << out
+}
+
+pub fn save_volumes_index(root &string, vols &[]VolumeInfo) int {
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    lst := d.add_list(rt, "volumes")
+    for i in 0:vols.len {
+        v := &vols[i]
+        it := d.push_dict(lst)
+        _ := d.add_str(it, "name", v.name + "")
+        _ := d.add_str(it, "mountpoint", v.mountpoint + "")
+        _ := d.add_str(it, "driver", v.driver + "")
+        _ := d.add_str(it, "created", v.created + "")
+    }
+    sub := "volumes/index.xun"
+    p := path_join2(root, &sub)
+    txt := d.to_xun()
+    << write_text_atomic(p, &txt) >>>
+}
+
+pub fn load_volumes_index(root &string) []VolumeInfo {
+    $out := []VolumeInfo{}
+    sub := "volumes/index.xun"
+    p := path_join2(root, &sub)
+    raw := os.read(p) >>> (e) {
+        _ := e.msg()
+        << out
+    }
+    d := xun.parse(&raw)
+    if !d.ok() { << out }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) { << out }
+    lst := d.get(rt, "volumes")
+    if lst < 0 || !d.is_list(lst) { << out }
+    for i in 0:d.count(lst) {
+        it := d.at(lst, i)
+        if !d.is_dict(it) { -> }
+        out.push(VolumeInfo{
+            name: xun_get_str(&d, it, "name", ""),
+            mountpoint: xun_get_str(&d, it, "mountpoint", ""),
+            driver: xun_get_str(&d, it, "driver", "local"),
+            created: xun_get_str(&d, it, "created", "")
+        })
+    }
+    << out
+}
+
+pub fn list_container_ids(root &string) []string {
+    sub := "containers"
+    dir := path_join2(root, &sub)
+    ents := try_entries(&dir)
+    $out := []string{}
+    for i in 0:ents.len {
+        if ents[i].is_dir && ents[i].name.len > 0 {
+            out.push(ents[i].name + "")
+        }
+    }
+    << out
+}
+
+pub fn find_container_id(root &string, query &string) string {
+    ids := list_container_ids(root)
+    for i in 0:ids.len {
+        id := ids[i] + ""
+        if id == *query || short_id(&id) == *query || strings.has_prefix(&id, *query + "") {
+            << id
+        }
+        sp := load_container_spec(root, &id) >>> (e) {
+            _ := e.msg()
+            ->
+        }
+        if sp.name == *query {
+            << id
+        }
+    }
+    >> errors.new("no such container: " + *query)
+}
+
+pub fn ensure_default_network_and_volumes(root &string) int {
+    ensure_store_dirs(root) >>>
+    nets := load_networks_index(root)
+    $has_bridge := false
+    for i in 0:nets.len {
+        if nets[i].name == "bridge" {
+            has_bridge = true
+            <-
+        }
+    }
+    if !has_bridge {
+        $nw := load_networks_index(root)
+        nw.push(NetworkInfo{
+            name: "bridge",
+            driver: "bridge",
+            bridge: XUBOX_DEFAULT_BRIDGE,
+            subnet: XUBOX_DEFAULT_SUBNET,
+            gateway: XUBOX_DEFAULT_GATEWAY,
+            next_ip: 2,
+            created: time.now_time().format_rfc3339()
+        })
+        _ := save_networks_index(root, &nw) >>>
+    }
+    << 0
+}
+
+pub fn create_named_volume(root &string, name &string) VolumeInfo {
+    ensure_store_dirs(root) >>>
+    sub_lock := "volumes/index.lock"
+    lk := acquire_store_lock(path_join2(root, &sub_lock)) >>>
+    $vols := load_volumes_index(root)
+    for i in 0:vols.len {
+        if vols[i].name == *name {
+            v := VolumeInfo{
+                name: vols[i].name + "",
+                mountpoint: vols[i].mountpoint + "",
+                driver: vols[i].driver + "",
+                created: vols[i].created + ""
+            }
+            lk.release()
+            << v
+        }
+    }
+    mp_sub := "volumes/" + *name + "/_data"
+    mp := path_join2(root, &mp_sub)
+    os.mkdir_all(strings.clone(&mp)) >>> (e) {
+        lk.release()
+        >> e
+    }
+    v := VolumeInfo{
+        name: *name + "",
+        mountpoint: mp,
+        driver: "local",
+        created: time.now_time().format_rfc3339()
+    }
+    vols.push(VolumeInfo{
+        name: v.name + "",
+        mountpoint: v.mountpoint + "",
+        driver: v.driver + "",
+        created: v.created + ""
+    })
+    _ := save_volumes_index(root, &vols) >>> (e) { lk.release()
+        >> e }
+    lk.release()
+    << v
+}
+
+pub fn try_load_container_spec(root &string, id &string) ContainerSpec {
+    << load_container_spec(root, id) >>> (e) {
+        _ := e.msg()
+        << empty_container_spec()
+    }
+}
+
+pub fn try_save_container_spec(root &string, sp &ContainerSpec) int {
+    << save_container_spec(root, sp) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_save_container_state(root &string, st &ContainerState) int {
+    << save_container_state(root, st) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_find_container_id(root &string, query &string) string {
+    << find_container_id(root, query) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn try_ensure_default_net_vols(root &string) {
+    ensure_default_network_and_volumes(root) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_create_named_volume(root &string, name &string) VolumeInfo {
+    << create_named_volume(root, name) >>> (e) {
+        _ := e.msg()
+        << VolumeInfo{name: "", mountpoint: "", driver: "", created: ""}
+    }
+}

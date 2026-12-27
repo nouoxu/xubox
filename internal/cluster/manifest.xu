@@ -1,0 +1,700 @@
+@internal/cluster
+
+#crypto/sha256
+#encoding/xun
+#errors
+#internal/core
+#os
+#strconv
+#strings
+#time
+
+pub fn cluster_state_path(root &string) string {
+    sub := "cluster/state.xun"
+    << core.path_join2(root, &sub)
+}
+
+fn find_config_item_idx(configs &[]ConfigItem, ns &string, name &string, is_secret bool) int {
+    for i in 0:configs.len {
+        c := &configs[i]
+        if c.namespace == *ns && c.name == *name && c.is_secret == is_secret {
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn compute_deployment_effective_hash(dep &DeploymentSpec, configs &[]ConfigItem) string {
+    sep := string_from_bytes([31])
+    $acc := dep.image + "|" +
+            strings.join(core.clone_strings(&dep.entrypoint), sep + "") + "|" +
+            strings.join(core.clone_strings(&dep.cmd), sep + "") + "|" +
+            strings.join(core.clone_strings(&dep.env), sep + "") + "|" +
+            dep.network + "|" + dep.workdir + "|" + dep.user + "|" +
+            strconv.itoa(dep.limits.memory_bytes) + ":" +
+            strconv.itoa(dep.limits.cpus_milli) + ":" +
+            strconv.itoa(dep.limits.pids_limit) + "|" +
+            dep.probe.kind + ":" + dep.probe.path + ":" + strconv.itoa(dep.probe.port)
+    for i in 0:dep.ports.len {
+        pm := &dep.ports[i]
+        acc = acc + "|p:" + pm.host_ip + ":" + strconv.itoa(pm.host_port) + ":" + strconv.itoa(pm.container_port) + ":" + pm.proto
+    }
+    for i in 0:dep.volumes.len {
+        vm := &dep.volumes[i]
+        acc = acc + "|v:" + vm.source + ":" + vm.target + ":" + core.bool_to_str(vm.read_only)
+    }
+    for i in 0:dep.env_from.len {
+        er := &dep.env_from[i]
+        idx := find_config_item_idx(configs, &dep.namespace, &er.name, er.is_secret)
+        acc = acc + "|ef:" + er.name + ":" + core.bool_to_str(er.is_secret)
+        if idx >= 0 {
+            for k in 0:configs[idx].data.len {
+                kv := &configs[idx].data[k]
+                acc = acc + ";" + kv.key + "=" + kv.val
+            }
+        }
+    }
+    for i in 0:dep.config_mounts.len {
+        cm := &dep.config_mounts[i]
+        idx := find_config_item_idx(configs, &dep.namespace, &cm.name, cm.is_secret)
+        acc = acc + "|cm:" + cm.name + ":" + cm.key + ":" + cm.target
+        if idx >= 0 {
+            for k in 0:configs[idx].data.len {
+                kv := &configs[idx].data[k]
+                if kv.key == cm.key {
+                    acc = acc + "=" + kv.val
+                }
+            }
+        }
+    }
+    h := sha256.sum256(acc)
+    if h.len >= 16 { << h[0:16] }
+    << h
+}
+
+fn read_kv_dict(d &xun.Doc, n int) []core.KeyVal {
+    $out := []core.KeyVal{}
+    if n < 0 || !d.is_dict(n) { << out }
+    for i in 0:d.count(n) {
+        it := d.at(n, i)
+        out.push(core.KeyVal{key: d.key(it), val: d.as_str(it)})
+    }
+    << out
+}
+
+fn parse_config_section(d &xun.Doc, sec_n int, ns &string, is_secret bool, out $&[]ConfigItem) {
+    if sec_n < 0 || !d.is_dict(sec_n) { << }
+    now_s := time.now_time().format_rfc3339()
+    for i in 0:d.count(sec_n) {
+        item_n := d.at(sec_n, i)
+        if !d.is_dict(item_n) { -> }
+        nm := d.key(item_n)
+        out.push(ConfigItem{
+            namespace: *ns + "",
+            name: nm,
+            is_secret: is_secret,
+            data: read_kv_dict(d, item_n),
+            updated_at: now_s + ""
+        })
+    }
+}
+
+fn parse_probe_dict(d &xun.Doc, pn int) ProbeSpec {
+    $pr := empty_probe_spec()
+    if pn < 0 || !d.is_dict(pn) { << pr }
+    pr.kind = strings.to_lower(&strings.trim_space(&core.xun_get_str(d, pn, "type", "")))
+    if pr.kind.len == 0 {
+        pr.kind = strings.to_lower(&strings.trim_space(&core.xun_get_str(d, pn, "kind", "")))
+    }
+    pr.path = core.xun_get_str(d, pn, "path", "/healthz")
+    pr.port = core.xun_get_int(d, pn, "port", 0)
+    cmd_n := d.get(pn, "cmd")
+    if cmd_n >= 0 {
+        if d.is_list(cmd_n) {
+            pr.cmd = core.xun_get_str_list(d, pn, "cmd")
+        } else if d.is_scalar(cmd_n) {
+            cs := d.as_str(cmd_n)
+            if strings.trim_space(&cs).len > 0 { pr.cmd = core.split_cmdline_simple(&cs) }
+        }
+    }
+    pr.interval_sec = core.xun_get_int(d, pn, "interval_sec", 5)
+    if pr.interval_sec < 1 { pr.interval_sec = 1 }
+    pr.timeout_ms = core.xun_get_int(d, pn, "timeout_ms", 1500)
+    if pr.timeout_ms < 200 { pr.timeout_ms = 200 }
+    pr.failure_threshold = core.xun_get_int(d, pn, "failures", core.xun_get_int(d, pn, "failure_threshold", 3))
+    if pr.failure_threshold < 1 { pr.failure_threshold = 1 }
+    << pr
+}
+
+fn parse_mount_list(d &xun.Doc, mn int, default_secret bool, out $&[]ConfigMount) {
+    if mn < 0 || !d.is_list(mn) { << }
+    for i in 0:d.count(mn) {
+        it := d.at(mn, i)
+        if !d.is_dict(it) { -> }
+        $is_sec := default_secret
+        $nm := core.xun_get_str(d, it, "config", "")
+        if nm.len == 0 {
+            sec_nm := core.xun_get_str(d, it, "secret", "")
+            if sec_nm.len > 0 {
+                nm = sec_nm
+                is_sec = true
+            } else {
+                nm = core.xun_get_str(d, it, "name", "")
+                is_sec = core.xun_get_bool(d, it, "is_secret", default_secret)
+            }
+        }
+        key := core.xun_get_str(d, it, "key", "")
+        target := core.xun_get_str(d, it, "target", "")
+        if nm.len > 0 && key.len > 0 && target.len > 0 {
+            out.push(ConfigMount{name: nm, is_secret: is_sec, key: key, target: target})
+        }
+    }
+}
+
+pub fn parse_cluster_manifest(raw &string, base_dir &string) ClusterManifest {
+    d := xun.parse(raw)
+    if !d.ok() {
+        >> errors.new("cluster.xun parse error at line " + strconv.itoa(d.error_line()) + ": " + d.error())
+    }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) {
+        >> errors.new("cluster.xun root must be a dict")
+    }
+    ns := normalize_ns(&core.xun_get_str(&d, rt, "namespace", "default"))
+    $mf := ClusterManifest{
+        namespace: ns + "",
+        configs: []ConfigItem{},
+        deployments: []DeploymentSpec{},
+        services: []ServiceSpec{}
+    }
+    parse_config_section(&d, d.get(rt, "configs"), &ns, false, $&mf.configs)
+    parse_config_section(&d, d.get(rt, "secrets"), &ns, true, $&mf.configs)
+
+    now_s := time.now_time().format_rfc3339()
+    deps_n := d.get(rt, "deployments")
+    if deps_n >= 0 && d.is_dict(deps_n) {
+        for i in 0:d.count(deps_n) {
+            dn := d.at(deps_n, i)
+            if !d.is_dict(dn) { -> }
+            dname := d.key(dn)
+            img := core.xun_get_str(&d, dn, "image", "")
+            if img.len == 0 {
+                >> errors.new("deployment '" + dname + "' missing image field")
+            }
+            $reps := core.xun_get_int(&d, dn, "replicas", 1)
+            if reps < 0 { reps = 0 }
+            $dep := DeploymentSpec{
+                namespace: ns + "",
+                name: dname,
+                image: img,
+                replicas: reps,
+                labels: read_kv_dict(&d, d.get(dn, "labels")),
+                node_selector: read_kv_dict(&d, d.get(dn, "node_selector")),
+                entrypoint: []string{},
+                cmd: []string{},
+                env: []string{},
+                env_from: []EnvRef{},
+                config_mounts: []ConfigMount{},
+                volumes: []core.VolumeMount{},
+                ports: []core.PortMapping{},
+                network: core.xun_get_str(&d, dn, "network", "bridge"),
+                workdir: core.xun_get_str(&d, dn, "workdir", ""),
+                user: core.xun_get_str(&d, dn, "user", ""),
+                dns: core.xun_get_str_list(&d, dn, "dns"),
+                limits: core.empty_limits(),
+                probe: parse_probe_dict(&d, d.get(dn, "probe")),
+                template_hash: "",
+                created_at: now_s + ""
+            }
+            ep_n := d.get(dn, "entrypoint")
+            if ep_n >= 0 {
+                if d.is_list(ep_n) { dep.entrypoint = core.xun_get_str_list(&d, dn, "entrypoint") }
+                else if d.is_scalar(ep_n) {
+                    es := d.as_str(ep_n)
+                    if strings.trim_space(&es).len > 0 { dep.entrypoint = core.split_cmdline_simple(&es) }
+                }
+            }
+            $ck := "cmd"
+            $cn := d.get(dn, "cmd")
+            if cn < 0 {
+                ck = "command"
+                cn = d.get(dn, "command")
+            }
+            if cn >= 0 {
+                if d.is_list(cn) { dep.cmd = core.xun_get_str_list(&d, dn, ck) }
+                else if d.is_scalar(cn) {
+                    cs := d.as_str(cn)
+                    if strings.trim_space(&cs).len > 0 { dep.cmd = core.split_cmdline_simple(&cs) }
+                }
+            }
+            en := d.get(dn, "env")
+            if en >= 0 {
+                if d.is_dict(en) {
+                    for k in 0:d.count(en) {
+                        ek := d.at(en, k)
+                        dep.env.push(d.key(ek) + "=" + d.as_str(ek))
+                    }
+                } else if d.is_list(en) {
+                    for k in 0:d.count(en) { dep.env.push(d.as_str(d.at(en, k))) }
+                }
+            }
+            ef_n := d.get(dn, "env_from")
+            if ef_n >= 0 && d.is_list(ef_n) {
+                for k in 0:d.count(ef_n) {
+                    ei := d.at(ef_n, k)
+                    if d.is_dict(ei) {
+                        cnm := core.xun_get_str(&d, ei, "config", "")
+                        if cnm.len > 0 { dep.env_from.push(EnvRef{name: cnm, is_secret: false}) }
+                        snm := core.xun_get_str(&d, ei, "secret", "")
+                        if snm.len > 0 { dep.env_from.push(EnvRef{name: snm, is_secret: true}) }
+                    }
+                }
+            }
+            parse_mount_list(&d, d.get(dn, "config_mounts"), false, $&dep.config_mounts)
+            parse_mount_list(&d, d.get(dn, "secret_mounts"), true, $&dep.config_mounts)
+
+            pn := d.get(dn, "ports")
+            if pn >= 0 && d.is_list(pn) {
+                for k in 0:d.count(pn) {
+                    pi := d.at(pn, k)
+                    if d.is_scalar(pi) {
+                        ps := d.as_str(pi)
+                        if strings.trim_space(&ps).len > 0 {
+                            pm := core.try_parse_port_spec(&ps)
+                            if pm.container_port > 0 {
+                                dep.ports.push(core.PortMapping{
+                                    host_ip: pm.host_ip + "",
+                                    host_port: pm.host_port,
+                                    container_port: pm.container_port,
+                                    proto: pm.proto + ""
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            vn := d.get(dn, "volumes")
+            if vn >= 0 && d.is_list(vn) {
+                for k in 0:d.count(vn) {
+                    vi := d.at(vn, k)
+                    if d.is_scalar(vi) {
+                        vs := d.as_str(vi)
+                        if strings.trim_space(&vs).len > 0 {
+                            vm0 := core.try_parse_volume_spec(&vs)
+                            if vm0.target.len > 0 {
+                                dep.volumes.push(core.resolve_volume_source_dir(&vm0, base_dir))
+                            }
+                        }
+                    }
+                }
+            }
+            lim := d.get(dn, "limits")
+            if lim >= 0 && d.is_dict(lim) {
+                ms := strings.trim_space(&core.xun_get_str(&d, lim, "memory", ""))
+                if ms.len > 0 { dep.limits.memory_bytes = core.try_parse_bytes(&ms, 0) }
+                cs := strings.trim_space(&core.xun_get_str(&d, lim, "cpus", ""))
+                if cs.len > 0 { dep.limits.cpus_milli = core.try_parse_cpus(&cs, 0) }
+                dep.limits.pids_limit = core.xun_get_int(&d, lim, "pids", core.xun_get_int(&d, lim, "pids_limit", 0))
+            }
+            mf.deployments.push(dep)
+        }
+    }
+
+    svcs_n := d.get(rt, "services")
+    if svcs_n >= 0 && d.is_dict(svcs_n) {
+        for i in 0:d.count(svcs_n) {
+            sn := d.at(svcs_n, i)
+            if !d.is_dict(sn) { -> }
+            sname := d.key(sn)
+            port := core.xun_get_int(&d, sn, "port", 0)
+            $tport := core.xun_get_int(&d, sn, "target_port", port)
+            if port <= 0 || tport <= 0 {
+                >> errors.new("service '" + sname + "' requires positive port and target_port")
+            }
+            $hip := strings.trim_space(&core.xun_get_str(&d, sn, "host_ip", "0.0.0.0"))
+            if hip.len == 0 { hip = "0.0.0.0" }
+            $strat := strings.trim_space(&core.xun_get_str(&d, sn, "strategy", "round-robin"))
+            if strat.len == 0 { strat = "round-robin" }
+            mf.services.push(ServiceSpec{
+                namespace: ns + "",
+                name: sname,
+                selector: read_kv_dict(&d, d.get(sn, "selector")),
+                host_ip: hip,
+                port: port,
+                target_port: tport,
+                strategy: strat,
+                endpoints: []string{}
+            })
+        }
+    }
+    << mf
+}
+
+fn add_kv_dict(d $&xun.Doc, parent int, key string, kvs &[]core.KeyVal) {
+    n := d.add_dict(parent, key)
+    for i in 0:kvs.len {
+        _ := d.add_str(n, kvs[i].key + "", kvs[i].val + "")
+    }
+}
+
+pub fn encode_cluster_state_xun(st &ClusterState) string {
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    _ := d.add_bool(rt, "cluster_enabled", st.cluster_enabled)
+    _ := d.add_str(rt, "role", st.role + "")
+    _ := d.add_str(rt, "cluster_name", st.cluster_name + "")
+    _ := d.add_str(rt, "node_id", st.node_id + "")
+    _ := d.add_str(rt, "node_name", st.node_name + "")
+    _ := d.add_str(rt, "advertise_url", st.advertise_url + "")
+    _ := d.add_str(rt, "leader_url", st.leader_url + "")
+    _ := d.add_str(rt, "join_token", st.join_token + "")
+    ns_l := d.add_list(rt, "namespaces")
+    for i in 0:st.namespaces.len { _ := d.push_str(ns_l, st.namespaces[i] + "") }
+
+    cf_l := d.add_list(rt, "configs")
+    for i in 0:st.configs.len {
+        c := &st.configs[i]
+        cn := d.push_dict(cf_l)
+        _ := d.add_str(cn, "namespace", c.namespace + "")
+        _ := d.add_str(cn, "name", c.name + "")
+        _ := d.add_bool(cn, "is_secret", c.is_secret)
+        _ := d.add_str(cn, "updated_at", c.updated_at + "")
+        add_kv_dict($&d, cn, "data", &c.data)
+    }
+
+    dp_l := d.add_list(rt, "deployments")
+    for i in 0:st.deployments.len {
+        dep := &st.deployments[i]
+        dn := d.push_dict(dp_l)
+        _ := d.add_str(dn, "namespace", dep.namespace + "")
+        _ := d.add_str(dn, "name", dep.name + "")
+        _ := d.add_str(dn, "image", dep.image + "")
+        _ := d.add_int(dn, "replicas", dep.replicas)
+        _ := d.add_str(dn, "network", dep.network + "")
+        _ := d.add_str(dn, "workdir", dep.workdir + "")
+        _ := d.add_str(dn, "user", dep.user + "")
+        _ := d.add_str(dn, "template_hash", dep.template_hash + "")
+        _ := d.add_str(dn, "created_at", dep.created_at + "")
+        add_kv_dict($&d, dn, "labels", &dep.labels)
+        add_kv_dict($&d, dn, "node_selector", &dep.node_selector)
+        ep := d.add_list(dn, "entrypoint")
+        for k in 0:dep.entrypoint.len { _ := d.push_str(ep, dep.entrypoint[k] + "") }
+        cm := d.add_list(dn, "cmd")
+        for k in 0:dep.cmd.len { _ := d.push_str(cm, dep.cmd[k] + "") }
+        ev := d.add_list(dn, "env")
+        for k in 0:dep.env.len { _ := d.push_str(ev, dep.env[k] + "") }
+        dns_n := d.add_list(dn, "dns")
+        for k in 0:dep.dns.len { _ := d.push_str(dns_n, dep.dns[k] + "") }
+        ef_n := d.add_list(dn, "env_from")
+        for k in 0:dep.env_from.len {
+            en := d.push_dict(ef_n)
+            _ := d.add_str(en, "name", dep.env_from[k].name + "")
+            _ := d.add_bool(en, "is_secret", dep.env_from[k].is_secret)
+        }
+        cm_n := d.add_list(dn, "config_mounts")
+        for k in 0:dep.config_mounts.len {
+            mn := d.push_dict(cm_n)
+            _ := d.add_str(mn, "name", dep.config_mounts[k].name + "")
+            _ := d.add_bool(mn, "is_secret", dep.config_mounts[k].is_secret)
+            _ := d.add_str(mn, "key", dep.config_mounts[k].key + "")
+            _ := d.add_str(mn, "target", dep.config_mounts[k].target + "")
+        }
+        pts := d.add_list(dn, "ports")
+        for k in 0:dep.ports.len {
+            pm := &dep.ports[k]
+            pn := d.push_dict(pts)
+            _ := d.add_str(pn, "host_ip", pm.host_ip + "")
+            _ := d.add_int(pn, "host_port", pm.host_port)
+            _ := d.add_int(pn, "container_port", pm.container_port)
+            _ := d.add_str(pn, "proto", pm.proto + "")
+        }
+        vols := d.add_list(dn, "volumes")
+        for k in 0:dep.volumes.len {
+            vm := &dep.volumes[k]
+            vn := d.push_dict(vols)
+            _ := d.add_str(vn, "source", vm.source + "")
+            _ := d.add_str(vn, "target", vm.target + "")
+            _ := d.add_bool(vn, "read_only", vm.read_only)
+            _ := d.add_bool(vn, "is_named", vm.is_named)
+        }
+        lim := d.add_dict(dn, "limits")
+        _ := d.add_int(lim, "memory_bytes", dep.limits.memory_bytes)
+        _ := d.add_int(lim, "cpus_milli", dep.limits.cpus_milli)
+        _ := d.add_int(lim, "pids_limit", dep.limits.pids_limit)
+        pr := d.add_dict(dn, "probe")
+        _ := d.add_str(pr, "kind", dep.probe.kind + "")
+        _ := d.add_str(pr, "path", dep.probe.path + "")
+        _ := d.add_int(pr, "port", dep.probe.port)
+        _ := d.add_int(pr, "interval_sec", dep.probe.interval_sec)
+        _ := d.add_int(pr, "timeout_ms", dep.probe.timeout_ms)
+        _ := d.add_int(pr, "failure_threshold", dep.probe.failure_threshold)
+        pc := d.add_list(pr, "cmd")
+        for k in 0:dep.probe.cmd.len { _ := d.push_str(pc, dep.probe.cmd[k] + "") }
+    }
+
+    rp_l := d.add_list(rt, "replicas")
+    for i in 0:st.replicas.len {
+        r := &st.replicas[i]
+        rn := d.push_dict(rp_l)
+        _ := d.add_str(rn, "pod_name", r.pod_name + "")
+        _ := d.add_str(rn, "namespace", r.namespace + "")
+        _ := d.add_str(rn, "deployment", r.deployment + "")
+        _ := d.add_int(rn, "ordinal", r.ordinal)
+        _ := d.add_str(rn, "container_id", r.container_id + "")
+        _ := d.add_str(rn, "node_id", r.node_id + "")
+        _ := d.add_str(rn, "node_name", r.node_name + "")
+        _ := d.add_str(rn, "node_addr", r.node_addr + "")
+        _ := d.add_str(rn, "pod_ip", r.pod_ip + "")
+        _ := d.add_int(rn, "pod_port", r.pod_port)
+        _ := d.add_str(rn, "template_hash", r.template_hash + "")
+        _ := d.add_str(rn, "status", r.status + "")
+        _ := d.add_bool(rn, "ready", r.ready)
+        _ := d.add_int(rn, "fail_count", r.fail_count)
+        _ := d.add_int(rn, "restarts", r.restarts)
+        _ := d.add_str(rn, "last_probe", r.last_probe + "")
+    }
+
+    sv_l := d.add_list(rt, "services")
+    for i in 0:st.services.len {
+        sv := &st.services[i]
+        sn := d.push_dict(sv_l)
+        _ := d.add_str(sn, "namespace", sv.namespace + "")
+        _ := d.add_str(sn, "name", sv.name + "")
+        _ := d.add_str(sn, "host_ip", sv.host_ip + "")
+        _ := d.add_int(sn, "port", sv.port)
+        _ := d.add_int(sn, "target_port", sv.target_port)
+        _ := d.add_str(sn, "strategy", sv.strategy + "")
+        add_kv_dict($&d, sn, "selector", &sv.selector)
+        ep := d.add_list(sn, "endpoints")
+        for k in 0:sv.endpoints.len { _ := d.push_str(ep, sv.endpoints[k] + "") }
+    }
+
+    nd_l := d.add_list(rt, "nodes")
+    for i in 0:st.nodes.len {
+        nd := &st.nodes[i]
+        nn := d.push_dict(nd_l)
+        _ := d.add_str(nn, "id", nd.id + "")
+        _ := d.add_str(nn, "name", nd.name + "")
+        _ := d.add_str(nn, "role", nd.role + "")
+        _ := d.add_str(nn, "api_url", nd.api_url + "")
+        _ := d.add_str(nn, "arch", nd.arch + "")
+        _ := d.add_int(nn, "cpus", nd.cpus)
+        _ := d.add_int(nn, "memory_mb", nd.memory_mb)
+        _ := d.add_int(nn, "running_pods", nd.running_pods)
+        _ := d.add_str(nn, "status", nd.status + "")
+        _ := d.add_int(nn, "last_heartbeat_sec", nd.last_heartbeat_sec)
+        add_kv_dict($&d, nn, "labels", &nd.labels)
+    }
+    << d.to_xun()
+}
+
+pub fn parse_cluster_state_xun(raw &string) ClusterState {
+    $st := empty_cluster_state()
+    d := xun.parse(raw)
+    if !d.ok() { << st }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) { << st }
+    st.cluster_enabled = core.xun_get_bool(&d, rt, "cluster_enabled", false)
+    st.role = core.xun_get_str(&d, rt, "role", ROLE_STANDALONE)
+    st.cluster_name = core.xun_get_str(&d, rt, "cluster_name", "local")
+    st.node_id = core.xun_get_str(&d, rt, "node_id", "local")
+    st.node_name = core.xun_get_str(&d, rt, "node_name", "local")
+    st.advertise_url = core.xun_get_str(&d, rt, "advertise_url", "")
+    st.leader_url = core.xun_get_str(&d, rt, "leader_url", "")
+    st.join_token = core.xun_get_str(&d, rt, "join_token", "")
+    nss := core.xun_get_str_list(&d, rt, "namespaces")
+    if nss.len > 0 { st.namespaces = core.clone_strings(&nss) }
+
+    cf_l := d.get(rt, "configs")
+    if cf_l >= 0 && d.is_list(cf_l) {
+        for i in 0:d.count(cf_l) {
+            cn := d.at(cf_l, i)
+            if !d.is_dict(cn) { -> }
+            st.configs.push(ConfigItem{
+                namespace: core.xun_get_str(&d, cn, "namespace", "default"),
+                name: core.xun_get_str(&d, cn, "name", ""),
+                is_secret: core.xun_get_bool(&d, cn, "is_secret", false),
+                data: read_kv_dict(&d, d.get(cn, "data")),
+                updated_at: core.xun_get_str(&d, cn, "updated_at", "")
+            })
+        }
+    }
+
+    dp_l := d.get(rt, "deployments")
+    if dp_l >= 0 && d.is_list(dp_l) {
+        for i in 0:d.count(dp_l) {
+            dn := d.at(dp_l, i)
+            if !d.is_dict(dn) { -> }
+            $dep := DeploymentSpec{
+                namespace: core.xun_get_str(&d, dn, "namespace", "default"),
+                name: core.xun_get_str(&d, dn, "name", ""),
+                image: core.xun_get_str(&d, dn, "image", ""),
+                replicas: core.xun_get_int(&d, dn, "replicas", 1),
+                labels: read_kv_dict(&d, d.get(dn, "labels")),
+                node_selector: read_kv_dict(&d, d.get(dn, "node_selector")),
+                entrypoint: core.xun_get_str_list(&d, dn, "entrypoint"),
+                cmd: core.xun_get_str_list(&d, dn, "cmd"),
+                env: core.xun_get_str_list(&d, dn, "env"),
+                env_from: []EnvRef{},
+                config_mounts: []ConfigMount{},
+                volumes: []core.VolumeMount{},
+                ports: []core.PortMapping{},
+                network: core.xun_get_str(&d, dn, "network", "bridge"),
+                workdir: core.xun_get_str(&d, dn, "workdir", ""),
+                user: core.xun_get_str(&d, dn, "user", ""),
+                dns: core.xun_get_str_list(&d, dn, "dns"),
+                limits: core.empty_limits(),
+                probe: parse_probe_dict(&d, d.get(dn, "probe")),
+                template_hash: core.xun_get_str(&d, dn, "template_hash", ""),
+                created_at: core.xun_get_str(&d, dn, "created_at", "")
+            }
+            ef_n := d.get(dn, "env_from")
+            if ef_n >= 0 && d.is_list(ef_n) {
+                for k in 0:d.count(ef_n) {
+                    en := d.at(ef_n, k)
+                    if d.is_dict(en) {
+                        dep.env_from.push(EnvRef{
+                            name: core.xun_get_str(&d, en, "name", ""),
+                            is_secret: core.xun_get_bool(&d, en, "is_secret", false)
+                        })
+                    }
+                }
+            }
+            parse_mount_list(&d, d.get(dn, "config_mounts"), false, $&dep.config_mounts)
+            pts := d.get(dn, "ports")
+            if pts >= 0 && d.is_list(pts) {
+                for k in 0:d.count(pts) {
+                    pn := d.at(pts, k)
+                    if d.is_dict(pn) {
+                        dep.ports.push(core.PortMapping{
+                            host_ip: core.xun_get_str(&d, pn, "host_ip", ""),
+                            host_port: core.xun_get_int(&d, pn, "host_port", 0),
+                            container_port: core.xun_get_int(&d, pn, "container_port", 0),
+                            proto: core.xun_get_str(&d, pn, "proto", "tcp")
+                        })
+                    }
+                }
+            }
+            vols := d.get(dn, "volumes")
+            if vols >= 0 && d.is_list(vols) {
+                for k in 0:d.count(vols) {
+                    vn := d.at(vols, k)
+                    if d.is_dict(vn) {
+                        dep.volumes.push(core.VolumeMount{
+                            source: core.xun_get_str(&d, vn, "source", ""),
+                            target: core.xun_get_str(&d, vn, "target", ""),
+                            read_only: core.xun_get_bool(&d, vn, "read_only", false),
+                            is_named: core.xun_get_bool(&d, vn, "is_named", false)
+                        })
+                    }
+                }
+            }
+            lim := d.get(dn, "limits")
+            if lim >= 0 && d.is_dict(lim) {
+                dep.limits.memory_bytes = core.xun_get_int(&d, lim, "memory_bytes", 0)
+                dep.limits.cpus_milli = core.xun_get_int(&d, lim, "cpus_milli", 0)
+                dep.limits.pids_limit = core.xun_get_int(&d, lim, "pids_limit", 0)
+            }
+            st.deployments.push(dep)
+        }
+    }
+
+    rp_l := d.get(rt, "replicas")
+    if rp_l >= 0 && d.is_list(rp_l) {
+        for i in 0:d.count(rp_l) {
+            rn := d.at(rp_l, i)
+            if !d.is_dict(rn) { -> }
+            st.replicas.push(ReplicaInfo{
+                pod_name: core.xun_get_str(&d, rn, "pod_name", ""),
+                namespace: core.xun_get_str(&d, rn, "namespace", "default"),
+                deployment: core.xun_get_str(&d, rn, "deployment", ""),
+                ordinal: core.xun_get_int(&d, rn, "ordinal", 0),
+                container_id: core.xun_get_str(&d, rn, "container_id", ""),
+                node_id: core.xun_get_str(&d, rn, "node_id", "local"),
+                node_name: core.xun_get_str(&d, rn, "node_name", "local"),
+                node_addr: core.xun_get_str(&d, rn, "node_addr", ""),
+                pod_ip: core.xun_get_str(&d, rn, "pod_ip", ""),
+                pod_port: core.xun_get_int(&d, rn, "pod_port", 0),
+                template_hash: core.xun_get_str(&d, rn, "template_hash", ""),
+                status: core.xun_get_str(&d, rn, "status", ""),
+                ready: core.xun_get_bool(&d, rn, "ready", false),
+                fail_count: core.xun_get_int(&d, rn, "fail_count", 0),
+                restarts: core.xun_get_int(&d, rn, "restarts", 0),
+                last_probe: core.xun_get_str(&d, rn, "last_probe", "")
+            })
+        }
+    }
+
+    sv_l := d.get(rt, "services")
+    if sv_l >= 0 && d.is_list(sv_l) {
+        for i in 0:d.count(sv_l) {
+            sn := d.at(sv_l, i)
+            if !d.is_dict(sn) { -> }
+            st.services.push(ServiceSpec{
+                namespace: core.xun_get_str(&d, sn, "namespace", "default"),
+                name: core.xun_get_str(&d, sn, "name", ""),
+                selector: read_kv_dict(&d, d.get(sn, "selector")),
+                host_ip: core.xun_get_str(&d, sn, "host_ip", "0.0.0.0"),
+                port: core.xun_get_int(&d, sn, "port", 0),
+                target_port: core.xun_get_int(&d, sn, "target_port", 0),
+                strategy: core.xun_get_str(&d, sn, "strategy", "round-robin"),
+                endpoints: core.xun_get_str_list(&d, sn, "endpoints")
+            })
+        }
+    }
+
+    nd_l := d.get(rt, "nodes")
+    if nd_l >= 0 && d.is_list(nd_l) {
+        for i in 0:d.count(nd_l) {
+            nn := d.at(nd_l, i)
+            if !d.is_dict(nn) { -> }
+            st.nodes.push(ClusterNode{
+                id: core.xun_get_str(&d, nn, "id", ""),
+                name: core.xun_get_str(&d, nn, "name", ""),
+                role: core.xun_get_str(&d, nn, "role", ROLE_WORKER),
+                api_url: core.xun_get_str(&d, nn, "api_url", ""),
+                arch: core.xun_get_str(&d, nn, "arch", core.default_container_arch()),
+                cpus: core.xun_get_int(&d, nn, "cpus", 1),
+                memory_mb: core.xun_get_int(&d, nn, "memory_mb", 1024),
+                running_pods: core.xun_get_int(&d, nn, "running_pods", 0),
+                status: core.xun_get_str(&d, nn, "status", NODE_READY),
+                last_heartbeat_sec: core.xun_get_int(&d, nn, "last_heartbeat_sec", 0),
+                labels: read_kv_dict(&d, d.get(nn, "labels"))
+            })
+        }
+    }
+    << st
+}
+
+pub fn load_cluster_state(root &string) ClusterState {
+    p := cluster_state_path(root)
+    raw := core.try_read_str(&p)
+    if raw.len == 0 {
+        << empty_cluster_state()
+    }
+    << parse_cluster_state_xun(&raw)
+}
+
+pub fn save_cluster_state(root &string, st &ClusterState) int {
+    sub := "cluster"
+    cdir := core.path_join2(root, &sub)
+    _ := core.try_mkdir_all(&cdir)
+    p := cluster_state_path(root)
+    txt := encode_cluster_state_xun(st)
+    << core.write_text_atomic(p, &txt) >>>
+}
+
+pub fn try_save_cluster_state(root &string, st &ClusterState) int {
+    << save_cluster_state(root, st) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+pub fn try_read_file_or_empty(path &string) string {
+    << os.read(path + "") >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}

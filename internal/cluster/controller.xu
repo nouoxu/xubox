@@ -1,0 +1,781 @@
+@internal/cluster
+
+#encoding/json
+#errors
+#internal/core
+#internal/oci
+xrt #internal/runtime
+#net/http
+#os
+#path/filepath
+#strconv
+#strings
+#time
+
+pub fn expand_pod_template(
+    text &string,
+    pod_name &string,
+    ns &string,
+    pod_ip &string,
+    pod_port int,
+    ordinal int,
+    node_name &string
+) string {
+    $out := strings.replace_all(text, "$" + "{POD_NAME}", *pod_name)
+    out = strings.replace_all(&out, "$" + "{POD_NAMESPACE}", *ns)
+    out = strings.replace_all(&out, "$" + "{POD_IP}", *pod_ip)
+    out = strings.replace_all(&out, "$" + "{POD_PORT}", strconv.itoa(pod_port))
+    out = strings.replace_all(&out, "$" + "{REPLICA_INDEX}", strconv.itoa(ordinal))
+    out = strings.replace_all(&out, "$" + "{NODE_NAME}", *node_name)
+    << out
+}
+
+fn find_cfg_data(configs &[]ConfigItem, ns &string, name &string, is_secret bool) []core.KeyVal {
+    for i in 0:configs.len {
+        c := &configs[i]
+        if c.namespace == *ns && c.name == *name && c.is_secret == is_secret {
+            << core.clone_kvs(&c.data)
+        }
+    }
+    << []core.KeyVal{}
+}
+
+fn find_cfg_key_val(configs &[]ConfigItem, ns &string, name &string, is_secret bool, key &string) string {
+    kvs := find_cfg_data(configs, ns, name, is_secret)
+    for i in 0:kvs.len {
+        if kvs[i].key == *key { << kvs[i].val + "" }
+    }
+    << ""
+}
+
+fn find_dep_idx(deps &[]DeploymentSpec, ns &string, name &string) int {
+    for i in 0:deps.len {
+        if deps[i].namespace == *ns && deps[i].name == *name { << i }
+    }
+    << -1
+}
+
+fn find_svc_idx(svcs &[]ServiceSpec, ns &string, name &string) int {
+    for i in 0:svcs.len {
+        if svcs[i].namespace == *ns && svcs[i].name == *name { << i }
+    }
+    << -1
+}
+
+fn find_rep_idx(reps &[]ReplicaInfo, ns &string, dep_name &string, ordinal int) int {
+    for i in 0:reps.len {
+        r := &reps[i]
+        if r.namespace == *ns && r.deployment == *dep_name && r.ordinal == ordinal {
+            << i
+        }
+    }
+    << -1
+}
+
+fn worker_url_host(api_url &string) string {
+    $s := *api_url + ""
+    if strings.has_prefix(&s, "http://") { s = s[7:s.len] }
+    else if strings.has_prefix(&s, "https://") { s = s[8:s.len] }
+    sl := strings.index_byte(&s, 47)
+    if sl > 0 { s = s[0:sl] }
+    col := strings.last_index_byte(&s, 58)
+    if col > 0 { s = s[0:col] }
+    << s
+}
+
+fn worker_http_post(node_addr &string, path string, token &string, body &string) http.Response {
+    $c := http.new_client()
+    c.set_timeout(20 * 1000000000)
+    hdrs := CLUSTER_TOKEN_HEADER + ": " + *token + "\r\nContent-Type: application/json\r\n"
+    << c.do_extra("POST", strings.trim_right(node_addr, "/") + path, hdrs, body) >>> (e) {
+        _ := e.msg()
+        << http.new_response()
+    }
+}
+
+fn try_http_probe(url_s &string, timeout_ms int) int {
+    $c := http.new_client()
+    $tm := timeout_ms
+    if tm < 200 { tm = 1500 }
+    c.set_timeout(tm * 1000000)
+    resp := c.get(url_s + "") >>> (e) {
+        _ := e.msg()
+        << 0
+    }
+    << resp.status_code()
+}
+
+pub fn run_replica_probe(root &string, rep &ReplicaInfo, probe &ProbeSpec, join_token &string) bool {
+    if probe.kind.len == 0 { << true }
+    $eff_port := probe.port
+    if eff_port <= 0 { eff_port = rep.pod_port }
+    $host := rep.pod_ip + ""
+    if rep.node_addr.len > 0 {
+        host = worker_url_host(&rep.node_addr)
+        if rep.pod_port > 0 { eff_port = rep.pod_port }
+    } else if host.len == 0 {
+        host = "127.0.0.1"
+    }
+    if probe.kind == PROBE_HTTP {
+        $p := probe.path + ""
+        if p.len == 0 { p = "/healthz" }
+        if !strings.has_prefix(&p, "/") { p = "/" + p }
+        u := "http://" + host + ":" + strconv.itoa(eff_port) + p
+        code := try_http_probe(&u, probe.timeout_ms)
+        << code >= 200 && code < 400
+    }
+    if probe.kind == PROBE_TCP {
+        if eff_port <= 0 { << false }
+        addr := host + ":" + strconv.itoa(eff_port)
+        fd := core.try_net_dial_ns(&addr, probe.timeout_ms * 1000000)
+        if fd >= 0 {
+            core.try_net_close(fd)
+            << true
+        }
+        << false
+    }
+    if probe.kind == PROBE_EXEC && probe.cmd.len > 0 {
+        if rep.node_addr.len > 0 {
+            body := "{\"id\":" + json.quote(&rep.container_id) + ",\"cmd\":" + core.json_str_arr(&probe.cmd) + "}"
+            r := worker_http_post(&rep.node_addr, "/xubox/v1/cluster/agent/exec", join_token, &body)
+            if r.status_code() != 200 { << false }
+            rb := r.body()
+            d := json.parse(&rb)
+            if !d.ok() { << false }
+            << core.json_get_int(&d, d.root(), "ExitCode", 1) == 0
+        }
+        er := xrt.try_exec_container(root, &rep.container_id, &probe.cmd)
+        << er.exit_code == 0
+    }
+    << true
+}
+
+fn remove_replica_container(root &string, rep &ReplicaInfo, join_token &string) {
+    if rep.node_addr.len > 0 {
+        body := "{\"id\":" + json.quote(&rep.pod_name) + "}"
+        _ := worker_http_post(&rep.node_addr, "/xubox/v1/cluster/agent/remove", join_token, &body)
+        <<
+    }
+    if rep.container_id.len > 0 {
+        _ := xrt.try_linux_remove_container(root, &rep.container_id, true)
+    } else {
+        _ := xrt.try_linux_remove_container(root, &rep.pod_name, true)
+    }
+    msub := "cluster/mounts/" + rep.namespace + "_" + rep.pod_name
+    mdir := core.path_join2(root, &msub)
+    _ := core.try_remove_all(&mdir)
+}
+
+fn inspect_replica_status(root &string, rep &ReplicaInfo, join_token &string) string {
+    if rep.node_addr.len > 0 {
+        body := "{\"id\":" + json.quote(&rep.pod_name) + "}"
+        r := worker_http_post(&rep.node_addr, "/xubox/v1/cluster/agent/inspect", join_token, &body)
+        if r.status_code() != 200 { << core.CTR_STOPPED }
+        rb := r.body()
+        d := json.parse(&rb)
+        if !d.ok() { << core.CTR_STOPPED }
+        << core.json_get_str(&d, d.root(), "Status", core.CTR_STOPPED)
+    }
+    $cid := core.try_find_container_id(root, &rep.container_id)
+    if cid.len == 0 { cid = core.try_find_container_id(root, &rep.pod_name) }
+    if cid.len == 0 { << "" }
+    st := core.load_container_state(root, &cid)
+    << st.status + ""
+}
+
+fn spawn_replica_container(
+    root &string,
+    st &ClusterState,
+    dep &DeploymentSpec,
+    target_node &ClusterNode,
+    ordinal int,
+    proxy &string,
+    restarts_prev int
+) ReplicaInfo {
+    pod_name := pod_container_name(&dep.namespace, &dep.name, ordinal)
+    $pod_ip := ""
+    $pod_gw := ""
+    $pod_port := dep.probe.port
+    if pod_port <= 0 && dep.ports.len > 0 {
+        pod_port = dep.ports[0].container_port
+    }
+    if target_node.api_url.len == 0 {
+        if const @target_os == "linux" {
+            if dep.network != "host" && dep.network != "none" {
+                alloc := xrt.try_ipam_alloc(root, &dep.network)
+                pod_ip = alloc.ip + ""
+                pod_gw = alloc.gateway + ""
+            }
+        }
+    }
+    if pod_ip.len == 0 { pod_ip = "127.0.0.1" }
+
+    // Build merged env (deployment env + env_from + downward API vars)
+    $envs := core.clone_strings(&dep.env)
+    for i in 0:dep.env_from.len {
+        ef := &dep.env_from[i]
+        kvs := find_cfg_data(&st.configs, &dep.namespace, &ef.name, ef.is_secret)
+        for k in 0:kvs.len {
+            envs.push(kvs[k].key + "=" + kvs[k].val)
+        }
+    }
+    envs.push("POD_NAME=" + pod_name)
+    envs.push("POD_NAMESPACE=" + dep.namespace)
+    envs.push("POD_IP=" + pod_ip)
+    envs.push("NODE_NAME=" + target_node.name)
+
+    // Materialize templated config/secret mounts
+    $vols := core.clone_volumes(&dep.volumes)
+    $cfg_files_json := "["
+    $cf_n := 0
+    msub := "cluster/mounts/" + dep.namespace + "_" + pod_name
+    mdir := core.path_join2(root, &msub)
+    _ := core.try_remove_all(&mdir)
+    _ := core.try_mkdir_all(&mdir)
+    for i in 0:dep.config_mounts.len {
+        cm := &dep.config_mounts[i]
+        raw_v := find_cfg_key_val(&st.configs, &dep.namespace, &cm.name, cm.is_secret, &cm.key)
+        exp_v := expand_pod_template(&raw_v, &pod_name, &dep.namespace, &pod_ip, pod_port, ordinal, &target_node.name)
+        if target_node.api_url.len > 0 {
+            if cf_n > 0 { cfg_files_json = cfg_files_json + "," }
+            cfg_files_json = cfg_files_json + "{\"key\":" + json.quote(&cm.key) + ",\"target\":" + json.quote(&cm.target) + ",\"content\":" + json.quote(&exp_v) + "}"
+            cf_n += 1
+        } else {
+            f_p := mdir + "/" + strconv.itoa(i) + "_" + filepath.base(&cm.key)
+            _ := core.try_write_str(&f_p, &exp_v)
+            _ := core.try_chmod(&f_p, 420)
+            vols.push(core.VolumeMount{source: f_p, target: cm.target + "", read_only: true, is_named: false})
+        }
+    }
+    cfg_files_json = cfg_files_json + "]"
+
+    // Remote worker dispatch
+    if target_node.api_url.len > 0 {
+        body := "{\"name\":" + json.quote(&pod_name) +
+                ",\"image\":" + json.quote(&dep.image) +
+                ",\"hostname\":" + json.quote(&pod_name) +
+                ",\"workdir\":" + json.quote(&dep.workdir) +
+                ",\"user\":" + json.quote(&dep.user) +
+                ",\"network\":" + json.quote(&dep.network) +
+                ",\"entrypoint\":" + core.json_str_arr(&dep.entrypoint) +
+                ",\"cmd\":" + core.json_str_arr(&dep.cmd) +
+                ",\"env\":" + core.json_str_arr(&envs) +
+                ",\"dns\":" + core.json_str_arr(&dep.dns) +
+                ",\"memory_bytes\":" + strconv.itoa(dep.limits.memory_bytes) +
+                ",\"cpus_milli\":" + strconv.itoa(dep.limits.cpus_milli) +
+                ",\"pids_limit\":" + strconv.itoa(dep.limits.pids_limit) +
+                ",\"config_files\":" + cfg_files_json + "}"
+        r := worker_http_post(&target_node.api_url, "/xubox/v1/cluster/agent/run", &st.join_token, &body)
+        $cid := ""
+        $w_ip := ""
+        $w_stat := core.CTR_ERROR
+        if r.status_code() == 200 {
+            rb := r.body()
+            d := json.parse(&rb)
+            if d.ok() {
+                cid = core.json_get_str(&d, d.root(), "Id", "")
+                w_ip = core.json_get_str(&d, d.root(), "IpAddr", "")
+                w_stat = core.json_get_str(&d, d.root(), "Status", core.CTR_RUNNING)
+            }
+        }
+        $rep := ReplicaInfo{
+            pod_name: pod_name,
+            namespace: dep.namespace + "",
+            deployment: dep.name + "",
+            ordinal: ordinal,
+            container_id: cid,
+            node_id: target_node.id + "",
+            node_name: target_node.name + "",
+            node_addr: target_node.api_url + "",
+            pod_ip: w_ip,
+            pod_port: pod_port,
+            template_hash: dep.template_hash + "",
+            status: w_stat + "",
+            ready: false,
+            fail_count: 0,
+            restarts: restarts_prev,
+            last_probe: "pending"
+        }
+        if w_stat == core.CTR_RUNNING {
+            if run_replica_probe(root, &rep, &dep.probe, &st.join_token) {
+                rep.ready = true
+                rep.last_probe = "ok"
+            }
+        }
+        << rep
+    }
+
+    // Local node execution
+    $existing_id := core.try_find_container_id(root, &pod_name)
+    if existing_id.len > 0 {
+        _ := xrt.try_linux_remove_container(root, &existing_id, true)
+    }
+    existing_im := oci.try_find_local_image(root, &dep.image)
+    if existing_im.digest.len == 0 {
+        wa := core.default_container_arch()
+        _ := oci.registry_pull(root, &dep.image, &wa, proxy) >>> (e) {
+            _ := e.msg()
+            << ReplicaInfo{
+                pod_name: pod_name, namespace: dep.namespace + "", deployment: dep.name + "",
+                ordinal: ordinal, container_id: "", node_id: target_node.id + "",
+                node_name: target_node.name + "", node_addr: "", pod_ip: pod_ip,
+                pod_port: pod_port, template_hash: dep.template_hash + "",
+                status: core.CTR_ERROR, ready: false, fail_count: 1, restarts: restarts_prev,
+                last_probe: "pull-error"
+            }
+        }
+    }
+    $sp := core.empty_container_spec()
+    sp.name = pod_name + ""
+    sp.hostname = pod_name + ""
+    sp.image = dep.image + ""
+    sp.workdir = dep.workdir + ""
+    sp.user = dep.user + ""
+    sp.network = dep.network + ""
+    sp.ip_addr = pod_ip + ""
+    sp.gateway = pod_gw + ""
+    sp.entrypoint = core.clone_strings(&dep.entrypoint)
+    sp.cmd = core.clone_strings(&dep.cmd)
+    sp.env = envs
+    sp.dns = core.clone_strings(&dep.dns)
+    sp.volumes = vols
+    sp.ports = core.clone_ports(&dep.ports)
+    sp.limits = core.ResourceLimits{
+        memory_bytes: dep.limits.memory_bytes,
+        cpus_milli: dep.limits.cpus_milli,
+        pids_limit: dep.limits.pids_limit
+    }
+    sp.labels = [
+        core.KeyVal{key: "xubox.deployment", val: dep.name + ""},
+        core.KeyVal{key: "xubox.namespace", val: dep.namespace + ""},
+        core.KeyVal{key: "xubox.pod", val: pod_name + ""}
+    ]
+    created := xrt.create_container_record(root, &sp) >>> (e) {
+        _ := e.msg()
+        << ReplicaInfo{
+            pod_name: pod_name, namespace: dep.namespace + "", deployment: dep.name + "",
+            ordinal: ordinal, container_id: "", node_id: target_node.id + "",
+            node_name: target_node.name + "", node_addr: "", pod_ip: pod_ip,
+            pod_port: pod_port, template_hash: dep.template_hash + "",
+            status: core.CTR_ERROR, ready: false, fail_count: 1, restarts: restarts_prev,
+            last_probe: "create-error"
+        }
+    }
+    $cst := core.CTR_CREATED
+    if const @target_os == "linux" {
+        _ := xrt.linux_spawn_detached_shim(root, &created.id) >>> (e) {
+            _ := e.msg()
+            << ReplicaInfo{
+                pod_name: pod_name, namespace: dep.namespace + "", deployment: dep.name + "",
+                ordinal: ordinal, container_id: created.id + "", node_id: target_node.id + "",
+                node_name: target_node.name + "", node_addr: "", pod_ip: pod_ip,
+                pod_port: pod_port, template_hash: dep.template_hash + "",
+                status: core.CTR_ERROR, ready: false, fail_count: 1, restarts: restarts_prev,
+                last_probe: "spawn-error"
+            }
+        }
+        cur_st := core.load_container_state(root, &created.id)
+        cst = cur_st.status + ""
+        if cur_st.ip_addr.len > 0 { pod_ip = cur_st.ip_addr + "" }
+    }
+    $rep := ReplicaInfo{
+        pod_name: pod_name,
+        namespace: dep.namespace + "",
+        deployment: dep.name + "",
+        ordinal: ordinal,
+        container_id: created.id + "",
+        node_id: target_node.id + "",
+        node_name: target_node.name + "",
+        node_addr: "",
+        pod_ip: pod_ip,
+        pod_port: pod_port,
+        template_hash: dep.template_hash + "",
+        status: cst + "",
+        ready: false,
+        fail_count: 0,
+        restarts: restarts_prev,
+        last_probe: "pending"
+    }
+    if cst == core.CTR_RUNNING {
+        // Brief readiness check retries for fast-boot services like nginx
+        $ok := false
+        for _ in 0:5 {
+            if run_replica_probe(root, &rep, &dep.probe, &st.join_token) {
+                ok = true
+                <-
+            }
+            time.sleep(250 * 1000000)
+        }
+        rep.ready = ok
+        if ok { rep.last_probe = "ok" } else { rep.last_probe = "failing" }
+    }
+    << rep
+}
+
+fn find_node_status(nodes &[]ClusterNode, node_id &string) string {
+    for i in 0:nodes.len {
+        if nodes[i].id == *node_id { << nodes[i].status + "" }
+    }
+    << NODE_NOT_READY
+}
+
+pub fn reconcile_once(root &string, proxy &string) ClusterState {
+    sub := "cluster"
+    cdir := core.path_join2(root, &sub)
+    _ := core.try_mkdir_all(&cdir)
+    lk_sub := "cluster/reconcile.lock"
+    lk := core.acquire_store_lock(core.path_join2(root, &lk_sub)) >>> (e) {
+        _ := e.msg()
+        << load_cluster_state(root)
+    }
+
+    $st := load_cluster_state(root)
+    nodes := effective_cluster_nodes(&st)
+
+    // Refresh template hashes for all deployments
+    for i in 0:st.deployments.len {
+        h := compute_deployment_effective_hash(&st.deployments[i], &st.configs)
+        st.deployments[i].template_hash = h
+    }
+
+    // Remove orphan replicas belonging to deleted deployments or ordinal >= replicas
+    $kept_reps := []ReplicaInfo{}
+    for i in 0:st.replicas.len {
+        r := &st.replicas[i]
+        di := find_dep_idx(&st.deployments, &r.namespace, &r.deployment)
+        if di < 0 || r.ordinal >= st.deployments[di].replicas {
+            remove_replica_container(root, r, &st.join_token)
+        } else {
+            kept_reps.push(clone_replica_info(r))
+        }
+    }
+    st.replicas = kept_reps
+
+    // Reconcile each deployment's desired replicas [0..replicas)
+    for di in 0:st.deployments.len {
+        dep := clone_deployment_spec(&st.deployments[di])
+        for ord in 0:dep.replicas {
+            ri := find_rep_idx(&st.replicas, &dep.namespace, &dep.name, ord)
+            if ri < 0 {
+                nd := select_node_for_replica(&nodes, &dep, &st.replicas, ord)
+                nr := spawn_replica_container(root, &st, &dep, &nd, ord, proxy, 0)
+                st.replicas.push(nr)
+            } else {
+                $cur := clone_replica_info(&st.replicas[ri])
+                live_st := inspect_replica_status(root, &cur, &st.join_token)
+                nd_st := find_node_status(&nodes, &cur.node_id)
+                $need_replace := false
+                if cur.template_hash != dep.template_hash { need_replace = true }
+                else if nd_st != NODE_READY { need_replace = true }
+                else if live_st != core.CTR_RUNNING { need_replace = true }
+                else {
+                    cur.status = live_st + ""
+                    if run_replica_probe(root, &cur, &dep.probe, &st.join_token) {
+                        cur.ready = true
+                        cur.fail_count = 0
+                        cur.last_probe = "ok"
+                    } else {
+                        cur.ready = false
+                        cur.fail_count += 1
+                        cur.last_probe = "failing"
+                        if cur.fail_count >= dep.probe.failure_threshold {
+                            need_replace = true
+                        }
+                    }
+                }
+                if need_replace {
+                    prev_restarts := cur.restarts
+                    remove_replica_container(root, &cur, &st.join_token)
+                    nd := select_node_for_replica(&nodes, &dep, &st.replicas, ord)
+                    nr := spawn_replica_container(root, &st, &dep, &nd, ord, proxy, prev_restarts + 1)
+                    st.replicas[ri] = nr
+                } else {
+                    st.replicas[ri] = clone_replica_info(&cur)
+                }
+            }
+        }
+    }
+
+    // Reconcile Service endpoints (only Ready & running replicas)
+    for si in 0:st.services.len {
+        sv := &st.services[si]
+        $eps := []string{}
+        for di in 0:st.deployments.len {
+            dep := &st.deployments[di]
+            if dep.namespace != sv.namespace { -> }
+            if !labels_match_selector(&dep.labels, &sv.selector) { -> }
+            for ri in 0:st.replicas.len {
+                rep := &st.replicas[ri]
+                if rep.namespace == dep.namespace && rep.deployment == dep.name &&
+                   rep.status == core.CTR_RUNNING && rep.ready && rep.pod_ip.len > 0 {
+                    $host := rep.pod_ip + ""
+                    if rep.node_addr.len > 0 {
+                        host = worker_url_host(&rep.node_addr)
+                    }
+                    $ep_port := sv.target_port
+                    if rep.node_addr.len > 0 && rep.pod_port > 0 { ep_port = rep.pod_port }
+                    ep := host + ":" + strconv.itoa(ep_port)
+                    $dup := false
+                    for k in 0:eps.len { if eps[k] == ep { dup = true <- } }
+                    if !dup { eps.push(ep) }
+                }
+            }
+        }
+        st.services[si].endpoints = eps
+    }
+
+    _ := try_save_cluster_state(root, &st)
+    lk.release()
+    << st
+}
+
+pub fn apply_manifest_raw(root &string, raw_xun &string, base_dir &string, proxy &string) ClusterState {
+    mf := parse_cluster_manifest(raw_xun, base_dir) >>>
+    $st := load_cluster_state(root)
+    $has_ns := false
+    for i in 0:st.namespaces.len { if st.namespaces[i] == mf.namespace { has_ns = true <- } }
+    if !has_ns { st.namespaces.push(mf.namespace + "") }
+
+    // Upsert Configs & Secrets
+    for i in 0:mf.configs.len {
+        ci := clone_config_item(&mf.configs[i])
+        idx := find_config_item_idx(&st.configs, &ci.namespace, &ci.name, ci.is_secret)
+        if idx >= 0 { st.configs[idx] = clone_config_item(&ci) } else { st.configs.push(clone_config_item(&ci)) }
+    }
+    // Upsert Deployments
+    for i in 0:mf.deployments.len {
+        $dep := clone_deployment_spec(&mf.deployments[i])
+        dep.template_hash = compute_deployment_effective_hash(&dep, &st.configs)
+        idx := find_dep_idx(&st.deployments, &dep.namespace, &dep.name)
+        if idx >= 0 { st.deployments[idx] = clone_deployment_spec(&dep) } else { st.deployments.push(clone_deployment_spec(&dep)) }
+    }
+    // Upsert Services
+    for i in 0:mf.services.len {
+        sv := clone_service_spec(&mf.services[i])
+        idx := find_svc_idx(&st.services, &sv.namespace, &sv.name)
+        if idx >= 0 { st.services[idx] = clone_service_spec(&sv) } else { st.services.push(clone_service_spec(&sv)) }
+    }
+    _ := save_cluster_state(root, &st) >>>
+    << reconcile_once(root, proxy)
+}
+
+pub fn scale_deployment(root &string, ns_in &string, name &string, replicas int, proxy &string) ClusterState {
+    ns := normalize_ns(ns_in)
+    if replicas < 0 { >> errors.new("replicas must be >= 0") }
+    $st := load_cluster_state(root)
+    idx := find_dep_idx(&st.deployments, &ns, name)
+    if idx < 0 { >> errors.new("deployment not found: " + ns + "/" + *name) }
+    st.deployments[idx].replicas = replicas
+    _ := save_cluster_state(root, &st) >>>
+    << reconcile_once(root, proxy)
+}
+
+pub fn delete_resource(root &string, kind_in &string, ns_in &string, name &string, proxy &string) ClusterState {
+    ns := normalize_ns(ns_in)
+    kind := strings.to_lower(&strings.trim_space(kind_in))
+    $st := load_cluster_state(root)
+    if kind == "deployment" || kind == "deploy" || kind == "deployments" {
+        $kept := []DeploymentSpec{}
+        for i in 0:st.deployments.len {
+            if !(st.deployments[i].namespace == ns && st.deployments[i].name == *name) {
+                kept.push(clone_deployment_spec(&st.deployments[i]))
+            }
+        }
+        st.deployments = kept
+    } else if kind == "service" || kind == "svc" || kind == "services" {
+        $kept := []ServiceSpec{}
+        for i in 0:st.services.len {
+            if !(st.services[i].namespace == ns && st.services[i].name == *name) {
+                kept.push(clone_service_spec(&st.services[i]))
+            }
+        }
+        st.services = kept
+    } else if kind == "config" || kind == "configs" || kind == "secret" || kind == "secrets" {
+        is_sec := kind == "secret" || kind == "secrets"
+        $kept := []ConfigItem{}
+        for i in 0:st.configs.len {
+            c := &st.configs[i]
+            if !(c.namespace == ns && c.name == *name && c.is_secret == is_sec) {
+                kept.push(clone_config_item(c))
+            }
+        }
+        st.configs = kept
+    }
+    _ := save_cluster_state(root, &st) >>>
+    << reconcile_once(root, proxy)
+}
+
+pub fn delete_by_manifest_raw(root &string, raw_xun &string, base_dir &string, proxy &string) ClusterState {
+    mf := parse_cluster_manifest(raw_xun, base_dir) >>>
+    $st := load_cluster_state(root)
+    $kept_d := []DeploymentSpec{}
+    for i in 0:st.deployments.len {
+        $drop := false
+        for j in 0:mf.deployments.len {
+            if st.deployments[i].namespace == mf.deployments[j].namespace && st.deployments[i].name == mf.deployments[j].name {
+                drop = true <-
+            }
+        }
+        if !drop { kept_d.push(clone_deployment_spec(&st.deployments[i])) }
+    }
+    st.deployments = kept_d
+
+    $kept_s := []ServiceSpec{}
+    for i in 0:st.services.len {
+        $drop := false
+        for j in 0:mf.services.len {
+            if st.services[i].namespace == mf.services[j].namespace && st.services[i].name == mf.services[j].name {
+                drop = true <-
+            }
+        }
+        if !drop { kept_s.push(clone_service_spec(&st.services[i])) }
+    }
+    st.services = kept_s
+
+    $kept_c := []ConfigItem{}
+    for i in 0:st.configs.len {
+        $drop := false
+        for j in 0:mf.configs.len {
+            c := &st.configs[i]
+            mc := &mf.configs[j]
+            if c.namespace == mc.namespace && c.name == mc.name && c.is_secret == mc.is_secret {
+                drop = true <-
+            }
+        }
+        if !drop { kept_c.push(clone_config_item(&st.configs[i])) }
+    }
+    st.configs = kept_c
+    _ := save_cluster_state(root, &st) >>>
+    << reconcile_once(root, proxy)
+}
+
+pub fn describe_cluster_resource(root &string, ns_in &string, query &string) string {
+    ns := normalize_ns(ns_in)
+    st := load_cluster_state(root)
+    di := find_dep_idx(&st.deployments, &ns, query)
+    if di >= 0 {
+        dep := &st.deployments[di]
+        $ready_n := 0
+        $out := "Deployment: " + dep.namespace + "/" + dep.name + "\n" +
+                "Image:      " + dep.image + "\n" +
+                "Replicas:   " + strconv.itoa(dep.replicas) + "\n" +
+                "Hash:       " + dep.template_hash + "\n" +
+                "Probe:      " + dep.probe.kind + " " + dep.probe.path + ":" + strconv.itoa(dep.probe.port) + "\n" +
+                "Pods:\n"
+        for i in 0:st.replicas.len {
+            r := &st.replicas[i]
+            if r.namespace == dep.namespace && r.deployment == dep.name {
+                if r.ready { ready_n += 1 }
+                out = out + "  - " + r.pod_name + "  status=" + r.status + "  ready=" + core.bool_to_str(r.ready) +
+                      "  ip=" + r.pod_ip + "  node=" + r.node_name + "  restarts=" + strconv.itoa(r.restarts) +
+                      "  probe=" + r.last_probe + "\n"
+            }
+        }
+        << "Ready:      " + strconv.itoa(ready_n) + "/" + strconv.itoa(dep.replicas) + "\n" + out
+    }
+    si := find_svc_idx(&st.services, &ns, query)
+    if si >= 0 {
+        sv := &st.services[si]
+        << "Service:    " + sv.namespace + "/" + sv.name + "\n" +
+           "Listen:     " + sv.host_ip + ":" + strconv.itoa(sv.port) + " -> " + strconv.itoa(sv.target_port) + "\n" +
+           "Strategy:   " + sv.strategy + "\n" +
+           "Endpoints:  " + strings.join(core.clone_strings(&sv.endpoints), ", ") + "\n"
+    }
+    >> errors.new("resource not found in namespace '" + ns + "': " + *query)
+}
+
+pub fn encode_cluster_status_json(st &ClusterState) string {
+    nodes := effective_cluster_nodes(st)
+    $deps_j := "["
+    for i in 0:st.deployments.len {
+        if i > 0 { deps_j = deps_j + "," }
+        dep := &st.deployments[i]
+        $ready_n := 0
+        for r in 0:st.replicas.len {
+            if st.replicas[r].namespace == dep.namespace && st.replicas[r].deployment == dep.name && st.replicas[r].ready {
+                ready_n += 1
+            }
+        }
+        deps_j = deps_j + "{\"Namespace\":" + json.quote(&dep.namespace) +
+                 ",\"Name\":" + json.quote(&dep.name) +
+                 ",\"Image\":" + json.quote(&dep.image) +
+                 ",\"Replicas\":" + strconv.itoa(dep.replicas) +
+                 ",\"Ready\":" + strconv.itoa(ready_n) +
+                 ",\"Hash\":" + json.quote(&dep.template_hash) + "}"
+    }
+    deps_j = deps_j + "]"
+
+    $reps_j := "["
+    for i in 0:st.replicas.len {
+        if i > 0 { reps_j = reps_j + "," }
+        r := &st.replicas[i]
+        reps_j = reps_j + "{\"PodName\":" + json.quote(&r.pod_name) +
+                 ",\"Namespace\":" + json.quote(&r.namespace) +
+                 ",\"Deployment\":" + json.quote(&r.deployment) +
+                 ",\"Ordinal\":" + strconv.itoa(r.ordinal) +
+                 ",\"ContainerId\":" + json.quote(&r.container_id) +
+                 ",\"NodeName\":" + json.quote(&r.node_name) +
+                 ",\"PodIp\":" + json.quote(&r.pod_ip) +
+                 ",\"PodPort\":" + strconv.itoa(r.pod_port) +
+                 ",\"Status\":" + json.quote(&r.status) +
+                 ",\"Ready\":" + core.bool_to_str(r.ready) +
+                 ",\"Restarts\":" + strconv.itoa(r.restarts) +
+                 ",\"Probe\":" + json.quote(&r.last_probe) + "}"
+    }
+    reps_j = reps_j + "]"
+
+    $svcs_j := "["
+    for i in 0:st.services.len {
+        if i > 0 { svcs_j = svcs_j + "," }
+        sv := &st.services[i]
+        svcs_j = svcs_j + "{\"Namespace\":" + json.quote(&sv.namespace) +
+                 ",\"Name\":" + json.quote(&sv.name) +
+                 ",\"HostIp\":" + json.quote(&sv.host_ip) +
+                 ",\"Port\":" + strconv.itoa(sv.port) +
+                 ",\"TargetPort\":" + strconv.itoa(sv.target_port) +
+                 ",\"Strategy\":" + json.quote(&sv.strategy) +
+                 ",\"Endpoints\":" + core.json_str_arr(&sv.endpoints) + "}"
+    }
+    svcs_j = svcs_j + "]"
+
+    $cfgs_j := "["
+    for i in 0:st.configs.len {
+        if i > 0 { cfgs_j = cfgs_j + "," }
+        c := &st.configs[i]
+        cfgs_j = cfgs_j + "{\"Namespace\":" + json.quote(&c.namespace) +
+                 ",\"Name\":" + json.quote(&c.name) +
+                 ",\"IsSecret\":" + core.bool_to_str(c.is_secret) +
+                 ",\"Keys\":" + strconv.itoa(c.data.len) + "}"
+    }
+    cfgs_j = cfgs_j + "]"
+
+    $nds_j := "["
+    for i in 0:nodes.len {
+        if i > 0 { nds_j = nds_j + "," }
+        nd := &nodes[i]
+        nds_j = nds_j + "{\"Id\":" + json.quote(&nd.id) +
+                ",\"Name\":" + json.quote(&nd.name) +
+                ",\"Role\":" + json.quote(&nd.role) +
+                ",\"ApiUrl\":" + json.quote(&nd.api_url) +
+                ",\"Arch\":" + json.quote(&nd.arch) +
+                ",\"Cpus\":" + strconv.itoa(nd.cpus) +
+                ",\"RunningPods\":" + strconv.itoa(nd.running_pods) +
+                ",\"Status\":" + json.quote(&nd.status) + "}"
+    }
+    nds_j = nds_j + "]"
+
+    state_xun := encode_cluster_state_xun(st)
+    << "{\"ClusterEnabled\":" + core.bool_to_str(st.cluster_enabled) +
+       ",\"Role\":" + json.quote(&st.role) +
+       ",\"ClusterName\":" + json.quote(&st.cluster_name) +
+       ",\"NodeName\":" + json.quote(&st.node_name) +
+       ",\"LeaderUrl\":" + json.quote(&st.leader_url) +
+       ",\"AdvertiseUrl\":" + json.quote(&st.advertise_url) +
+       ",\"JoinToken\":" + json.quote(&st.join_token) +
+       ",\"Deployments\":" + deps_j +
+       ",\"Replicas\":" + reps_j +
+       ",\"Services\":" + svcs_j +
+       ",\"Configs\":" + cfgs_j +
+       ",\"Nodes\":" + nds_j +
+       ",\"StateXun\":" + json.quote(&state_xun) + "}"
+}

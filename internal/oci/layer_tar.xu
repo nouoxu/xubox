@@ -1,0 +1,301 @@
+@internal/oci
+
+#archive/tar
+#compress/gzip
+#crypto/sha256
+#errors
+#internal/core
+#os
+#path/filepath
+#strings
+
+pub struct LayerPackResult {
+    pub uncompressed_digest string
+    pub compressed_digest string
+    pub compressed_size int
+    pub compressed_bytes string
+}
+
+// Validate & normalize archive member path to prevent zip-slip / tar-slip escapes.
+pub fn sanitize_tar_path(raw_name &string) string {
+    $p := strings.trim_space(raw_name)
+    // Normalize backslashes on all platforms
+    p = strings.replace_all(&p, "\\", "/")
+    while strings.has_prefix(&p, "./") { p = p[2:p.len] }
+    p = strings.trim_left(&p, "/")
+    if p.len == 0 || p == "." { << "" }
+    parts := strings.split(&p, "/")
+    $clean := []string{}
+    for i in 0:parts.len {
+        seg := parts[i] + ""
+        if seg.len == 0 || seg == "." { -> }
+        if seg == ".." {
+            >> errors.new("tar path traversal rejected: " + *raw_name)
+        }
+        clean.push(seg)
+    }
+    if clean.len == 0 { << "" }
+    << strings.join(clean, "/")
+}
+
+fn remove_dir_children(dir &string) {
+    ents := core.try_entries(dir)
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        full := core.path_join2(dir, &nm)
+        _ := core.try_remove_all(&full)
+    }
+}
+
+fn safe_chmod(path &string, mode int) {
+    if const @target_os == "windows" {
+        _ := path
+        _ := mode
+        <<
+    }
+    $m := mode & 0xfff
+    if m == 0 { m = 420 } // 0644
+    _ := os.chmod(path + "", m) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn unpack_oci_layer_tar(tar_or_gz &string, dest_dir &string, apply_whiteouts bool, whiteouts $&[]string) int {
+    tar_data := decompress_layer_auto(tar_or_gz) >>>
+    os.mkdir_all(dest_dir + "") >>>
+    $r := tar.new_reader(&tar_data)
+    $count := 0
+    while true {
+        $f := r.next() >>> (e) {
+            msg := e.msg()
+            if msg == "EOF" || strings.contains(&msg, "EOF") {
+                <-
+            }
+            >> e
+        }
+        if f.name.len == 0 { <- }
+        rel := sanitize_tar_path(&f.name) >>>
+        if rel.len == 0 { -> }
+
+        base_name := filepath.base(&rel)
+        $parent_rel := filepath.dir(&rel)
+        if parent_rel == "." { parent_rel = "" }
+
+        // Handle OCI whiteouts (.wh..wh..opq & .wh.<name>)
+        if base_name == ".wh..wh..opq" {
+            whiteouts.push(rel + "")
+            if apply_whiteouts {
+                $target_dir := dest_dir + ""
+                if parent_rel.len > 0 {
+                    target_dir = core.path_join2(dest_dir, &parent_rel)
+                }
+                if os.is_dir(strings.clone(&target_dir)) {
+                    remove_dir_children(&target_dir)
+                }
+            } else {
+                marker := core.path_join2(dest_dir, &rel)
+                pdir := filepath.dir(&marker)
+                os.mkdir_all(pdir) >>>
+                _ := core.try_write_str(&marker, &"")
+            }
+            count += 1
+            ->
+        }
+        if strings.has_prefix(&base_name, ".wh.") {
+            victim_name := base_name[4:base_name.len]
+            if victim_name.len > 0 {
+                $victim_rel := victim_name + ""
+                if parent_rel.len > 0 {
+                    victim_rel = parent_rel + "/" + victim_name
+                }
+                whiteouts.push(victim_rel + "")
+                if apply_whiteouts {
+                    victim_full := core.path_join2(dest_dir, &victim_rel)
+                    _ := core.try_remove_all(&victim_full)
+                } else {
+                    marker := core.path_join2(dest_dir, &rel)
+                    pdir := filepath.dir(&marker)
+                    os.mkdir_all(pdir) >>>
+                    _ := core.try_write_str(&marker, &"")
+                }
+            }
+            count += 1
+            ->
+        }
+
+        full := core.path_join2(dest_dir, &rel)
+        tf := f.typeflag
+        if tf == tar.TYPE_DIR {
+            os.mkdir_all(full) >>>
+            safe_chmod(&full, f.mode)
+            core.linux_lchown_if_root(&full, f.uid, f.gid)
+        } else if tf == tar.TYPE_SYMLINK {
+            pdir := filepath.dir(&full)
+            os.mkdir_all(pdir) >>>
+            _ := core.try_remove_all(&full)
+            if const @target_os == "windows" {
+                _ := core.try_write_str(&full, &f.linkname)
+            } else {
+                _ := core.try_symlink(f.linkname + "", full)
+            }
+            core.linux_lchown_if_root(&full, f.uid, f.gid)
+        } else if tf == tar.TYPE_LINK {
+            pdir := filepath.dir(&full)
+            os.mkdir_all(pdir) >>>
+            _ := core.try_remove_all(&full)
+            link_rel := try_sanitize_tar_path(&f.linkname)
+            if link_rel.len > 0 {
+                link_src := core.path_join2(dest_dir, &link_rel)
+                if !core.try_hardlink(strings.clone(&link_src), strings.clone(&full)) {
+                    body := core.try_read_str(&link_src)
+                    _ := core.try_write_str(&full, &body)
+                }
+            }
+        } else if tf == tar.TYPE_REG || tf == 0 {
+            pdir := filepath.dir(&full)
+            os.mkdir_all(pdir) >>>
+            // Replace existing symlink/file cleanly before writing
+            _ := core.try_remove(&full)
+            _ := os.write(full, f.body + "") >>>
+            safe_chmod(&full, f.mode)
+            core.linux_lchown_if_root(&full, f.uid, f.gid)
+        }
+        count += 1
+    }
+    << count
+}
+
+pub fn layer_diff_dir(root &string, chain_id &string) string {
+    hx := core.strip_sha256_prefix(chain_id)
+    sub := "layers/" + hx + "/diff"
+    << core.path_join2(root, &sub)
+}
+
+pub fn ensure_layer_extracted(root &string, blob_digest &string, chain_id &string) string {
+    ddir := layer_diff_dir(root, chain_id)
+    done_marker := ddir + "/../.extracted"
+    if os.is_dir(strings.clone(&ddir)) {
+        _ := core.try_read_str(&done_marker)
+        st := core.try_stat_ex(&done_marker)
+        if !st.is_dir && st.size >= 0 {
+            if core.try_read_str(&done_marker).len >= 0 {
+                << strings.clone(&ddir)
+            }
+        }
+    }
+    raw := store_get_blob(root, blob_digest) >>>
+    $whs := []string{}
+    _ := core.try_remove_all(&ddir)
+    os.mkdir_all(strings.clone(&ddir)) >>>
+    _ := unpack_oci_layer_tar(&raw, &ddir, false, $&whs) >>>
+    wh_txt := strings.join(whs, "\n")
+    _ := core.try_write_str(&done_marker, &wh_txt)
+    << ddir
+}
+
+pub fn compute_chain_id(parent_chain &string, diff_id &string) string {
+    if parent_chain.len == 0 {
+        << diff_id + ""
+    }
+    combined := *parent_chain + " " + *diff_id
+    << "sha256:" + sha256.sum256(combined)
+}
+
+pub fn materialize_rootfs(root &string, img &core.LocalImage, target_dir &string) int {
+    os.mkdir_all(target_dir + "") >>>
+    for i in 0:img.layers.len {
+        raw := store_get_blob(root, &img.layers[i]) >>>
+        $whs := []string{}
+        _ := unpack_oci_layer_tar(&raw, target_dir, true, $&whs) >>>
+    }
+    << 0
+}
+
+fn pack_dir_walk(base &string, rel &string, w $&tar.Writer) int {
+    $full := base + ""
+    if rel.len > 0 { full = core.path_join2(base, rel) }
+    ents := core.try_entries(&full)
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        if nm == "." || nm == ".." { -> }
+        $child_rel := nm + ""
+        if rel.len > 0 { child_rel = *rel + "/" + nm }
+        child_full := core.path_join2(base, &child_rel)
+        lst := os.lstat(strings.clone(&child_full)) >>> (e) {
+            _ := e.msg()
+            ->
+        }
+        $is_symlink := false
+        if const @target_os != "windows" {
+            if (lst.mode & 0xf000) == 0xa000 { is_symlink = true }
+        }
+        if is_symlink {
+            tgt := core.try_readlink(&child_full)
+            $h := tar.new_header()
+            h.name = child_rel + ""
+            h.typeflag = tar.TYPE_SYMLINK
+            h.linkname = tgt
+            h.mode = 511
+            h.size = 0
+            empty := ""
+            _ := w.write_header(&h, &empty) >>>
+        } else if lst.is_dir {
+            $h := tar.new_header()
+            h.name = child_rel + "/"
+            h.typeflag = tar.TYPE_DIR
+            $m := lst.mode & 0xfff
+            if m == 0 { m = 493 } // 0755
+            h.mode = m
+            h.size = 0
+            empty := ""
+            _ := w.write_header(&h, &empty) >>>
+            _ := pack_dir_walk(base, &child_rel, w) >>>
+        } else {
+            body := os.read(child_full) >>> (e) {
+                _ := e.msg()
+                ->
+            }
+            $h := tar.new_header()
+            h.name = child_rel + ""
+            h.typeflag = tar.TYPE_REG
+            $m := lst.mode & 0xfff
+            if m == 0 { m = 420 } // 0644
+            h.mode = m
+            h.size = body.len
+            _ := w.write_header(&h, &body) >>>
+        }
+    }
+    << 0
+}
+
+pub fn pack_dir_to_layer_targz(dir_path &string) LayerPackResult {
+    $w := tar.new_writer()
+    empty_rel := ""
+    _ := pack_dir_walk(dir_path, &empty_rel, $&w) >>>
+    _ := w.close() >>>
+    tar_bytes := w.bytes()
+    diff_hex := sha256.sum256(tar_bytes + "")
+    gz_bytes := gzip.compress(&tar_bytes) >>>
+    gz_hex := sha256.sum256(gz_bytes + "")
+    << LayerPackResult{
+        uncompressed_digest: "sha256:" + diff_hex,
+        compressed_digest: "sha256:" + gz_hex,
+        compressed_size: gz_bytes.len,
+        compressed_bytes: gz_bytes
+    }
+}
+
+pub fn try_sanitize_tar_path(p &string) string {
+    << sanitize_tar_path(p) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn try_ensure_layer_extracted(root &string, digest &string, chain_id &string) string {
+    << ensure_layer_extracted(root, digest, chain_id) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}

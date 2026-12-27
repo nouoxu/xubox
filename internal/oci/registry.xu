@@ -1,0 +1,506 @@
+@internal/oci
+
+#encoding/json
+#errors
+#internal/core
+#net/http
+#net/url
+#strconv
+#strings
+#time
+
+pub struct ImageRef {
+    pub raw string
+    pub scheme string
+    pub host string
+    pub repo string
+    pub tag string
+    pub normalized string
+}
+
+pub struct BlobPullResult {
+    pub index int
+    pub digest string
+    pub size int
+    pub err string
+}
+
+pub fn parse_image_ref(raw_in &string) ImageRef {
+    $raw := strings.trim_space(raw_in)
+    if raw.len == 0 { >> errors.new("empty image reference") }
+    $scheme := "https"
+    if strings.has_prefix(&raw, "http://") {
+        scheme = "http"
+        raw = raw[7:raw.len]
+    } else if strings.has_prefix(&raw, "https://") {
+        raw = raw[8:raw.len]
+    }
+    // Split tag (after last slash)
+    $name_part := raw + ""
+    $tag := "latest"
+    $at_idx := strings.index_of(&raw, "@sha256:")
+    if at_idx >= 0 {
+        name_part = raw[0:at_idx]
+        tag = raw[(at_idx + 1):raw.len]
+    } else {
+        ls := strings.last_index_byte(&raw, 47)
+        lc := strings.last_index_byte(&raw, 58)
+        if lc > ls {
+            name_part = raw[0:lc]
+            tag = raw[(lc + 1):raw.len]
+        }
+    }
+    $host := core.XUBOX_DEFAULT_REGISTRY
+    $repo := name_part + ""
+    sl := strings.index_byte(&name_part, 47)
+    if sl < 0 {
+        repo = "library/" + name_part
+    } else {
+        first := name_part[0:sl]
+        if strings.contains(&first, ".") || strings.contains(&first, ":") || first == "localhost" {
+            host = first
+            repo = name_part[(sl + 1):name_part.len]
+            if host == "docker.io" || host == "index.docker.io" {
+                host = core.XUBOX_DEFAULT_REGISTRY
+                if !strings.contains(&repo, "/") {
+                    repo = "library/" + repo
+                }
+            }
+            if strings.has_prefix(&host, "127.0.0.1") || strings.has_prefix(&host, "localhost") {
+                if !strings.has_prefix(raw_in, "https://") {
+                    scheme = "http"
+                }
+            }
+        }
+    }
+    $norm := repo + ":" + tag
+    if host != core.XUBOX_DEFAULT_REGISTRY {
+        norm = host + "/" + repo + ":" + tag
+    } else if strings.has_prefix(&repo, "library/") {
+        norm = repo[8:repo.len] + ":" + tag
+    }
+    << ImageRef{
+        raw: *raw_in + "",
+        scheme: scheme,
+        host: host,
+        repo: repo,
+        tag: tag,
+        normalized: norm
+    }
+}
+
+fn parse_auth_param(hdr &string, key string) string {
+    pat := key + "=\""
+    idx := strings.index_of(hdr, strings.clone(&pat))
+    if idx < 0 { << "" }
+    start := idx + pat.len
+    rest := (*hdr)[start:hdr.len]
+    end := strings.index_byte(&rest, 34)
+    if end < 0 { << "" }
+    << rest[0:end]
+}
+
+fn url_host_of(raw_url &string) string {
+    u := url.parse(strings.clone(raw_url)) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+    << strings.to_lower(&u.host)
+}
+
+fn resolve_redirect_url(base_url &string, loc &string) string {
+    if strings.has_prefix(loc, "http://") || strings.has_prefix(loc, "https://") {
+        << loc + ""
+    }
+    u := url.parse(strings.clone(base_url)) >>> (e) {
+        _ := e.msg()
+        << loc + ""
+    }
+    if strings.has_prefix(loc, "/") {
+        << u.scheme + "://" + u.host + *loc
+    }
+    << u.scheme + "://" + u.host + "/" + *loc
+}
+
+fn new_registry_http_client(proxy &string) http.Client {
+    $c := http.new_client()
+    c.set_timeout(240 * 1000000000)
+    c.set_dial_timeout(15 * 1000000000)
+    c.set_disable_compression(true)
+    if proxy.len > 0 {
+        c.set_proxy(proxy + "")
+    }
+    << c
+}
+
+// Perform HTTP request following 301/302/303/307/308 redirects, strictly
+// stripping Authorization when redirected to a different host (required for
+// Docker Hub -> Cloudflare R2 / S3 signed blob URLs).
+fn reg_http_do(method string, initial_url string, base_headers string, auth_header string, body &string, proxy &string) http.Response {
+    $c := new_registry_http_client(proxy)
+    $cur_url := initial_url + ""
+    $cur_auth := auth_header + ""
+    $cur_host := url_host_of(&cur_url)
+    for _ in 0:8 {
+        $hdrs := base_headers + ""
+        if cur_auth.len > 0 {
+            hdrs = hdrs + "Authorization: " + cur_auth + "\r\n"
+        }
+        $resp := c.do_extra(method + "", cur_url + "", hdrs, body) >>>
+        sc := resp.status_code()
+        if sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308 {
+            loc := resp.header("Location")
+            if loc.len == 0 { << resp }
+            next_url := resolve_redirect_url(&cur_url, &loc)
+            next_host := url_host_of(&next_url)
+            if next_host != cur_host {
+                // Critical: never leak Bearer token to CDN/S3 presigned URLs
+                cur_auth = ""
+            }
+            cur_url = next_url
+            cur_host = next_host
+            ->
+        }
+        << resp
+    }
+    >> errors.new("too many redirects fetching " + initial_url)
+}
+
+fn fetch_bearer_token(www_auth &string, default_scope &string, proxy &string) string {
+    realm := parse_auth_param(www_auth, "realm")
+    if realm.len == 0 { << "" }
+    service := parse_auth_param(www_auth, "service")
+    $scope := parse_auth_param(www_auth, "scope")
+    if scope.len == 0 && default_scope.len > 0 {
+        scope = *default_scope + ""
+    }
+    $tok_url := realm + ""
+    $sep := "?"
+    if strings.contains(&tok_url, "?") { sep = "&" }
+    if service.len > 0 {
+        tok_url = tok_url + sep + "service=" + service
+        sep = "&"
+    }
+    if scope.len > 0 {
+        tok_url = tok_url + sep + "scope=" + scope
+    }
+    empty := ""
+    resp := reg_http_do("GET", tok_url, "Accept: application/json\r\n", "", &empty, proxy) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("auth token request failed: HTTP " + strconv.itoa(resp.status_code()))
+    }
+    body := resp.body()
+    d := json.parse(&body)
+    if !d.ok() { >> errors.new("invalid auth token JSON") }
+    rt := d.root()
+    tn := d.get(rt, "token")
+    if tn >= 0 && d.is_string(tn) { << d.as_string(tn) }
+    an := d.get(rt, "access_token")
+    if an >= 0 && d.is_string(an) { << d.as_string(an) }
+    >> errors.new("auth response missing token field")
+}
+
+fn reg_get_authed(url_s string, accept string, default_scope string, token $&string, proxy &string) http.Response {
+    empty := ""
+    $auth := ""
+    if token.len > 0 { auth = "Bearer " + *token }
+    $hdr := "Accept: " + accept + "\r\n"
+    resp := reg_http_do("GET", url_s + "", strings.clone(&hdr), auth, &empty, proxy) >>>
+    if resp.status_code() == 401 {
+        wa := resp.header("WWW-Authenticate")
+        if strings.contains(&strings.to_lower(&wa), "bearer") {
+            *token = fetch_bearer_token(&wa, &default_scope, proxy) >>>
+            resp2 := reg_http_do("GET", url_s + "", hdr, "Bearer " + *token, &empty, proxy) >>>
+            << resp2
+        }
+    }
+    << resp
+}
+
+fn pull_blob_worker(
+    idx int,
+    root string,
+    base_url string,
+    repo string,
+    digest string,
+    token string,
+    proxy string,
+    out chan BlobPullResult
+) {
+    if store_has_blob(&root, &digest) {
+        sz := store_get_blob_size(&root, &digest)
+        out <- BlobPullResult{index: idx, digest: digest + "", size: sz, err: ""}
+        <<
+    }
+    $tok := token + ""
+    burl := base_url + "/v2/" + repo + "/blobs/" + digest
+    scope := "repository:" + repo + ":pull"
+    resp := reg_get_authed(burl, "application/octet-stream", scope, $&tok, &proxy) >>> (e) {
+        out <- BlobPullResult{index: idx, digest: digest + "", size: 0, err: e.msg()}
+        <<
+    }
+    if resp.status_code() != 200 {
+        out <- BlobPullResult{index: idx, digest: digest + "", size: 0, err: "blob HTTP " + strconv.itoa(resp.status_code())}
+        <<
+    }
+    body := resp.body()
+    saved := store_put_blob(&root, &body, &digest) >>> (e) {
+        out <- BlobPullResult{index: idx, digest: digest + "", size: 0, err: e.msg()}
+        <<
+    }
+    out <- BlobPullResult{index: idx, digest: saved, size: body.len, err: ""}
+}
+
+fn registry_pull_from_base(root &string, iref &ImageRef, base_url &string, target_arch &string, proxy &string) core.LocalImage {
+    accept_mf := "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+    scope := "repository:" + iref.repo + ":pull"
+    $token := ""
+    mf_url := *base_url + "/v2/" + iref.repo + "/manifests/" + iref.tag
+    resp := reg_get_authed(mf_url, accept_mf, scope + "", $&token, proxy) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("registry pull manifest failed (" + iref.normalized + " via " + *base_url + "): HTTP " + strconv.itoa(resp.status_code()))
+    }
+    $mf_body := resp.body()
+    $doc := json.parse(&mf_body)
+    if !doc.ok() { >> errors.new("invalid manifest JSON") }
+    $rt := doc.root()
+
+    // Check if manifest list / OCI index -> resolve platform-matching manifest
+    ms_n := doc.get(rt, "manifests")
+    if ms_n >= 0 && doc.is_list(ms_n) {
+        $chosen := ""
+        $fallback := ""
+        for i in 0:doc.count(ms_n) {
+            it := doc.at(ms_n, i)
+            dg_n := doc.get(it, "digest")
+            if dg_n < 0 || !doc.is_string(dg_n) { -> }
+            dg := doc.as_string(dg_n)
+            pl_n := doc.get(it, "platform")
+            if pl_n >= 0 && doc.is_dict(pl_n) {
+                os_n := doc.get(pl_n, "os")
+                ar_n := doc.get(pl_n, "architecture")
+                $os_s := ""
+                $ar_s := ""
+                if os_n >= 0 && doc.is_string(os_n) { os_s = doc.as_string(os_n) }
+                if ar_n >= 0 && doc.is_string(ar_n) { ar_s = doc.as_string(ar_n) }
+                if os_s == "linux" && ar_s == *target_arch {
+                    chosen = dg
+                    <-
+                }
+                if fallback.len == 0 && os_s == "linux" && ar_s != "unknown" {
+                    fallback = dg
+                }
+            }
+        }
+        if chosen.len == 0 { chosen = fallback }
+        if chosen.len == 0 {
+            >> errors.new("no matching linux/" + *target_arch + " manifest in index for " + iref.normalized)
+        }
+        mf_url2 := *base_url + "/v2/" + iref.repo + "/manifests/" + chosen
+        accept_single := "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+        resp2 := reg_get_authed(mf_url2, accept_single, scope + "", $&token, proxy) >>>
+        if resp2.status_code() != 200 {
+            >> errors.new("registry pull platform manifest failed: HTTP " + strconv.itoa(resp2.status_code()))
+        }
+        mf_body = resp2.body()
+        doc = json.parse(&mf_body)
+        if !doc.ok() { >> errors.new("invalid platform manifest JSON") }
+        rt = doc.root()
+    }
+
+    empty_exp := ""
+    mf_digest := store_put_blob(root, &mf_body, &empty_exp) >>>
+
+    cfg_n := doc.get(rt, "config")
+    if cfg_n < 0 || !doc.is_dict(cfg_n) { >> errors.new("manifest missing config object") }
+    cfg_digest := doc.as_string(doc.get(cfg_n, "digest"))
+    layers_n := doc.get(rt, "layers")
+    if layers_n < 0 || !doc.is_list(layers_n) { >> errors.new("manifest missing layers list") }
+
+    $layer_digests := []string{}
+    for i in 0:doc.count(layers_n) {
+        it := doc.at(layers_n, i)
+        dn := doc.get(it, "digest")
+        if dn >= 0 && doc.is_string(dn) {
+            layer_digests.push(doc.as_string(dn))
+        }
+    }
+
+    // Pull config blob
+    if !store_has_blob(root, &cfg_digest) {
+        cburl := *base_url + "/v2/" + iref.repo + "/blobs/" + cfg_digest
+        cr := reg_get_authed(cburl, "application/octet-stream", scope + "", $&token, proxy) >>>
+        if cr.status_code() != 200 {
+            >> errors.new("config blob pull failed: HTTP " + strconv.itoa(cr.status_code()))
+        }
+        cbody := cr.body()
+        _ := store_put_blob(root, &cbody, &cfg_digest) >>>
+    }
+    cfg_raw := store_get_blob(root, &cfg_digest) >>>
+    img_cfg := parse_image_config_json(&cfg_raw)
+
+    // Download all layer blobs concurrently using M:N xu.scope coroutines
+    n_layers := layer_digests.len
+    $total_size := cfg_raw.len
+    if n_layers > 0 {
+        out := chan BlobPullResult{cap: n_layers}
+        xu.scope {
+            for i in 0:n_layers {
+                xu pull_blob_worker(
+                    i,
+                    root + "",
+                    *base_url + "",
+                    iref.repo + "",
+                    layer_digests[i] + "",
+                    token + "",
+                    proxy + "",
+                    out
+                )
+            }
+        }
+        for _ in 0:n_layers {
+            res := <- out
+            if res.err.len > 0 {
+                >> errors.new("layer pull failed (" + core.short_id(&res.digest) + "): " + res.err)
+            }
+            total_size += res.size
+        }
+    }
+
+    // Compute OCI chain IDs for layered OverlayFS & cache
+    $chain_ids := []string{}
+    $prev_chain := ""
+    for i in 0:n_layers {
+        $did := layer_digests[i] + ""
+        if i < img_cfg.diff_ids.len && img_cfg.diff_ids[i].len > 0 {
+            did = img_cfg.diff_ids[i] + ""
+        }
+        cid := compute_chain_id(&prev_chain, &did)
+        chain_ids.push(strings.clone(&cid))
+        prev_chain = cid
+    }
+
+    $im := core.empty_local_image()
+    im.id = core.short_id(&cfg_digest)
+    im.repo_tag = iref.normalized + ""
+    im.digest = mf_digest
+    im.config_digest = cfg_digest
+    im.os_name = img_cfg.os_name + ""
+    im.arch = img_cfg.arch + ""
+    im.size = total_size
+    im.layers = layer_digests
+    im.chain_ids = chain_ids
+    im.created = time.now_time().format_rfc3339()
+    im.config = img_cfg
+    _ := upsert_local_image(root, &im) >>>
+        << im
+}
+
+fn try_registry_pull_from_base(root &string, iref &ImageRef, base_url &string, target_arch &string, proxy &string, err_out $&string) core.LocalImage {
+    << registry_pull_from_base(root, iref, base_url, target_arch, proxy) >>> (e) {
+        *err_out = e.msg()
+        << core.empty_local_image()
+    }
+}
+
+pub fn registry_pull(root &string, ref_raw &string, want_arch &string, proxy &string) core.LocalImage {
+    core.ensure_store_dirs(root) >>>
+    iref := parse_image_ref(ref_raw) >>>
+    $target_arch := want_arch + ""
+    if target_arch.len == 0 { target_arch = core.default_container_arch() }
+    if target_arch == "x86_64" { target_arch = "amd64" }
+    if target_arch == "aarch64" { target_arch = "arm64" }
+
+    cfg := core.load_engine_config(*root + "")
+    $eff_proxy := *proxy + ""
+    if eff_proxy.len == 0 {
+        eff_proxy = cfg.proxy + ""
+    }
+
+    $bases := []string{}
+    if iref.host == core.XUBOX_DEFAULT_REGISTRY && iref.scheme == "https" {
+        for i in 0:cfg.registry_mirrors.len {
+            m := core.normalize_mirror_url(&cfg.registry_mirrors[i], false)
+            if m.len > 0 {
+                bases.push(m)
+            }
+        }
+        bases.push("https://" + core.XUBOX_DEFAULT_REGISTRY)
+    } else {
+        bases.push(iref.scheme + "://" + iref.host)
+    }
+    $last_err := "no registry reachable"
+    for i in 0:bases.len {
+        $one_err := ""
+        im := try_registry_pull_from_base(root, &iref, &bases[i], &target_arch, &eff_proxy, $&one_err)
+        if one_err.len == 0 && im.digest.len > 0 {
+            << im
+        }
+        if one_err.len > 0 {
+            last_err = one_err
+        }
+    }
+    >> errors.new(last_err)
+}
+
+fn try_reg_head(url_s &string, proxy &string) http.Response {
+    empty := ""
+    << reg_http_do("HEAD", url_s + "", "", "", &empty, proxy) >>> (e) {
+        _ := e.msg()
+        << http.new_response()
+    }
+}
+
+fn reg_upload_blob(base_url &string, repo &string, digest &string, data &string, proxy &string) int {
+    // Check if already exists via HEAD
+    empty := ""
+    head_url := *base_url + "/v2/" + *repo + "/blobs/" + *digest
+    hr := try_reg_head(&head_url, proxy)
+    if hr.status_code() == 200 { << 0 }
+
+    pr := reg_http_do("POST", *base_url + "/v2/" + *repo + "/blobs/uploads/", "", "", &empty, proxy) >>>
+    sc := pr.status_code()
+    if sc != 202 && sc != 201 {
+        >> errors.new("registry upload init failed: HTTP " + strconv.itoa(sc))
+    }
+    loc := pr.header("Location")
+    if loc.len == 0 { >> errors.new("registry upload response missing Location") }
+    $put_url := resolve_redirect_url(base_url, &loc)
+    if strings.contains(&put_url, "?") {
+        put_url = put_url + "&digest=" + *digest
+    } else {
+        put_url = put_url + "?digest=" + *digest
+    }
+    hdrs := "Content-Type: application/octet-stream\r\n"
+    ur := reg_http_do("PUT", put_url, hdrs, "", data, proxy) >>>
+    if ur.status_code() != 201 && ur.status_code() != 200 && ur.status_code() != 202 {
+        >> errors.new("registry blob upload failed: HTTP " + strconv.itoa(ur.status_code()))
+    }
+    << 0
+}
+
+pub fn registry_push(root &string, ref_raw &string, proxy &string) string {
+    im := find_local_image(root, ref_raw) >>>
+    iref := parse_image_ref(ref_raw) >>>
+    base_url := iref.scheme + "://" + iref.host
+    cfg_raw := store_get_blob(root, &im.config_digest) >>>
+    _ := reg_upload_blob(&base_url, &iref.repo, &im.config_digest, &cfg_raw, proxy) >>>
+    for i in 0:im.layers.len {
+        l_raw := store_get_blob(root, &im.layers[i]) >>>
+        _ := reg_upload_blob(&base_url, &iref.repo, &im.layers[i], &l_raw, proxy) >>>
+    }
+    mf_raw := store_get_blob(root, &im.digest) >>>
+    hdrs := "Content-Type: application/vnd.oci.image.manifest.v1+json\r\n"
+    mr := reg_http_do("PUT", base_url + "/v2/" + iref.repo + "/manifests/" + iref.tag, hdrs, "", &mf_raw, proxy) >>>
+    if mr.status_code() != 201 && mr.status_code() != 200 {
+        >> errors.new("registry push manifest failed: HTTP " + strconv.itoa(mr.status_code()))
+    }
+    << im.digest
+}
+
+pub fn try_reg_pull(root &string, iref &string, arch &string, proxy &string) core.LocalImage {
+    << registry_pull(root, iref, arch, proxy) >>> (e) {
+        _ := e.msg()
+        << core.empty_local_image()
+    }
+}

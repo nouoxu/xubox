@@ -1,0 +1,509 @@
+@internal/desktop
+
+span #bytes/span
+#internal/core
+#math
+#os
+#strings
+#ui/draw
+#ui/font
+#ui/widgets
+
+const XDF1_MAGIC = 826688600
+const XDF1_HEADER = 32
+
+pub struct HeadlessCjkRenderer {
+    pub stack font.FontStack
+    pub atlas font.GlyphAtlas
+    pub builtin_stack font.FontStack
+    pub has_cjk bool
+}
+
+fn try_load_ttf_from_path(stack $&font.FontStack, path &string) bool {
+    raw := os.read(path + "") >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    if raw.len < 1024 { << false }
+    raw_u8 := span.from_string(&raw).to_bytes()
+    _ := draw.add_ttf_face(stack, &raw_u8, 0, 10) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn try_ensure_builtin(stack $&font.FontStack) {
+    _ := stack.ensure_builtin_fallback(1) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn try_new_cjk_atlas() font.GlyphAtlas {
+    << font.new_glyph_atlas(1024, 1024, 4096, 4096) >>> (e) {
+        _ := e.msg()
+        << font.default_glyph_atlas()
+    }
+}
+
+pub fn new_headless_cjk_renderer() HeadlessCjkRenderer {
+    $stack := font.new_font_stack()
+    $bstack := font.new_font_stack()
+    try_ensure_builtin($&bstack)
+    $loaded := false
+
+    env_f := strings.trim_space(&os.getenv("XUBOX_UI_FONT"))
+    if env_f.len > 0 {
+        if try_load_ttf_from_path($&stack, &env_f) { loaded = true }
+    }
+    if !loaded {
+        $cands := []string{}
+        if const @target_os == "macos" {
+            cands = [
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+            ]
+        } else if const @target_os == "windows" {
+            cands = [
+                "C:\\Windows\\Fonts\\msyh.ttc",
+                "C:\\Windows\\Fonts\\simhei.ttf",
+                "C:\\Windows\\Fonts\\simsun.ttc"
+            ]
+        } else {
+            cands = [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"
+            ]
+        }
+        for i in 0:cands.len {
+            if try_load_ttf_from_path($&stack, &cands[i]) {
+                loaded = true
+                <-
+            }
+        }
+    }
+
+    try_ensure_builtin($&stack)
+    atlas := try_new_cjk_atlas()
+    << HeadlessCjkRenderer{
+        stack: stack,
+        atlas: atlas,
+        builtin_stack: bstack,
+        has_cjk: loaded
+    }
+}
+
+fn rd_u32(data &string, off int) int {
+    $v := 0
+    for i in 0:4 {
+        v = v | ((data[off + i] & 255) << (i * 8))
+    }
+    << v
+}
+
+fn rd_u64(data &string, off int) int {
+    << rd_u32(data, off) | (rd_u32(data, off + 4) << 32)
+}
+
+fn rd_f64(data &string, off int) f64 {
+    bits := rd_u64(data, off)
+    if ((bits >> 52) & 2047) == 2047 { << 0.0 }
+    if (bits & 9223372036854775807) == 0 { << 0.0 }
+    << math.float64_from_bits(bits)
+}
+
+fn wr_u32_bb(bb $&strings.ByteBuilder, val int) {
+    for i in 0:4 {
+        bb.write_byte((val >> (i * 8)) & 255)
+    }
+}
+
+fn decode_utf8_cp(s &string, pos int) []int {
+    b0 := s[pos] & 255
+    if b0 < 128 { << [b0, 1] }
+    if b0 >= 192 && b0 < 224 && pos + 1 < s.len {
+        b1 := s[pos + 1] & 255
+        << [((b0 & 31) << 6) | (b1 & 63), 2]
+    }
+    if b0 >= 224 && b0 < 240 && pos + 2 < s.len {
+        b1 := s[pos + 1] & 255
+        b2 := s[pos + 2] & 255
+        << [((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63), 3]
+    }
+    if b0 >= 240 && pos + 3 < s.len {
+        b1 := s[pos + 1] & 255
+        b2 := s[pos + 2] & 255
+        b3 := s[pos + 3] & 255
+        << [((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63), 4]
+    }
+    << [63, 1]
+}
+
+struct ResolveGlyphRes {
+    ok bool
+    g font.ResolvedGlyph
+}
+
+fn try_resolve_glyph(stack &font.FontStack, cp int) ResolveGlyphRes {
+    g := stack.resolve(cp) >>> (e) {
+        _ := e.msg()
+        << ResolveGlyphRes{ok: false, g: font.ResolvedGlyph{face_index: 0, font_id: 0, glyph_id: 0}}
+    }
+    << ResolveGlyphRes{ok: true, g: g}
+}
+
+fn try_advance_px(stack &font.FontStack, g font.ResolvedGlyph, px_size f64) f64 {
+    << stack.advance_px(g, px_size) >>> (e) {
+        _ := e.msg()
+        << px_size * 0.5
+    }
+}
+
+struct AtlasEntryRes {
+    ok bool
+    entry font.AtlasEntry
+}
+
+fn try_rasterize_entry(atlas $&font.GlyphAtlas, stack &font.FontStack, g font.ResolvedGlyph, px_size f64) AtlasEntryRes {
+    e0 := atlas.get_or_rasterize(stack, g, px_size) >>> (e) {
+        _ := e.msg()
+        << AtlasEntryRes{ok: false, entry: font.AtlasEntry{font_id: 0, glyph_id: 0, px_size_q: 0, x: 0, y: 0, w: 0, h: 0, offset_x: 0, offset_y: 0, advance_x: 0.0, u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0, has_ink: false}}
+    }
+    << AtlasEntryRes{ok: true, entry: e0}
+}
+
+fn measure_stack_width(stack &font.FontStack, txt &string, px_size f64) f64 {
+    $total := 0.0
+    $pos := 0
+    while pos < txt.len {
+        dec := decode_utf8_cp(txt, pos)
+        cp := dec[0]
+        pos += dec[1]
+        rr := try_resolve_glyph(stack, cp)
+        if !rr.ok {
+            total += px_size * 0.5
+            ->
+        }
+        total += try_advance_px(stack, rr.g, px_size)
+    }
+    << total
+}
+
+struct CjkDrawState {
+    tx f64
+    ty f64
+    sx f64
+    sy f64
+    alpha f64
+    cx0 f64
+    cy0 f64
+    cx1 f64
+    cy1 f64
+    saw_path bool
+}
+
+fn clone_cjk_state(st &CjkDrawState) CjkDrawState {
+    << CjkDrawState{
+        tx: st.tx, ty: st.ty, sx: st.sx, sy: st.sy,
+        alpha: st.alpha,
+        cx0: st.cx0, cy0: st.cy0, cx1: st.cx1, cy1: st.cy1,
+        saw_path: st.saw_path
+    }
+}
+
+fn clamp_f64(v f64, lo f64, hi f64) f64 {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn blend_rb_pixel(rb $&draw.RasterBuffer, px int, py int, rgba int, cov f64) {
+    if px < 0 || py < 0 || px >= rb.width || py >= rb.height || cov <= 0.001 { << }
+    sa := (f64(rgba & 255) / 255.0) * cov
+    if sa <= 0.001 { << }
+    off := (py * rb.width + px) * 4
+    sr := f64((rgba >> 24) & 255)
+    sg := f64((rgba >> 16) & 255)
+    sb := f64((rgba >> 8) & 255)
+    inv_a := 1.0 - sa
+    dr := f64(int(rb.pixels[off])) * inv_a + sr * sa
+    dg := f64(int(rb.pixels[off + 1])) * inv_a + sg * sa
+    db := f64(int(rb.pixels[off + 2])) * inv_a + sb * sa
+    da := f64(int(rb.pixels[off + 3])) + (255.0 - f64(int(rb.pixels[off + 3]))) * sa
+    rb.pixels[off] = u8(int(clamp_f64(math.round(dr), 0.0, 255.0)))
+    rb.pixels[off + 1] = u8(int(clamp_f64(math.round(dg), 0.0, 255.0)))
+    rb.pixels[off + 2] = u8(int(clamp_f64(math.round(db), 0.0, 255.0)))
+    rb.pixels[off + 3] = u8(int(clamp_f64(math.round(da), 0.0, 255.0)))
+}
+
+fn raster_cjk_text_record(
+    rb $&draw.RasterBuffer,
+    r $&HeadlessCjkRenderer,
+    st &CjkDrawState,
+    x f64,
+    y f64,
+    sz f64,
+    rgba int,
+    txt &string
+) {
+    if txt.len == 0 || st.alpha <= 0.001 || (rgba & 255) == 0 { << }
+    $dev_x := x * st.sx + st.tx
+    dev_y := y * st.sy + st.ty
+    sc := math.max(0.25, math.abs(st.sx))
+    px_size := math.max(4.0, sz * sc)
+
+    if !st.saw_path && dev_x > st.cx0 + 4.0 {
+        w_cjk := measure_stack_width(&r.stack, txt, px_size)
+        w_bi := measure_stack_width(&r.builtin_stack, txt, px_size)
+        if w_cjk > w_bi + 0.5 {
+            dev_x = math.max(st.cx0 + 2.0, dev_x - 0.5 * (w_cjk - w_bi))
+        }
+    }
+
+    lm := r.stack.line_metrics(px_size) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    base_y := dev_y + lm.ascent
+    $pen_x := dev_x
+    $pos := 0
+    while pos < txt.len {
+        dec := decode_utf8_cp(txt, pos)
+        cp := dec[0]
+        pos += dec[1]
+        rr := try_resolve_glyph(&r.stack, cp)
+        if !rr.ok {
+            pen_x += px_size * 0.5
+            ->
+        }
+        adv := try_advance_px(&r.stack, rr.g, px_size)
+        er := try_rasterize_entry($&r.atlas, &r.stack, rr.g, px_size)
+        entry := er.entry
+        if er.ok && entry.has_ink && entry.w > 0 && entry.h > 0 {
+            gx := int(math.round(pen_x)) + entry.offset_x
+            gy := int(math.round(base_y)) + entry.offset_y
+            for row in 0:entry.h {
+                dy := gy + row
+                fdy := f64(dy) + 0.5
+                if dy < 0 || dy >= rb.height || fdy < st.cy0 || fdy > st.cy1 { -> }
+                for col in 0:entry.w {
+                    dx := gx + col
+                    fdx := f64(dx) + 0.5
+                    if dx < 0 || dx >= rb.width || fdx < st.cx0 || fdx > st.cx1 { -> }
+                    cov_u8 := r.atlas.sample_alpha(entry.x + col, entry.y + row)
+                    if cov_u8 > 0 {
+                        blend_rb_pixel(rb, dx, dy, rgba, (f64(cov_u8) / 255.0) * st.alpha)
+                    }
+                }
+            }
+        }
+        pen_x += adv
+    }
+}
+
+pub fn export_screen_png_cjk(s $&widgets.Screen, r $&HeadlessCjkRenderer) string {
+    if !r.has_cjk {
+        << s.export_png() >>>
+    }
+    xdf := s.export_xdf() >>>
+    if xdf.len < XDF1_HEADER || rd_u32(&xdf, 0) != XDF1_MAGIC {
+        << s.export_png() >>>
+    }
+    w := int(math.max(1.0, math.ceil(s.width())))
+    h := int(math.max(1.0, math.ceil(s.height())))
+
+    // Build background XDF1 omitting op==18 text records
+    $bg_body := strings.new_byte_builder(xdf.len)
+    $bg_count := 0
+    $cursor := XDF1_HEADER
+    while cursor + 8 <= xdf.len {
+        op := rd_u32(&xdf, cursor) & 65535
+        rec_size := rd_u32(&xdf, cursor + 4)
+        if rec_size < 8 || cursor + rec_size > xdf.len { <- }
+        if op != 18 {
+            rec := xdf[cursor:(cursor + rec_size)]
+            bg_body.write_str(rec)
+            bg_count += 1
+        }
+        cursor += rec_size
+    }
+    body_s := bg_body.to_string()
+    total_bg := XDF1_HEADER + body_s.len
+    $bg_hdr := strings.new_byte_builder(XDF1_HEADER)
+    hdr0 := xdf[0:8]
+    bg_hdr.write_str(hdr0)
+    wr_u32_bb($&bg_hdr, total_bg)
+    wr_u32_bb($&bg_hdr, bg_count)
+    hdr1 := xdf[16:32]
+    bg_hdr.write_str(hdr1)
+    bg_xdf := bg_hdr.to_string() + body_s
+
+    $rb := draw.rasterize_xdf(&bg_xdf, w, h) >>>
+
+    // Replay transform/clip/alpha state and render all op==18 records with CJK font + atlas
+    $cur := CjkDrawState{
+        tx: 0.0, ty: 0.0, sx: 1.0, sy: 1.0,
+        alpha: 1.0,
+        cx0: 0.0, cy0: 0.0, cx1: f64(w), cy1: f64(h),
+        saw_path: false
+    }
+    $stack := []CjkDrawState{}
+    cursor = XDF1_HEADER
+    while cursor + 8 <= xdf.len {
+        op := rd_u32(&xdf, cursor) & 65535
+        rec_size := rd_u32(&xdf, cursor + 4)
+        if rec_size < 8 || cursor + rec_size > xdf.len { <- }
+        p := cursor + 8
+        plen := rec_size - 8
+        if op == 6 {
+            stack.push(clone_cjk_state(&cur))
+            cur.saw_path = false
+        } else if op == 7 {
+            if stack.len > 0 {
+                pop_idx := stack.len - 1
+                prev := clone_cjk_state(&stack[pop_idx])
+                $trimmed := []CjkDrawState{}
+                for si in 0:pop_idx { trimmed.push(clone_cjk_state(&stack[si])) }
+                stack = trimmed
+                cur = prev
+            }
+        } else if op == 8 {
+            cur.tx = 0.0
+            cur.ty = 0.0
+            cur.sx = 1.0
+            cur.sy = 1.0
+        } else if op == 9 && plen == 16 {
+            dx := rd_f64(&xdf, p)
+            dy := rd_f64(&xdf, p + 8)
+            cur.tx += dx * cur.sx
+            cur.ty += dy * cur.sy
+        } else if op == 11 && plen == 16 {
+            kx := rd_f64(&xdf, p)
+            ky := rd_f64(&xdf, p + 8)
+            cur.sx *= kx
+            cur.sy *= ky
+        } else if op == 12 && plen == 32 {
+            x := rd_f64(&xdf, p)
+            y := rd_f64(&xdf, p + 8)
+            cw := rd_f64(&xdf, p + 16)
+            ch := rd_f64(&xdf, p + 24)
+            qx0 := x * cur.sx + cur.tx
+            qy0 := y * cur.sy + cur.ty
+            qx1 := (x + cw) * cur.sx + cur.tx
+            qy1 := (y + ch) * cur.sy + cur.ty
+            cur.cx0 = math.max(cur.cx0, math.min(qx0, qx1))
+            cur.cy0 = math.max(cur.cy0, math.min(qy0, qy1))
+            cur.cx1 = math.min(cur.cx1, math.max(qx0, qx1))
+            cur.cy1 = math.min(cur.cy1, math.max(qy0, qy1))
+            cur.saw_path = false
+        } else if op == 24 {
+            cur.saw_path = true
+        } else if op == 26 && plen == 40 {
+            x := rd_f64(&xdf, p)
+            y := rd_f64(&xdf, p + 8)
+            cw := rd_f64(&xdf, p + 16)
+            ch := rd_f64(&xdf, p + 24)
+            qx0 := x * cur.sx + cur.tx
+            qy0 := y * cur.sy + cur.ty
+            qx1 := (x + cw) * cur.sx + cur.tx
+            qy1 := (y + ch) * cur.sy + cur.ty
+            cur.cx0 = math.max(cur.cx0, math.min(qx0, qx1))
+            cur.cy0 = math.max(cur.cy0, math.min(qy0, qy1))
+            cur.cx1 = math.min(cur.cx1, math.max(qx0, qx1))
+            cur.cy1 = math.min(cur.cy1, math.max(qy0, qy1))
+            cur.saw_path = false
+        } else if op == 28 && plen == 8 {
+            a := rd_f64(&xdf, p)
+            cur.alpha = clamp_f64(cur.alpha * a, 0.0, 1.0)
+        } else if op == 18 && plen >= 28 {
+            x := rd_f64(&xdf, p)
+            y := rd_f64(&xdf, p + 8)
+            sz := rd_f64(&xdf, p + 16)
+            rgba := rd_u32(&xdf, p + 24)
+            txt := xdf[(p + 28):(cursor + rec_size)]
+            raster_cjk_text_record($&rb, r, &cur, x, y, sz, rgba, &txt)
+        }
+        cursor += rec_size
+    }
+    << rb.to_png() >>>
+}
+
+pub fn populate_demo_desktop_snapshot(m $&DesktopUI, s $&widgets.Screen) {
+    $sn := core.empty_engine_snapshot()
+    sn.running = true
+    sn.running_count = 1
+    $sp1 := core.empty_container_spec()
+    sp1.id = "9f6291f3d1433a0cdf4aac67028b45b6"
+    sp1.name = "xubox-nginx"
+    sp1.image = "nginx:alpine-slim"
+    sp1.network = "bridge"
+    sp1.ip_addr = "172.20.0.2"
+    sp1.cmd = ["nginx", "-g", "daemon off;"]
+    sp1.ports = [core.PortMapping{host_ip: "0.0.0.0", host_port: 18080, container_port: 80, proto: "tcp"}]
+    $st1 := core.empty_container_state(sp1.id + "")
+    st1.status = core.CTR_RUNNING
+    st1.ip_addr = "172.20.0.2"
+    st1.pid = 434
+    sn.containers.push(sp1)
+    sn.states.push(st1)
+
+    $sp2 := core.empty_container_spec()
+    sp2.id = "3bce867552239b0e4c1d2e3f4a5b6c7d"
+    sp2.name = "worker-demo"
+    sp2.image = "alpine:latest"
+    sp2.network = "bridge"
+    sp2.cmd = ["sh", "-c", "echo ready"]
+    $st2 := core.empty_container_state(sp2.id + "")
+    st2.status = core.CTR_STOPPED
+    sn.containers.push(sp2)
+    sn.states.push(st2)
+
+    $im1 := core.empty_local_image()
+    im1.id = "af1238f9278c"
+    im1.repo_tag = "nginx:alpine-slim"
+    im1.os_name = "linux"
+    im1.arch = "arm64"
+    im1.size = 8942300
+    im1.signed = true
+    im1.layers = ["sha256:b90627b8", "sha256:77a94505", "sha256:6ce721e2", "sha256:c1e509c3", "sha256:d880aa91", "sha256:ef62e256", "sha256:3429d57a"]
+    sn.images.push(im1)
+
+    $im2 := core.empty_local_image()
+    im2.id = "8c2290a1b34e"
+    im2.repo_tag = "alpine:latest"
+    im2.os_name = "linux"
+    im2.arch = "arm64"
+    im2.size = 3812000
+    im2.layers = ["sha256:11223344"]
+    sn.images.push(im2)
+
+    sn.networks.push(core.NetworkInfo{name: "bridge", driver: "bridge", bridge: "xubox0", subnet: "172.20.0.0/16", gateway: "172.20.0.1", next_ip: 3, created: ""})
+    sn.networks.push(core.NetworkInfo{name: "appnet", driver: "bridge", bridge: "xubox1", subnet: "172.21.0.0/16", gateway: "172.21.0.1", next_ip: 2, created: ""})
+
+    sn.cluster_role = "leader"
+    sn.cluster_node_count = 2
+    sn.cluster_name = "xubox-cluster"
+    sn.cluster_rows = [
+        core.ClusterRowSummary{kind: "Deployment", namespace: "default", name: "web", image_or_role: "nginx:alpine-slim", ready_text: "3/3", endpoints_text: "hash:7a9f12c4b0e18832"},
+        core.ClusterRowSummary{kind: "Service", namespace: "default", name: "web-svc", image_or_role: "round-robin", ready_text: "3 ep", endpoints_text: "0.0.0.0:18090 -> 172.20.0.3:8080, 172.20.0.4:8080, 172.20.0.5:8080"},
+        core.ClusterRowSummary{kind: "Node", namespace: "-", name: "leader-1", image_or_role: "leader · arm64", ready_text: "Ready", endpoints_text: "http://127.0.0.1:23750"},
+        core.ClusterRowSummary{kind: "Node", namespace: "-", name: "worker-1", image_or_role: "worker · amd64", ready_text: "Ready", endpoints_text: "http://10.0.0.21:23750"}
+    ]
+
+    m.snap = sn
+    m.selected_ctr_id = "9f6291f3d1433a0cdf4aac67028b45b6"
+    m.selected_img_tag = "nginx:alpine-slim"
+    m.last_action_sig = ""
+    m.last_badge_sig = ""
+    _ := sync_snapshot_to_ui(m, s)
+    try_set_text(s, m.lbl_ctr_detail, "xubox-nginx (9f6291f3d143) · running · 172.20.0.2 · 0.0.0.0:18080->80/tcp")
+    sample_cfg := "# config: ~/.xubox/containers/9f6291f3d143/config.xun\nname: xubox-nginx\nimage: nginx:alpine-slim\nnetwork: bridge\nrestart_policy: unless-stopped\nlog_max_bytes: !i 10485760\nports:\n  - host_ip: 0.0.0.0\n    host_port: !i 18080\n    container_port: !i 80\n    proto: tcp"
+    try_set_value(s, m.txt_ctr_output, sample_cfg)
+    try_set_value(s, m.txt_clu_output, "Deployment: default/web  Ready: 3/3\n  - xb-default-web-0  running  ready=true  ip=172.20.0.3  probe=ok\n  - xb-default-web-1  running  ready=true  ip=172.20.0.4  probe=ok\n  - xb-default-web-2  running  ready=true  ip=172.20.0.5  probe=ok\nService: 0.0.0.0:18090 -> round-robin")
+}

@@ -1,0 +1,824 @@
+@internal/core
+
+#encoding/json
+#encoding/xun
+#errors
+#path/filepath
+#strconv
+#strings
+
+// ===== Unit & CLI Spec Parsers =====
+
+pub fn parse_byte_size(raw &string) int {
+    s := strings.to_lower(&strings.trim_space(raw))
+    if s.len == 0 { << 0 }
+    $split_at := s.len
+    for i in 0:s.len {
+        b := s[i] & 255
+        if b < 48 || b > 57 {
+            split_at = i
+            <-
+        }
+    }
+    if split_at == 0 { >> errors.new("invalid byte size: " + *raw) }
+    num := strconv.atoi(&s[0:split_at]) >>>
+    unit := strings.trim_space(&s[split_at:s.len])
+    if unit == "" || unit == "b" { << num }
+    if unit == "k" || unit == "kb" || unit == "kib" { << num * 1024 }
+    if unit == "m" || unit == "mb" || unit == "mib" { << num * 1048576 }
+    if unit == "g" || unit == "gb" || unit == "gib" { << num * 1073741824 }
+    if unit == "t" || unit == "tb" || unit == "tib" { << num * 1099511627776 }
+    >> errors.new("unknown size unit: " + unit)
+}
+
+pub fn parse_cpus_milli(raw &string) int {
+    s := strings.trim_space(raw)
+    if s.len == 0 { << 0 }
+    dot := strings.index_byte(&s, 46)
+    if dot < 0 {
+        v := strconv.atoi(&s) >>>
+        if v < 0 { >> errors.new("invalid cpu limit: " + *raw) }
+        << v * 1000
+    }
+    whole_s := s[0:dot]
+    $frac_s := s[(dot + 1):s.len]
+    $whole := 0
+    if whole_s.len > 0 {
+        whole = strconv.atoi(&whole_s) >>>
+    }
+    if frac_s.len > 3 { frac_s = frac_s[0:3] }
+    while frac_s.len < 3 { frac_s = frac_s + "0" }
+    frac := strconv.atoi(&frac_s) >>>
+    if whole < 0 || frac < 0 { >> errors.new("invalid cpu limit: " + *raw) }
+    << whole * 1000 + frac
+}
+
+pub fn parse_port_spec(raw &string) PortMapping {
+    $s := strings.trim_space(raw)
+    $proto := "tcp"
+    sl := strings.index_byte(&s, 47)
+    if sl >= 0 {
+        proto = strings.to_lower(&s[(sl + 1):s.len])
+        s = s[0:sl]
+    }
+    parts := strings.split(&s, ":")
+    if parts.len == 2 {
+        hp := strconv.atoi(&parts[0]) >>>
+        cp := strconv.atoi(&parts[1]) >>>
+        if hp <= 0 || cp <= 0 || hp > 65535 || cp > 65535 {
+            >> errors.new("invalid port range: " + *raw)
+        }
+        << PortMapping{host_ip: "", host_port: hp, container_port: cp, proto: proto}
+    }
+    if parts.len == 3 {
+        hp := strconv.atoi(&parts[1]) >>>
+        cp := strconv.atoi(&parts[2]) >>>
+        if hp <= 0 || cp <= 0 || hp > 65535 || cp > 65535 {
+            >> errors.new("invalid port range: " + *raw)
+        }
+        << PortMapping{host_ip: parts[0] + "", host_port: hp, container_port: cp, proto: proto}
+    }
+    if parts.len == 1 {
+        cp := strconv.atoi(&parts[0]) >>>
+        if cp <= 0 || cp > 65535 { >> errors.new("invalid port: " + *raw) }
+        << PortMapping{host_ip: "", host_port: cp, container_port: cp, proto: proto}
+    }
+    >> errors.new("invalid port mapping: " + *raw)
+}
+
+pub fn parse_volume_spec(raw &string) VolumeMount {
+    $s := strings.trim_space(raw)
+    $ro := false
+    // Handle Windows drive letter like C:\foo:/bar[:ro]
+    $has_drive := false
+    if s.len >= 3 {
+        c0 := s[0] & 255
+        if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) && (s[1] & 255) == 58 {
+            $c2 := s[2] & 255
+            if c2 == 92 || c2 == 47 { has_drive = true }
+        }
+    }
+    $src := ""
+    $rest := ""
+    if has_drive {
+        after := s[2:s.len]
+        idx := strings.index_byte(&after, 58)
+        if idx < 0 { >> errors.new("invalid volume spec: " + *raw) }
+        src = s[0:(2 + idx)]
+        rest = after[(idx + 1):after.len]
+    } else {
+        idx := strings.index_byte(&s, 58)
+        if idx < 0 { >> errors.new("invalid volume spec: " + *raw) }
+        src = s[0:idx]
+        rest = s[(idx + 1):s.len]
+    }
+    $dst := rest + ""
+    idx2 := strings.index_byte(&rest, 58)
+    if idx2 >= 0 {
+        dst = rest[0:idx2]
+        mode := strings.to_lower(&rest[(idx2 + 1):rest.len])
+        if mode == "ro" { ro = true }
+    }
+    if src.len == 0 || dst.len == 0 {
+        >> errors.new("invalid volume mount: " + *raw)
+    }
+    $is_named := true
+    if has_drive || strings.has_prefix(&src, "/") || strings.has_prefix(&src, "./") || strings.has_prefix(&src, "../") || src == "." {
+        is_named = false
+    }
+    << VolumeMount{source: src, target: dst, read_only: ro, is_named: is_named}
+}
+
+pub fn parse_json_str_array(raw &string) []string {
+    $out := []string{}
+    d := json.parse(raw)
+    if !d.ok() { << out }
+    rt := d.root()
+    if rt < 0 || !d.is_list(rt) { << out }
+    for i in 0:d.count(rt) {
+        it := d.at(rt, i)
+        if d.is_string(it) {
+            out.push(try_json_str(&d, it))
+        }
+    }
+    << out
+}
+
+pub fn split_cmdline_simple(s &string) []string {
+    $out := []string{}
+    $cur := ""
+    $in_sq := false
+    $in_dq := false
+    $i := 0
+    while i < s.len {
+        b := s[i] & 255
+        if b == 92 && !in_sq && i + 1 < s.len {
+            cur = cur + (*s)[(i + 1):(i + 2)]
+            i += 2
+            ->
+        }
+        if b == 39 && !in_dq {
+            in_sq = !in_sq
+            i += 1
+            ->
+        }
+        if b == 34 && !in_sq {
+            in_dq = !in_dq
+            i += 1
+            ->
+        }
+        if (b == 32 || b == 9) && !in_sq && !in_dq {
+            if cur.len > 0 {
+                out.push(cur)
+                cur = ""
+            }
+            i += 1
+            ->
+        }
+        cur = cur + (*s)[i:(i + 1)]
+        i += 1
+    }
+    if cur.len > 0 { out.push(cur) }
+    << out
+}
+
+// ===== Dockerfile Parser (Multi-Stage) =====
+
+pub fn parse_dockerfile(content &string) []BuildStage {
+    $stages := []BuildStage{}
+    raw_lines := strings.split(content, "\n")
+    $logical := []string{}
+    $acc := ""
+    for i in 0:raw_lines.len {
+        $ln := strings.trim_right(&raw_lines[i], "\r")
+        trimmed := strings.trim_space(&ln)
+        if acc.len == 0 && (trimmed.len == 0 || strings.has_prefix(&trimmed, "#")) {
+            ->
+        }
+        if strings.has_suffix(&trimmed, "\\") {
+            part := trimmed[0:(trimmed.len - 1)]
+            if acc.len > 0 { acc = acc + " " + part } else { acc = part }
+        } else {
+            if acc.len > 0 {
+                acc = acc + " " + trimmed
+                logical.push(acc)
+                acc = ""
+            } else {
+                logical.push(trimmed)
+            }
+        }
+    }
+    if acc.len > 0 { logical.push(acc) }
+
+    $global_args := []BuildInstr{}
+    for i in 0:logical.len {
+        ln := strings.trim_space(&logical[i])
+        if ln.len == 0 || strings.has_prefix(&ln, "#") { -> }
+        $sp := -1
+        for k in 0:ln.len {
+            b := ln[k] & 255
+            if b == 32 || b == 9 {
+                sp = k
+                <-
+            }
+        }
+        $op := strings.to_upper(&ln)
+        $arg := ""
+        if sp >= 0 {
+            op = strings.to_upper(&ln[0:sp])
+            arg = strings.trim_space(&ln[(sp + 1):ln.len])
+        }
+        if op == "FROM" {
+            toks := split_cmdline_simple(&arg)
+            $platform := ""
+            $base := ""
+            $name := ""
+            $idx := 0
+            while idx < toks.len {
+                tk := toks[idx] + ""
+                if strings.has_prefix(&tk, "--platform=") {
+                    platform = tk[11:tk.len]
+                } else if base.len == 0 {
+                    base = tk
+                } else if strings.to_upper(&tk) == "AS" && idx + 1 < toks.len {
+                    name = toks[idx + 1] + ""
+                    idx += 1
+                }
+                idx += 1
+            }
+            if base.len == 0 { >> errors.new("Dockerfile FROM missing base image") }
+            $instrs := []BuildInstr{}
+            for g in 0:global_args.len {
+                ga := &global_args[g]
+                instrs.push(BuildInstr{op: ga.op + "", arg: ga.arg + "", from_stage: "", args_list: clone_strings(&ga.args_list)})
+            }
+            stages.push(BuildStage{
+                name: name,
+                base_image: base,
+                platform: platform,
+                instrs: instrs,
+                mem_bytes: 0,
+                cpus_milli: 0
+            })
+        } else if op == "ARG" && stages.len == 0 {
+            global_args.push(BuildInstr{op: "ARG", arg: arg, from_stage: "", args_list: []string{}})
+        } else {
+            if stages.len == 0 {
+                >> errors.new("Dockerfile instruction before FROM: " + op)
+            }
+            si := stages.len - 1
+            $from_st := ""
+            $list := []string{}
+            if op == "COPY" || op == "ADD" {
+                toks := split_cmdline_simple(&arg)
+                for k in 0:toks.len {
+                    tk := toks[k] + ""
+                    if strings.has_prefix(&tk, "--from=") {
+                        from_st = tk[7:tk.len]
+                    } else if strings.has_prefix(&tk, "--chown=") || strings.has_prefix(&tk, "--chmod=") {
+                        // accepted metadata flag
+                    } else {
+                        list.push(tk)
+                    }
+                }
+            } else if op == "ENTRYPOINT" || op == "CMD" {
+                if strings.has_prefix(&arg, "[") {
+                    list = parse_json_str_array(&arg)
+                } else if arg.len > 0 {
+                    list = ["/bin/sh", "-c", arg + ""]
+                }
+            } else if op == "RUN" {
+                if strings.has_prefix(&arg, "[") {
+                    list = parse_json_str_array(&arg)
+                } else {
+                    list = ["/bin/sh", "-c", arg + ""]
+                }
+            }
+            stages[si].instrs.push(BuildInstr{
+                op: op,
+                arg: arg,
+                from_stage: from_st,
+                args_list: list
+            })
+        }
+    }
+    << stages
+}
+
+// ===== Xu-Native Boxfile.xun Parser =====
+
+pub fn parse_boxfile_xun(content &string) []BuildStage {
+    d := xun.parse(content)
+    if !d.ok() {
+        >> errors.new("Boxfile.xun parse error at line " + strconv.itoa(d.error_line()) + ": " + d.error())
+    }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) {
+        >> errors.new("Boxfile.xun root must be a dict")
+    }
+    $base := xun_get_str(&d, rt, "base", "")
+    if base.len == 0 { base = xun_get_str(&d, rt, "from", "") }
+    if base.len == 0 { >> errors.new("Boxfile.xun missing 'base:' field") }
+    $st := BuildStage{
+        name: xun_get_str(&d, rt, "name", ""),
+        base_image: base,
+        platform: xun_get_str(&d, rt, "arch", ""),
+        instrs: []BuildInstr{},
+        mem_bytes: 0,
+        cpus_milli: 0
+    }
+    wd := xun_get_str(&d, rt, "workdir", "")
+    if wd.len > 0 {
+        st.instrs.push(BuildInstr{op: "WORKDIR", arg: wd, from_stage: "", args_list: []string{}})
+    }
+    env_n := d.get(rt, "env")
+    if env_n >= 0 && d.is_dict(env_n) {
+        for i in 0:d.count(env_n) {
+            it := d.at(env_n, i)
+            k := d.key(it)
+            v := d.as_str(it)
+            st.instrs.push(BuildInstr{op: "ENV", arg: k + "=" + v, from_stage: "", args_list: [k, v]})
+        }
+    }
+    cp_n := d.get(rt, "copy")
+    if cp_n >= 0 && d.is_list(cp_n) {
+        for i in 0:d.count(cp_n) {
+            it := d.at(cp_n, i)
+            if d.is_dict(it) {
+                src := xun_get_str(&d, it, "src", "")
+                dst := xun_get_str(&d, it, "dst", "")
+                frm := xun_get_str(&d, it, "from", "")
+                if src.len > 0 && dst.len > 0 {
+                    st.instrs.push(BuildInstr{op: "COPY", arg: src + " " + dst, from_stage: frm, args_list: [src, dst]})
+                }
+            }
+        }
+    }
+    run_n := d.get(rt, "run")
+    if run_n >= 0 && d.is_list(run_n) {
+        for i in 0:d.count(run_n) {
+            it := d.at(run_n, i)
+            cmd := d.as_str(it)
+            if strings.trim_space(&cmd).len > 0 {
+                st.instrs.push(BuildInstr{op: "RUN", arg: cmd + "", from_stage: "", args_list: ["/bin/sh", "-c", cmd]})
+            }
+        }
+    }
+    usr := xun_get_str(&d, rt, "user", "")
+    if usr.len > 0 {
+        st.instrs.push(BuildInstr{op: "USER", arg: usr, from_stage: "", args_list: []string{}})
+    }
+    ex_n := xun_get_str_list(&d, rt, "expose")
+    for i in 0:ex_n.len {
+        st.instrs.push(BuildInstr{op: "EXPOSE", arg: ex_n[i] + "", from_stage: "", args_list: []string{}})
+    }
+    lim_n := d.get(rt, "limits")
+    if lim_n >= 0 && d.is_dict(lim_n) {
+        ms := xun_get_str(&d, lim_n, "memory", "")
+        if ms.len > 0 {
+            st.mem_bytes = try_parse_bytes(&ms, 0)
+        }
+        cs := xun_get_str(&d, lim_n, "cpus", "")
+        if cs.len > 0 {
+            st.cpus_milli = try_parse_cpus(&cs, 0)
+        }
+    }
+    ep := xun_get_str_list(&d, rt, "entrypoint")
+    if ep.len > 0 {
+        st.instrs.push(BuildInstr{op: "ENTRYPOINT", arg: strings.join(clone_strings(&ep), " "), from_stage: "", args_list: clone_strings(&ep)})
+    }
+    cm := xun_get_str_list(&d, rt, "cmd")
+    if cm.len > 0 {
+        st.instrs.push(BuildInstr{op: "CMD", arg: strings.join(clone_strings(&cm), " "), from_stage: "", args_list: clone_strings(&cm)})
+    }
+    << [st]
+}
+
+// ===== Compose Parser (compose.xun + basic compose.yaml) & Topological Sort =====
+
+pub fn parse_compose_file(content &string, dir string, is_xun bool) ComposeProject {
+    $proj := ComposeProject{
+        name: filepath.base(&dir),
+        dir: dir + "",
+        services: []ComposeService{},
+        networks: []string{},
+        volumes: []string{}
+    }
+    if proj.name.len == 0 || proj.name == "." { proj.name = "xubox" }
+    if is_xun {
+        d := xun.parse(content)
+        if !d.ok() {
+            >> errors.new("compose.xun parse error line " + strconv.itoa(d.error_line()) + ": " + d.error())
+        }
+        rt := d.root()
+        if rt < 0 || !d.is_dict(rt) { >> errors.new("compose.xun root must be dict") }
+        pn := xun_get_str(&d, rt, "name", "")
+        if pn.len > 0 { proj.name = pn }
+        proj.networks = xun_get_str_list(&d, rt, "networks")
+        proj.volumes = xun_get_str_list(&d, rt, "volumes")
+        svcs := d.get(rt, "services")
+        if svcs >= 0 && d.is_dict(svcs) {
+            for i in 0:d.count(svcs) {
+                sn := d.at(svcs, i)
+                sname := d.key(sn)
+                if !d.is_dict(sn) { -> }
+                $svc := ComposeService{
+                    name: sname,
+                    image: xun_get_str(&d, sn, "image", ""),
+                    build_dir: xun_get_str(&d, sn, "build", ""),
+                    dockerfile: xun_get_str(&d, sn, "dockerfile", ""),
+                    container_name: xun_get_str(&d, sn, "container_name", ""),
+                    command: xun_get_str_list(&d, sn, "command"),
+                    env: []string{},
+                    ports: xun_get_str_list(&d, sn, "ports"),
+                    volumes: xun_get_str_list(&d, sn, "volumes"),
+                    depends_on: xun_get_str_list(&d, sn, "depends_on"),
+                    networks: xun_get_str_list(&d, sn, "networks"),
+                    memory: xun_get_str(&d, sn, "memory", ""),
+                    cpus: xun_get_str(&d, sn, "cpus", ""),
+                    restart: xun_get_str(&d, sn, "restart", "")
+                }
+                $en := d.get(sn, "env")
+                if en < 0 { en = d.get(sn, "environment") }
+                if en >= 0 {
+                    if d.is_dict(en) {
+                        for k in 0:d.count(en) {
+                            ek := d.at(en, k)
+                            svc.env.push(d.key(ek) + "=" + d.as_str(ek))
+                        }
+                    } else if d.is_list(en) {
+                        for k in 0:d.count(en) {
+                            svc.env.push(d.as_str(d.at(en, k)))
+                        }
+                    }
+                }
+                proj.services.push(svc)
+            }
+        }
+        << proj
+    }
+    // Lightweight YAML compose parser for standard docker-compose.yml
+    lines := strings.split(content, "\n")
+    $section := ""
+    $cur_svc := -1
+    $sub_key := ""
+    for i in 0:lines.len {
+        raw := strings.trim_right(&lines[i], "\r")
+        trimmed := strings.trim_space(&raw)
+        if trimmed.len == 0 || strings.has_prefix(&trimmed, "#") { -> }
+        $indent := 0
+        while indent < raw.len && (raw[indent] & 255) == 32 { indent += 1 }
+        if indent == 0 {
+            if strings.has_prefix(&trimmed, "services:") {
+                section = "services"
+            } else if strings.has_prefix(&trimmed, "networks:") {
+                section = "networks"
+            } else if strings.has_prefix(&trimmed, "volumes:") {
+                section = "volumes"
+            } else if strings.has_prefix(&trimmed, "name:") {
+                proj.name = strings.trim(&strings.trim_space(&trimmed[5:trimmed.len]), "\"'")
+            } else {
+                section = ""
+            }
+            cur_svc = -1
+            sub_key = ""
+        } else if section == "networks" && indent == 2 {
+            nm := strings.trim_right(&trimmed, ":")
+            if nm.len > 0 { proj.networks.push(nm) }
+        } else if section == "volumes" && indent == 2 {
+            nm := strings.trim_right(&trimmed, ":")
+            if nm.len > 0 { proj.volumes.push(nm) }
+        } else if section == "services" && indent == 2 && strings.has_suffix(&trimmed, ":") {
+            nm := trimmed[0:(trimmed.len - 1)]
+            proj.services.push(ComposeService{
+                name: nm,
+                image: "",
+                build_dir: "",
+                dockerfile: "",
+                container_name: "",
+                command: []string{},
+                env: []string{},
+                ports: []string{},
+                volumes: []string{},
+                depends_on: []string{},
+                networks: []string{},
+                memory: "",
+                cpus: "",
+                restart: ""
+            })
+            cur_svc = proj.services.len - 1
+            sub_key = ""
+        } else if section == "services" && cur_svc >= 0 && indent >= 4 {
+            if strings.has_prefix(&trimmed, "- ") {
+                val := strings.trim(&strings.trim_space(&trimmed[2:trimmed.len]), "\"'")
+                if sub_key == "ports" { proj.services[cur_svc].ports.push(val) }
+                else if sub_key == "volumes" { proj.services[cur_svc].volumes.push(val) }
+                else if sub_key == "environment" { proj.services[cur_svc].env.push(val) }
+                else if sub_key == "depends_on" { proj.services[cur_svc].depends_on.push(val) }
+                else if sub_key == "networks" { proj.services[cur_svc].networks.push(val) }
+            } else {
+                col := strings.index_byte(&trimmed, 58)
+                if col > 0 {
+                    k := strings.trim_space(&trimmed[0:col])
+                    v := strings.trim(&strings.trim_space(&trimmed[(col + 1):trimmed.len]), "\"'")
+                    if v.len == 0 {
+                        sub_key = k
+                    } else {
+                        sub_key = ""
+                        if k == "image" { proj.services[cur_svc].image = v }
+                        else if k == "build" { proj.services[cur_svc].build_dir = v }
+                        else if k == "container_name" { proj.services[cur_svc].container_name = v }
+                        else if k == "command" { proj.services[cur_svc].command = split_cmdline_simple(&v) }
+                        else if k == "restart" { proj.services[cur_svc].restart = v }
+                        else if k == "memory" { proj.services[cur_svc].memory = v }
+                        else if k == "cpus" { proj.services[cur_svc].cpus = v }
+                        else if proj.services[cur_svc].env.len >= 0 && (indent >= 6) {
+                            proj.services[cur_svc].env.push(k + "=" + v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    << proj
+}
+
+// Kahn's topological sort with cycle detection on Compose depends_on DAG.
+pub fn topo_sort_services(proj &ComposeProject) []int {
+    n := proj.services.len
+    $state := []int{} // 0=unvisited, 1=visiting, 2=done
+    for _ in 0:n { state.push(0) }
+    $order := []int{}
+    for i in 0:n {
+        if state[i] == 0 {
+            topo_visit(proj, i, $&state, $&order) >>>
+        }
+    }
+    << order
+}
+
+fn find_service_idx(proj &ComposeProject, name &string) int {
+    for i in 0:proj.services.len {
+        if proj.services[i].name == *name { << i }
+    }
+    << -1
+}
+
+fn topo_visit(proj &ComposeProject, u int, state $&[]int, order $&[]int) int {
+    if state[u] == 1 {
+        >> errors.new("compose dependency cycle involving service: " + proj.services[u].name)
+    }
+    if state[u] == 2 { << 0 }
+    state[u] = 1
+    deps := &proj.services[u].depends_on
+    for i in 0:deps.len {
+        v := find_service_idx(proj, &deps[i])
+        if v < 0 {
+            >> errors.new("compose service '" + proj.services[u].name + "' depends on unknown service '" + deps[i] + "'")
+        }
+        _ := topo_visit(proj, v, state, order) >>>
+    }
+    state[u] = 2
+    order.push(u)
+    << 0
+}
+
+pub fn try_parse_bytes(s &string, def int) int {
+    << parse_byte_size(s) >>> (e) {
+        _ := e.msg()
+        << def
+    }
+}
+
+pub fn try_parse_cpus(s &string, def int) int {
+    << parse_cpus_milli(s) >>> (e) {
+        _ := e.msg()
+        << def
+    }
+}
+
+pub fn try_parse_port_spec(raw &string) PortMapping {
+    << parse_port_spec(raw) >>> (e) {
+        _ := e.msg()
+        << PortMapping{host_ip: "", host_port: 0, container_port: 0, proto: "tcp"}
+    }
+}
+
+pub fn parse_exposed_port_token(raw &string) PortMapping {
+    $s := strings.trim_space(raw)
+    if s.len == 0 {
+        << PortMapping{host_ip: "", host_port: 0, container_port: 0, proto: "tcp"}
+    }
+    $proto := "tcp"
+    sl := strings.index_byte(&s, 47)
+    if sl >= 0 {
+        p := strings.to_lower(&strings.trim_space(&s[(sl + 1):s.len]))
+        if p.len > 0 { proto = p }
+        s = strings.trim_space(&s[0:sl])
+    }
+    cp := try_atoi(&s, 0)
+    if cp <= 0 || cp > 65535 {
+        << PortMapping{host_ip: "", host_port: 0, container_port: 0, proto: "tcp"}
+    }
+    << PortMapping{host_ip: "", host_port: 0, container_port: cp, proto: proto}
+}
+
+pub fn resolve_volume_source_dir(vm &VolumeMount, base_dir &string) VolumeMount {
+    $out := VolumeMount{
+        source: vm.source + "",
+        target: vm.target + "",
+        read_only: vm.read_only,
+        is_named: vm.is_named
+    }
+    if !out.is_named && base_dir.len > 0 {
+        if out.source == "." || strings.has_prefix(&out.source, "./") || strings.has_prefix(&out.source, "../") {
+            joined := path_join2(base_dir, &out.source)
+            out.source = filepath.clean(&joined)
+        }
+    }
+    << out
+}
+
+pub fn parse_container_run_file(content &string, base_dir &string) ContainerSpec {
+    d := xun.parse(content)
+    if !d.ok() {
+        >> errors.new("container.xun parse error at line " + strconv.itoa(d.error_line()) + ": " + d.error())
+    }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) {
+        >> errors.new("container.xun root must be a dict")
+    }
+    $sp := empty_container_spec()
+    sp.image = xun_get_str(&d, rt, "image", "")
+    sp.name = xun_get_str(&d, rt, "name", "")
+    if sp.name.len == 0 {
+        sp.name = xun_get_str(&d, rt, "container_name", "")
+    }
+    sp.hostname = xun_get_str(&d, rt, "hostname", "")
+    sp.workdir = xun_get_str(&d, rt, "workdir", "")
+    sp.user = xun_get_str(&d, rt, "user", "")
+    sp.network = xun_get_str(&d, rt, "network", "")
+    sp.restart_policy = xun_get_str(&d, rt, "restart", "")
+    if sp.restart_policy.len == 0 {
+        sp.restart_policy = xun_get_str(&d, rt, "restart_policy", "")
+    }
+    sp.tty = xun_get_bool(&d, rt, "tty", false)
+    sp.stdin_open = xun_get_bool(&d, rt, "stdin_open", false)
+    sp.auto_remove = xun_get_bool(&d, rt, "auto_remove", false)
+    if !sp.auto_remove {
+        sp.auto_remove = xun_get_bool(&d, rt, "rm", false)
+    }
+    sp.privileged = xun_get_bool(&d, rt, "privileged", false)
+
+    ep_n := d.get(rt, "entrypoint")
+    if ep_n >= 0 {
+        if d.is_list(ep_n) {
+            sp.entrypoint = xun_get_str_list(&d, rt, "entrypoint")
+        } else if d.is_scalar(ep_n) {
+            es := d.as_str(ep_n)
+            if strings.trim_space(&es).len > 0 { sp.entrypoint = split_cmdline_simple(&es) }
+        }
+    }
+    $cm_key := "cmd"
+    $cm_n := d.get(rt, "cmd")
+    if cm_n < 0 {
+        cm_key = "command"
+        cm_n = d.get(rt, "command")
+    }
+    if cm_n >= 0 {
+        if d.is_list(cm_n) {
+            sp.cmd = xun_get_str_list(&d, rt, cm_key)
+        } else if d.is_scalar(cm_n) {
+            cs := d.as_str(cm_n)
+            if strings.trim_space(&cs).len > 0 { sp.cmd = split_cmdline_simple(&cs) }
+        }
+    }
+
+    $en := d.get(rt, "env")
+    if en < 0 { en = d.get(rt, "environment") }
+    if en >= 0 {
+        if d.is_dict(en) {
+            for k in 0:d.count(en) {
+                ek := d.at(en, k)
+                sp.env.push(d.key(ek) + "=" + d.as_str(ek))
+            }
+        } else if d.is_list(en) {
+            for k in 0:d.count(en) {
+                sp.env.push(d.as_str(d.at(en, k)))
+            }
+        }
+    }
+
+    raw_dns := xun_get_str_list(&d, rt, "dns")
+    for i in 0:raw_dns.len {
+        dv := strings.trim_space(&raw_dns[i])
+        if dv.len > 0 { sp.dns.push(dv) }
+    }
+
+    pn := d.get(rt, "ports")
+    if pn >= 0 && d.is_list(pn) {
+        for i in 0:d.count(pn) {
+            it := d.at(pn, i)
+            if d.is_dict(it) {
+                cp := xun_get_int(&d, it, "container_port", 0)
+                if cp > 0 {
+                    $pr := xun_get_str(&d, it, "proto", "tcp")
+                    if pr.len == 0 { pr = "tcp" }
+                    sp.ports.push(PortMapping{
+                        host_ip: xun_get_str(&d, it, "host_ip", ""),
+                        host_port: xun_get_int(&d, it, "host_port", 0),
+                        container_port: cp,
+                        proto: pr
+                    })
+                }
+            } else if d.is_scalar(it) {
+                ps := d.as_str(it)
+                if strings.trim_space(&ps).len > 0 {
+                    pm := parse_port_spec(&ps) >>>
+                    sp.ports.push(pm)
+                }
+            }
+        }
+    }
+
+    vn := d.get(rt, "volumes")
+    if vn >= 0 && d.is_list(vn) {
+        for i in 0:d.count(vn) {
+            it := d.at(vn, i)
+            if d.is_dict(it) {
+                src := xun_get_str(&d, it, "source", "")
+                tgt := xun_get_str(&d, it, "target", "")
+                if src.len > 0 && tgt.len > 0 {
+                    vm0 := VolumeMount{
+                        source: src,
+                        target: tgt,
+                        read_only: xun_get_bool(&d, it, "read_only", false),
+                        is_named: xun_get_bool(&d, it, "is_named", false)
+                    }
+                    sp.volumes.push(resolve_volume_source_dir(&vm0, base_dir))
+                }
+            } else if d.is_scalar(it) {
+                vs := d.as_str(it)
+                if strings.trim_space(&vs).len > 0 {
+                    vm0 := parse_volume_spec(&vs) >>>
+                    sp.volumes.push(resolve_volume_source_dir(&vm0, base_dir))
+                }
+            }
+        }
+    }
+
+    lim := d.get(rt, "limits")
+    if lim >= 0 && d.is_dict(lim) {
+        if d.get(lim, "memory") >= 0 {
+            ms := strings.trim_space(&xun_get_str(&d, lim, "memory", ""))
+            if ms.len > 0 { sp.limits.memory_bytes = parse_byte_size(&ms) >>> }
+        } else if d.get(lim, "memory_bytes") >= 0 {
+            sp.limits.memory_bytes = xun_get_int(&d, lim, "memory_bytes", 0)
+        }
+        if d.get(lim, "cpus") >= 0 {
+            cs := strings.trim_space(&xun_get_str(&d, lim, "cpus", ""))
+            if cs.len > 0 { sp.limits.cpus_milli = parse_cpus_milli(&cs) >>> }
+        } else if d.get(lim, "cpus_milli") >= 0 {
+            sp.limits.cpus_milli = xun_get_int(&d, lim, "cpus_milli", 0)
+        }
+        if d.get(lim, "pids") >= 0 {
+            sp.limits.pids_limit = xun_get_int(&d, lim, "pids", 0)
+        } else if d.get(lim, "pids_limit") >= 0 {
+            sp.limits.pids_limit = xun_get_int(&d, lim, "pids_limit", 0)
+        }
+    }
+    if sp.limits.memory_bytes <= 0 && d.get(rt, "memory") >= 0 {
+        ms := strings.trim_space(&xun_get_str(&d, rt, "memory", ""))
+        if ms.len > 0 { sp.limits.memory_bytes = parse_byte_size(&ms) >>> }
+    }
+    if sp.limits.cpus_milli <= 0 && d.get(rt, "cpus") >= 0 {
+        cs := strings.trim_space(&xun_get_str(&d, rt, "cpus", ""))
+        if cs.len > 0 { sp.limits.cpus_milli = parse_cpus_milli(&cs) >>> }
+    }
+    if sp.limits.pids_limit <= 0 && d.get(rt, "pids_limit") >= 0 {
+        sp.limits.pids_limit = xun_get_int(&d, rt, "pids_limit", 0)
+    }
+
+    if d.get(rt, "log_max_size") >= 0 {
+        ls := strings.trim_space(&xun_get_str(&d, rt, "log_max_size", ""))
+        if ls.len > 0 && ls != "0" { sp.log_max_bytes = parse_byte_size(&ls) >>> }
+    } else if d.get(rt, "log_max_bytes") >= 0 {
+        sp.log_max_bytes = xun_get_int(&d, rt, "log_max_bytes", 0)
+    }
+
+    lbl_n := d.get(rt, "labels")
+    if lbl_n >= 0 && d.is_dict(lbl_n) {
+        for i in 0:d.count(lbl_n) {
+            it := d.at(lbl_n, i)
+            sp.labels.push(KeyVal{key: d.key(it), val: d.as_str(it)})
+        }
+    }
+    << sp
+}
+
+pub fn try_parse_volume_spec(raw &string) VolumeMount {
+    << parse_volume_spec(raw) >>> (e) {
+        _ := e.msg()
+        << VolumeMount{source: "", target: "", read_only: false, is_named: false}
+    }
+}

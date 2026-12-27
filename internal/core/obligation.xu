@@ -1,0 +1,20 @@
+@internal/core
+
+#os
+
+// Compile-time linear obligation for cross-process file locking.
+// Every control-flow path must discharge via unlock_now() or release().
+@obligation
+pub struct StoreLock {
+    pub file os.File
+    pub active bool
+}
+
+pub fn acquire_store_lock(path string) StoreLock {
+    f := os.open_lock(path + "", false) >>>
+    << StoreLock{file: f, active: true}
+}
+
+pub fn (l StoreLock) release() {
+    _ := l.active
+}

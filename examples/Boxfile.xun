@@ -1,0 +1,13 @@
+base: nginx:alpine-slim
+workdir: /usr/share/nginx/html
+env:
+  APP_ENV: production
+expose:
+  - 80/tcp
+limits:
+  memory: !sz 128MiB
+  cpus: !f 1.0
+cmd:
+  - nginx
+  - -g
+  - "daemon off;"

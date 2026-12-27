@@ -1,0 +1,99 @@
+@internal/runtime
+
+#internal/core
+#internal/oci
+#os
+#path/filepath
+#strings
+
+// ===== Compose Up / Down (Local Linux Execution) =====
+
+pub fn compose_up_local(root &string, file_path &string, proxy &string) []string {
+    raw := os.read(file_path + "") >>>
+    dir := filepath.dir(file_path)
+    is_xun := strings.has_suffix(&strings.to_lower(file_path), ".xun")
+    proj := core.parse_compose_file(&raw, dir, is_xun) >>>
+    order := core.topo_sort_services(&proj) >>>
+
+    // Ensure declared networks & volumes
+    for i in 0:proj.networks.len {
+        empty_sn := ""
+        _ := create_user_network(root, &proj.networks[i], &empty_sn) >>>
+    }
+    for i in 0:proj.volumes.len {
+        _ := core.create_named_volume(root, &proj.volumes[i]) >>>
+    }
+
+    $started_ids := []string{}
+    for oi in 0:order.len {
+        s_ord_idx := order[oi]
+        svc := &proj.services[s_ord_idx]
+        $img_tag := svc.image + ""
+        if svc.build_dir.len > 0 {
+            bdir := core.path_join2(&proj.dir, &svc.build_dir)
+            if img_tag.len == 0 {
+                img_tag = proj.name + "-" + svc.name + ":latest"
+            }
+            $df_p := ""
+            if svc.dockerfile.len > 0 { df_p = core.path_join2(&bdir, &svc.dockerfile) }
+            _ := build_image_from_dir(root, &bdir, &df_p, &img_tag, proxy) >>>
+        } else if img_tag.len > 0 {
+            found_im := oci.try_find_local_image(root, &img_tag)
+            if found_im.digest.len == 0 {
+                wa := core.default_container_arch()
+                _ := oci.registry_pull(root, &img_tag, &wa, proxy) >>>
+            }
+        }
+        $spec := core.empty_container_spec()
+        spec.image = img_tag
+        if svc.container_name.len > 0 {
+            spec.name = svc.container_name + ""
+        } else {
+            spec.name = proj.name + "-" + svc.name
+        }
+        spec.hostname = svc.name + ""
+        spec.cmd = core.clone_strings(&svc.command)
+        spec.env = core.clone_strings(&svc.env)
+        for pi in 0:svc.ports.len {
+            pm := core.parse_port_spec(&svc.ports[pi]) >>> (e) { _ := e.msg()
+        -> }
+            spec.ports.push(pm)
+        }
+        for vi in 0:svc.volumes.len {
+            vm := core.parse_volume_spec(&svc.volumes[vi]) >>> (e) { _ := e.msg()
+        -> }
+            spec.volumes.push(core.resolve_volume_source_dir(&vm, &proj.dir))
+        }
+        spec.restart_policy = svc.restart + ""
+        if svc.networks.len > 0 {
+            spec.network = svc.networks[0] + ""
+        }
+        if svc.memory.len > 0 {
+            spec.limits.memory_bytes = core.try_parse_bytes(&svc.memory, 0)
+        }
+        if svc.cpus.len > 0 {
+            spec.limits.cpus_milli = core.try_parse_cpus(&svc.cpus, 0)
+        }
+        created := create_container_record(root, &spec) >>>
+        _ := linux_spawn_detached_shim(root, &created.id) >>>
+        started_ids.push(created.id)
+    }
+    << started_ids
+}
+
+pub fn compose_down_local(root &string, file_path &string) int {
+    raw := os.read(file_path + "") >>>
+    dir := filepath.dir(file_path)
+    is_xun := strings.has_suffix(&strings.to_lower(file_path), ".xun")
+    proj := core.parse_compose_file(&raw, dir, is_xun) >>>
+    $removed := 0
+    for i in 0:proj.services.len {
+        svc := &proj.services[i]
+        cname := svc.container_name + ""
+        $target := cname
+        if target.len == 0 { target = proj.name + "-" + svc.name }
+        _ := try_linux_remove_container(root, &target, true)
+        removed += 1
+    }
+    << removed
+}
