@@ -1,6 +1,6 @@
 # XuBox
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [官网](https://xubox.xulang.org/zh/)
 
 **使用纯 Xu 语言编写的零 GC、单二进制、跨平台容器引擎与原生桌面端。**
 

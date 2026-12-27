@@ -1,0 +1,176 @@
+{
+  "id": "xubox",
+  "name": "XuBox",
+  "domain": "https://xubox.xulang.org",
+  "repo": "https://github.com/xulang-org/xubox",
+  "category": "system",
+  "status": "active",
+  "accent_dark": "#2DD4BF",
+  "short_title": {
+    "en": "Zero-GC Container Engine, K8s Orchestrator & Native Desktop App",
+    "zh": "零 GC 单二进制容器引擎、集群编排器与原生桌面端"
+  },
+  "eyebrow": {
+    "en": "v{{version}} · Xu SDK v{{xu_sdk}} · MIT · Zero QEMU",
+    "zh": "v{{version}} · Xu SDK v{{xu_sdk}} · MIT 开源 · 零 QEMU"
+  },
+  "headline_html": {
+    "en": "Xu<span class=\"accent\">Box</span>",
+    "zh": "Xu<span class=\"accent\">Box</span>"
+  },
+  "tagline": {
+    "en": "Zero-GC, single-binary cross-platform container engine, pure-Xu K8s orchestrator & native desktop app.",
+    "zh": "零 GC 单二进制跨平台容器引擎、纯 Xu K8s 风格编排器与原生零 WebView 桌面端。"
+  },
+  "og_badges": ["Zero QEMU", "HVF / WHPX VMM", "PQ Sign (ML-DSA-65)", "XUN K8s"],
+  "mark_path": "/assets/xubox_mark.svg",
+  "favicon_path": "/assets/xubox_mark.svg",
+  "nav": [
+    { "href": "/", "label": { "en": "Overview", "zh": "概览" } },
+    { "href": "/docs/", "label": { "en": "Docs", "zh": "文档" } },
+    { "href": "/vmm/", "label": { "en": "Micro-VMM", "zh": "微虚拟机" } },
+    { "href": "/cluster/", "label": { "en": "Cluster", "zh": "集群编排" } },
+    { "href": "/install/", "label": { "en": "Install", "zh": "下载安装" } }
+  ],
+  "ctas": [
+    { "href": "/install/", "label": { "en": "Install XuBox", "zh": "获取 XuBox" } },
+    { "href": "/vmm/", "label": { "en": "Micro-VMM Architecture", "zh": "微虚拟机架构" } },
+    { "href": "/cluster/", "label": { "en": "K8s Orchestration", "zh": "集群编排" } }
+  ],
+  "showcase": {
+    "type": "gallery",
+    "title": { "en": "Native Zero-WebView Desktop Workbench · Built in Pure Xu", "zh": "原生零 WebView 桌面工作台 · Pure Xu 实机截图" },
+    "items": [
+      {
+        "label": { "en": "Containers Workbench", "zh": "容器管理" },
+        "image": "/assets/showcase-containers.webp",
+        "caption": {
+          "en": "Ocean-Slate desktop workbench rendered via pure-Xu #ui/draw & #ui/widgets with live logs, config.xun inspector, and exec console.",
+          "zh": "纯 Xu #ui/draw 自绘桌面工作台：实时搜索筛选、快速创建、config.xun 查看与交互终端。"
+        },
+        "tags": ["Zero WebView", "XuBox.app / .exe", "Live i18n"]
+      },
+      {
+        "label": { "en": "Cluster Orchestration", "zh": "集群编排" },
+        "image": "/assets/showcase-cluster.webp",
+        "caption": {
+          "en": "Declarative cluster.xun deployments, rolling updates, readiness probes, anti-affinity scheduling, and L4 round-robin Service LB.",
+          "zh": "声明式 cluster.xun 部署、滚动更新、就绪探针、跨节点反亲和调度与内置 L4 轮询负载均衡。"
+        },
+        "tags": ["xubox apply", "Rolling Updates", "L4 Round-Robin"]
+      },
+      {
+        "label": { "en": "Engine Settings", "zh": "引擎设置" },
+        "image": "/assets/showcase-settings.webp",
+        "caption": {
+          "en": "3-layer XUN configuration persisted directly on the host filesystem and synced live with the micro-VM.",
+          "zh": "三层 XUN 配置宿主机持久化，修改后自动与运行中的微虚拟机实时同步。"
+        },
+        "tags": ["config.xun", "Registry Mirrors", "VM Resources"]
+      }
+    ]
+  },
+  "metrics": [
+    { "value": "0 QEMU", "label": { "en": "Built-In HVF / WHPX VMM", "zh": "内置纯 Xu 微虚拟机" } },
+    { "value": "PQ Sign", "label": { "en": "Ed25519 + ML-DSA-65", "zh": "后量子镜像签名" } },
+    { "value": "8 Targets", "label": { "en": "CLI & Zero-WebView GUI", "zh": "全端 CLI 与原生桌面端" } },
+    { "value": "XUN K8s", "label": { "en": "Declarative Cluster LB", "zh": "声明式集群与负载均衡" } }
+  ],
+  "cards": [
+    {
+      "kicker": { "en": "Single Binary", "zh": "单二进制" },
+      "title": { "en": "Route-A Native Isolation", "zh": "原生隔离与零外部依赖" },
+      "body_html": {
+        "en": "Linux namespaces/cgroups v2/<code>pivot_root</code> in pure Xu, plus built-in macOS HVF and Windows WHPX micro-VMMs — no QEMU or <code>wsl.exe</code>.",
+        "zh": "Linux 端直调命名空间与 cgroups v2，macOS/Windows 内置纯 Xu HVF/WHPX 微虚拟机，零 QEMU / <code>wsl.exe</code>。"
+      },
+      "tags": ["Linux __shim", "macOS HVF", "Win WHPX"],
+      "href": "/vmm/"
+    },
+    {
+      "kicker": { "en": "OCI & Security", "zh": "镜像与安全" },
+      "title": { "en": "OCI v1.1 + PQ Signing", "zh": "OCI v1.1 与后量子签名" },
+      "body_html": {
+        "en": "Direct Docker Hub/GHCR pull &amp; push, multi-stage <code>Boxfile.xun</code> builds, and hybrid <code>Ed25519 + ML-DSA-65</code> manifest verification.",
+        "zh": "直连 Docker Hub / GHCR、多阶段 <code>Boxfile.xun</code> 构建与混合后量子镜像签名校验。"
+      },
+      "tags": ["ML-DSA-65", "Ed25519", "@obligation"],
+      "href": "/docs/overview/"
+    },
+    {
+      "kicker": { "en": "Orchestration", "zh": "集群编排" },
+      "title": { "en": "Pure-Xu K8s Control Plane", "zh": "轻量级 K8s 风格编排" },
+      "body_html": {
+        "en": "Manage <code>configs</code>, <code>secrets</code>, <code>deployments</code>, <code>services</code>, probes, and multi-node scheduling via <code>cluster.xun</code>.",
+        "zh": "使用声明式 <code>cluster.xun</code> 管理配置、密钥、部署、服务、探针与多节点调度。"
+      },
+      "tags": ["xubox apply", "scale / describe", "L4 LB"],
+      "href": "/cluster/"
+    },
+    {
+      "kicker": { "en": "Desktop GUI", "zh": "原生桌面端" },
+      "title": { "en": "Zero-WebView Workbench", "zh": "零 WebView 自绘工作台" },
+      "body_html": {
+        "en": "Fast native GUI rendered directly with Xu <code>#ui/draw</code> &amp; <code>#ui/widgets</code> across macOS, Linux, and Windows with hot-switchable i18n.",
+        "zh": "基于 Xu <code>#ui/draw</code> 原生自绘的跨平台工作台，支持多语言热切换与实时容器控制台。"
+      },
+      "tags": ["XuBox.app", "XuBox.exe", "4 Locales"],
+      "href": "/install/"
+    }
+  ],
+  "quickstart": {
+    "title": { "en": "Pull, Sign, Run & Orchestrate", "zh": "拉取、签名、运行与编排" },
+    "link": "/install/",
+    "link_label": { "en": "Downloads & Build", "zh": "下载与构建" },
+    "lang": "sh",
+    "lines": [
+      "xubox machine init && xubox machine start",
+      "xubox pull alpine:latest && xubox sign alpine:latest && xubox verify alpine:latest",
+      "xubox run -d --config examples/container.xun",
+      "xubox apply -f examples/cluster.xun && xubox get all"
+    ]
+  },
+  "bridge": {
+    "title": { "en": "Building config-driven tools with XUN?", "zh": "想了解 XuBox 使用的 XUN 无引号配置格式？" },
+    "body": {
+      "en": "Read the XUN specification (config.xun, container.xun, compose.xun, cluster.xun) at xun.xulang.org.",
+      "zh": "前往 xun.xulang.org 查阅 XUN 规范，了解 !ver / !sz / !i 显式类型与零隐式转换特性。"
+    },
+    "href": { "en": "https://xun.xulang.org/", "zh": "https://xun.xulang.org/zh/" },
+    "cta": { "en": "Explore XUN", "zh": "探索 XUN 规范" }
+  },
+  "docs": [
+    { "slug": "overview", "source": "README.md", "source_zh": "README.zh-CN.md", "group": { "en": "Core", "zh": "概览" }, "title": { "en": "Overview & Quick Start", "zh": "项目概览与快速开始" }, "summary": { "en": "Features, architecture layout, CLI commands, and config.xun schema.", "zh": "核心特性、目录结构、CLI 子命令与 config.xun 配置说明。" } },
+    { "slug": "references", "source": "REFERENCES.md", "group": { "en": "Standards", "zh": "标准" }, "title": { "en": "References & Standards", "zh": "协议与标准致谢" }, "summary": { "en": "OCI v1.1/v1.2, VirtIO v1.2, GICv3, FDT, 9P2000.L, and ML-DSA-65 specs.", "zh": "OCI v1.1/v1.2、VirtIO v1.2、GICv3、FDT、9P2000.L 与 ML-DSA-65 规范。" } },
+    { "slug": "contributing", "source": "CONTRIBUTING.md", "group": { "en": "Community", "zh": "贡献" }, "title": { "en": "Contributing", "zh": "参与贡献" }, "summary": { "en": "Contribution workflow, checks, and coding guidelines.", "zh": "贡献流程、校验脚本与代码规范。" } }
+  ],
+  "pages": [
+    {
+      "slug": "vmm",
+      "title": { "en": "Cross-Platform Micro-VMM", "zh": "跨平台内置微虚拟机" },
+      "summary": { "en": "Pure-Xu Hypervisor.framework (macOS), WHPX (Windows), and native Linux namespaces.", "zh": "纯 Xu 实现的 macOS HVF、Windows WHPX 微虚拟机与 Linux 原生隔离。" },
+      "html": {
+        "en": "<h1>Built-In Pure-Xu Micro-VMM (Zero QEMU)</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">Single binary across all three desktop operating systems with compile-time <code>@obligation</code> lock &amp; mount safety.</p><div class=\"table-scroll\"><table><thead><tr><th>Platform</th><th>Backend</th><th>Transport &amp; Storage</th><th>Networking</th></tr></thead><tbody><tr><td>Linux</td><td><code>__shim</code> direct syscalls</td><td>OverlayFS / CoW, <code>pivot_root</code>, cgroups v2</td><td><code>ioctl</code> bridge + built-in DNS + M:N port forward</td></tr><tr><td>macOS</td><td><code>Hypervisor.framework</code> + hardware GICv3</td><td>FDT v17, 16550A UART, VirtIO-MMIO v2 Blk/9P/RNG</td><td>User-mode ARP/ICMP/DNS/TCP-NAT + HTTP 101 tunnel</td></tr><tr><td>Windows</td><td><code>WinHvPlatform.dll</code> (WHPX)</td><td>Direct 64-bit <code>bzImage</code> + VirtIO-MMIO v2</td><td>User-mode ARP/ICMP/DNS/TCP-NAT + HTTP 101 tunnel</td></tr></tbody></table></div>",
+        "zh": "<h1>内置纯 Xu 微虚拟机（零 QEMU）</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">三大桌面平台统一单二进制交付，结合编译器 <code>@obligation</code> 强制保证文件锁与挂载租约安全。</p><div class=\"table-scroll\"><table><thead><tr><th>平台</th><th>执行后端</th><th>存储与设备</th><th>网络栈</th></tr></thead><tbody><tr><td>Linux</td><td><code>__shim</code> 直调系统调用</td><td>OverlayFS / CoW、<code>pivot_root</code>、cgroups v2</td><td><code>ioctl</code> 网桥 + 内置 DNS + M:N 端口转发</td></tr><tr><td>macOS</td><td><code>Hypervisor.framework</code> + 硬件 GICv3</td><td>FDT v17、16550A UART、VirtIO-MMIO v2 Blk/9P/RNG</td><td>用户态 ARP/ICMP/DNS/TCP-NAT + HTTP 101 隧道</td></tr><tr><td>Windows</td><td><code>WinHvPlatform.dll</code> (WHPX)</td><td>直接加载 64 位 <code>bzImage</code> + VirtIO-MMIO v2</td><td>用户态 ARP/ICMP/DNS/TCP-NAT + HTTP 101 隧道</td></tr></tbody></table></div>"
+      }
+    },
+    {
+      "slug": "cluster",
+      "title": { "en": "Pure-Xu K8s-Style Orchestration", "zh": "纯 Xu K8s 风格集群编排" },
+      "summary": { "en": "Declarative cluster.xun manifests, rolling updates, readiness probes, and L4 load balancing.", "zh": "声明式 cluster.xun 清单、滚动更新、就绪探针与 L4 负载均衡。" },
+      "html": {
+        "en": "<h1>Pure-Xu K8s-Style Cluster Orchestration</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">Declarative reconciliation loop, anti-affinity scheduling, rolling updates, and built-in M:N L4 Round-Robin TCP load balancing inside the same binary.</p><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>cluster-quickstart.sh</span><a href=\"/docs/overview/\">Full Docs →</a></div><pre><code>xubox apply -f examples/cluster.xun\nxubox get all\nxubox scale web 4\nxubox describe web\nxubox cluster init --name dev-cluster\n# On worker node:\nxubox cluster join http://&lt;LEADER_IP&gt;:23750 --token &lt;TOKEN&gt; --advertise http://&lt;WORKER_IP&gt;:23750</code></pre></section>",
+        "zh": "<h1>纯 Xu K8s 风格集群编排</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">在同一个单二进制内提供期望状态调谐循环、反亲和调度、滚动更新与内置 M:N L4 轮询 TCP 负载均衡。</p><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>cluster-quickstart.sh</span><a href=\"/zh/docs/overview/\">完整文档 →</a></div><pre><code>xubox apply -f examples/cluster.xun\nxubox get all\nxubox scale web 4\nxubox describe web\nxubox cluster init --name dev-cluster\n# 在工作节点执行：\nxubox cluster join http://&lt;LEADER_IP&gt;:23750 --token &lt;TOKEN&gt; --advertise http://&lt;WORKER_IP&gt;:23750</code></pre></section>"
+      }
+    },
+    {
+      "slug": "install",
+      "title": { "en": "Install XuBox (CLI & Desktop)", "zh": "下载与构建 XuBox（CLI 与桌面端）" },
+      "summary": { "en": "Multi-platform CLI (8 targets) and native zero-WebView Desktop packages.", "zh": "支持 8 大目标 CLI 与 6 大目标零 WebView 桌面安装包。" },
+      "html": {
+        "en": "<h1>Install &amp; Build XuBox</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">Prebuilt CLI and Desktop packages with <code>SHA256SUMS.txt</code> are published on <a href=\"https://github.com/xulang-org/xubox/releases\">GitHub Releases</a>.</p><div class=\"table-scroll\"><table><thead><tr><th>Target</th><th>CLI Binary</th><th>Desktop GUI</th></tr></thead><tbody><tr><td><code>macos-arm64</code> / <code>macos-x64</code></td><td><code>xubox-macos-*</code></td><td><code>XuBox.app</code></td></tr><tr><td><code>linux-x64</code> / <code>linux-arm64</code></td><td><code>xubox-linux-*</code></td><td><code>xubox-desktop</code></td></tr><tr><td><code>linux-riscv64</code> / <code>linux-loongarch64</code></td><td><code>xubox-linux-*</code></td><td>—</td></tr><tr><td><code>windows-x64</code> / <code>windows-arm64</code></td><td><code>xubox-windows-*.exe</code></td><td><code>XuBox.exe</code></td></tr></tbody></table></div><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>build-from-source.sh</span><a href=\"https://github.com/xulang-org/xubox\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub ↗</a></div><pre><code>git clone https://github.com/xulang-org/xubox &amp;&amp; cd xubox\nmake check &amp;&amp; make build &amp;&amp; make app\nmake test</code></pre></section>",
+        "zh": "<h1>下载与构建 XuBox</h1><p class=\"xu-hero-lead\" style=\"margin:0 0 24px;max-width:none;\">含 <code>SHA256SUMS.txt</code> 校验的预编译 CLI 与桌面包发布在 <a href=\"https://github.com/xulang-org/xubox/releases\">GitHub Releases</a>。</p><div class=\"table-scroll\"><table><thead><tr><th>目标平台</th><th>CLI 二进制</th><th>桌面 GUI</th></tr></thead><tbody><tr><td><code>macos-arm64</code> / <code>macos-x64</code></td><td><code>xubox-macos-*</code></td><td><code>XuBox.app</code></td></tr><tr><td><code>linux-x64</code> / <code>linux-arm64</code></td><td><code>xubox-linux-*</code></td><td><code>xubox-desktop</code></td></tr><tr><td><code>linux-riscv64</code> / <code>linux-loongarch64</code></td><td><code>xubox-linux-*</code></td><td>—</td></tr><tr><td><code>windows-x64</code> / <code>windows-arm64</code></td><td><code>xubox-windows-*.exe</code></td><td><code>XuBox.exe</code></td></tr></tbody></table></div><section class=\"xu-panel\"><div class=\"xu-panel-head\"><span>build-from-source.sh</span><a href=\"https://github.com/xulang-org/xubox\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub ↗</a></div><pre><code>git clone https://github.com/xulang-org/xubox &amp;&amp; cd xubox\nmake check &amp;&amp; make build &amp;&amp; make app\nmake test</code></pre></section>"
+      }
+    }
+  ]
+}
