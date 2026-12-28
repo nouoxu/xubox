@@ -8,6 +8,7 @@
 #os
 #path/filepath
 #strings
+#sync/singleflight
 
 const MAX_TAR_ENTRIES = 100000
 
@@ -187,29 +188,63 @@ pub fn layer_diff_dir(root &string, chain_id &string) string {
     << core.path_join2(root, &sub)
 }
 
+fn is_layer_extracted_ready(ddir &string, done_marker &string) bool {
+    if !os.is_dir(strings.clone(ddir)) { << false }
+    st := core.try_stat_ex(done_marker)
+    << !st.is_dir && st.size >= 2
+}
+
 pub fn ensure_layer_extracted(root &string, blob_digest &string, chain_id &string) string {
     if core.strip_sha256_prefix(chain_id) == "invalid_non_hex_digest" {
         >> errors.new("invalid layer chain_id: " + *chain_id)
     }
     ddir := layer_diff_dir(root, chain_id)
     done_marker := ddir + "/../.extracted"
-    if os.is_dir(strings.clone(&ddir)) {
-        _ := core.try_read_str(&done_marker)
-        st := core.try_stat_ex(&done_marker)
-        if !st.is_dir && st.size >= 0 {
-            if core.try_read_str(&done_marker).len >= 0 {
-                << strings.clone(&ddir)
-            }
-        }
+    if is_layer_extracted_ready(&ddir, &done_marker) {
+        << strings.clone(&ddir)
     }
-    raw := store_get_blob(root, blob_digest) >>>
+    lk := core.acquire_layer_lock(root, chain_id) >>>
+    if is_layer_extracted_ready(&ddir, &done_marker) {
+        lk.release()
+        << strings.clone(&ddir)
+    }
+    raw := store_get_blob(root, blob_digest) >>> (e) {
+        lk.release()
+        >> e
+    }
     $whs := []string{}
     _ := core.try_remove_all(&ddir)
-    os.mkdir_all(strings.clone(&ddir)) >>>
-    _ := unpack_oci_layer_tar(&raw, &ddir, false, $&whs) >>>
-    wh_txt := strings.join(whs, "\n")
+    os.mkdir_all(strings.clone(&ddir)) >>> (e) {
+        lk.release()
+        >> e
+    }
+    _ := unpack_oci_layer_tar(&raw, &ddir, false, $&whs) >>> (e) {
+        lk.release()
+        >> e
+    }
+    wh_txt := "ok\n" + strings.join(whs, "\n")
     _ := core.try_write_str(&done_marker, &wh_txt)
+    lk.release()
     << ddir
+}
+
+fn try_ensure_layer_extracted_err(root &string, blob_digest &string, chain_id &string, err_out $&string) string {
+    << ensure_layer_extracted(root, blob_digest, chain_id) >>> (e) {
+        *err_out = e.msg()
+        << ""
+    }
+}
+
+pub fn ensure_layer_extracted_coalesced(fg $&OciFlightGroup, root &string, blob_digest &string, chain_id &string) singleflight.Result {
+    key := "layer:" + *chain_id
+    t := oci_flight_begin(fg, key)
+    if !t.is_leader {
+        << singleflight.Result{val: t.res.val + "", err: t.res.err + "", shared: t.res.shared}
+    }
+    $err_s := ""
+    ddir := try_ensure_layer_extracted_err(root, blob_digest, chain_id, $&err_s)
+    shared := oci_flight_end(fg, &t, ddir + "", err_s + "")
+    << singleflight.Result{val: ddir, err: err_s, shared: shared}
 }
 
 pub fn compute_chain_id(parent_chain &string, diff_id &string) string {

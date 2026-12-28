@@ -2,6 +2,7 @@
 
 #crypto/rand
 #ffi
+#os
 
 // VirtIO-MMIO v2 constants
 const VMM_VIO_MAGIC = 0x74726976
@@ -14,11 +15,23 @@ const VMM_VIO_F_VERSION_1_HI = 1 // bit 32
 
 const VMM_VIO_BLK_T_IN = 0
 
+const VMM_VIO_BLK_T_OUT = 1
+
+const VMM_VIO_BLK_T_FLUSH = 4
+
 const VMM_VIO_BLK_T_GET_ID = 8
 
 const VMM_VIO_BLK_S_OK = 0
 
+const VMM_VIO_BLK_S_IOERR = 1
+
 const VMM_VIO_BLK_S_UNSUPP = 2
+
+const VMM_VIO_BLK_F_FLUSH = 512 // bit 9
+
+pub const MAX_VIO_CHAIN_BYTES = 4194304 // 4 MiB descriptor chain cap
+
+const MAX_VIO_NOTIFY_BATCH = 256
 
 // ===== Modern VirtIO-MMIO v2 Transport & Split Virtqueue =====
 
@@ -94,6 +107,10 @@ pub fn new_virtio_mmio_dev(device_id int, irq_intid int, feat_lo int, num_queues
         q1: empty_vq(256),
         num_queues: num_queues
     }
+}
+
+pub fn vio_guest_ptr_null() c_ptr {
+    << ffi.null()
 }
 
 pub fn vio_guest_ptr(ram_hva c_ptr, ram_base int, ram_size int, gpa int, sz int) c_ptr {
@@ -175,7 +192,13 @@ pub fn vio_vq_push_used(ram_hva c_ptr, ram_base int, ram_size int, q &VirtQueue,
 
 pub fn vio_read_chain_bytes(ram_hva c_ptr, ram_base int, ram_size int, reads &[]VqBufSeg) string {
     $tot := 0
-    for i in 0:reads.len { tot += reads[i].len }
+    for i in 0:reads.len {
+        slen := reads[i].len
+        if slen < 0 || slen > MAX_VIO_CHAIN_BYTES || tot + slen > MAX_VIO_CHAIN_BYTES {
+            << ""
+        }
+        tot += slen
+    }
     if tot <= 0 { << "" }
     $out := make_string(tot)
     $pos := 0
@@ -286,8 +309,17 @@ pub fn vio_mmio_write(d $&VirtioMmioDev, off int, val int) int {
         << -1
     }
     if off == 0x038 {
-        if d.queue_sel == 0 { d.q0.num = val }
-        else if d.queue_sel == 1 { d.q1.num = val }
+        if d.queue_sel == 0 {
+            $nv := val
+            if nv < 0 { nv = 0 }
+            if nv > d.q0.num_max { nv = d.q0.num_max }
+            d.q0.num = nv
+        } else if d.queue_sel == 1 {
+            $nv := val
+            if nv < 0 { nv = 0 }
+            if nv > d.q1.num_max { nv = d.q1.num_max }
+            d.q1.num = nv
+        }
         << -1
     }
     if off == 0x044 {
@@ -362,7 +394,9 @@ pub fn new_virtio_blk_dev(irq_intid int, backing_len int) VirtioMmioDev {
 
 pub fn vio_blk_process(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_size int, backing_ptr c_ptr, backing_len int) {
     $did_work := false
-    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+    $steps := 0
+    while steps < MAX_VIO_NOTIFY_BATCH && vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+        steps += 1
         ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q0)
         if !ch.valid { <- }
         did_work = true
@@ -418,6 +452,127 @@ pub fn vio_blk_process(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_size 
     }
 }
 
+// ===== VirtIO-Blk (Persistent Read-Write Host Sparse Disk Image) =====
+
+pub fn new_virtio_blk_rw_dev(irq_intid int, disk_bytes int) VirtioMmioDev {
+    sectors := disk_bytes / 512
+    $cfg := []int{}
+    for i in 0:8 {
+        cfg.push((sectors >> (i * 8)) & 255)
+    }
+    << new_virtio_mmio_dev(2, irq_intid, VMM_VIO_BLK_F_FLUSH, 1, &cfg)
+}
+
+fn try_disk_read_at(f &os.File, off int, n int, ok_out $&bool) string {
+    data := f.read_at(off, n) >>> (e) {
+        _ := e.msg()
+        *ok_out = false
+        << ""
+    }
+    *ok_out = true
+    << data
+}
+
+fn try_disk_write_at(f &os.File, off int, data &string) bool {
+    _ := f.write_at(off, data) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn try_disk_sync(f &os.File) bool {
+    _ := f.sync() >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+pub fn vio_blk_rw_process(
+    d $&VirtioMmioDev,
+    ram_hva c_ptr,
+    ram_base int,
+    ram_size int,
+    disk_file &os.File,
+    disk_bytes int
+) {
+    $did_work := false
+    $steps := 0
+    while steps < MAX_VIO_NOTIFY_BATCH && vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+        steps += 1
+        ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q0)
+        if !ch.valid { <- }
+        did_work = true
+        $tot_r := 0
+        for i in 0:ch.reads.len { tot_r += ch.reads[i].len }
+        $tot_w := 0
+        for i in 0:ch.writes.len { tot_w += ch.writes[i].len }
+        $written := 0
+        if tot_r >= 16 && tot_w >= 1 {
+            req_bytes := vio_read_chain_bytes(ram_hva, ram_base, ram_size, &ch.reads)
+            if req_bytes.len >= 16 {
+                rtype := vmm_u32_le(&req_bytes, 0)
+                sector := vmm_u64_le(&req_bytes, 8)
+                byte_off := sector * 512
+                if rtype == VMM_VIO_BLK_T_IN {
+                    data_len := tot_w - 1
+                    if byte_off < 0 || byte_off + data_len > disk_bytes {
+                        vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, data_len, VMM_VIO_BLK_S_IOERR)
+                        written = tot_w
+                    } else {
+                        $ok := false
+                        data := try_disk_read_at(disk_file, byte_off, data_len, $&ok)
+                        if ok {
+                            _ := vio_write_chain_bytes(ram_hva, ram_base, ram_size, &ch.writes, &data)
+                            vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, data_len, VMM_VIO_BLK_S_OK)
+                        } else {
+                            vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, data_len, VMM_VIO_BLK_S_IOERR)
+                        }
+                        written = tot_w
+                    }
+                } else if rtype == VMM_VIO_BLK_T_OUT {
+                    data_len := req_bytes.len - 16
+                    if byte_off < 0 || data_len < 0 || byte_off + data_len > disk_bytes {
+                        vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_IOERR)
+                        written = 1
+                    } else if data_len == 0 {
+                        vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_OK)
+                        written = 1
+                    } else {
+                        payload := req_bytes[16:req_bytes.len]
+                        if try_disk_write_at(disk_file, byte_off, &payload) {
+                            vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_OK)
+                        } else {
+                            vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_IOERR)
+                        }
+                        written = 1
+                    }
+                } else if rtype == VMM_VIO_BLK_T_FLUSH {
+                    if try_disk_sync(disk_file) {
+                        vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_OK)
+                    } else {
+                        vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_IOERR)
+                    }
+                    written = 1
+                } else if rtype == VMM_VIO_BLK_T_GET_ID {
+                    id_s := "xubox-disk"
+                    _ := vio_write_chain_bytes(ram_hva, ram_base, ram_size, &ch.writes, &id_s)
+                    vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_OK)
+                    written = tot_w
+                } else {
+                    vio_write_chain_byte_at(ram_hva, ram_base, ram_size, &ch.writes, tot_w - 1, VMM_VIO_BLK_S_UNSUPP)
+                    written = 1
+                }
+            }
+        }
+        vio_vq_push_used(ram_hva, ram_base, ram_size, &d.q0, ch.head_idx, written)
+    }
+    if did_work {
+        d.int_status = d.int_status | 1
+    }
+}
+
 // ===== VirtIO-RNG (Hardware Entropy from Xu #crypto/rand) =====
 
 pub fn new_virtio_rng_dev(irq_intid int) VirtioMmioDev {
@@ -434,7 +589,9 @@ fn try_rand_read(n int) string {
 
 pub fn vio_rng_process(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_size int) {
     $did_work := false
-    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+    $steps := 0
+    while steps < MAX_VIO_NOTIFY_BATCH && vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+        steps += 1
         ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q0)
         if !ch.valid { <- }
         did_work = true

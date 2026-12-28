@@ -1,0 +1,771 @@
+@internal/cluster
+
+#encoding/json
+#encoding/xun
+#errors
+#internal/core
+#net/http
+#strconv
+#strings
+#time
+
+// Pure-Xu Raft-lite Consensus & Automatic Leader Election
+// Based on Ongaro & Ousterhout (USENIX ATC 2014):
+// "In Search of an Understandable Consensus Algorithm (Extended Version)".
+
+pub const RAFT_FOLLOWER = "follower"
+
+pub const RAFT_CANDIDATE = "candidate"
+
+pub const RAFT_LEADER = "leader"
+
+pub const DEFAULT_ELECTION_TIMEOUT_MS = 9000
+
+const MAX_RAFT_LOG_KEEP = 64
+
+pub struct RaftLogEntry {
+    pub index int
+    pub term int
+    pub op string
+    pub state_xun string
+}
+
+pub struct RaftState {
+    pub enabled bool
+    pub node_id string
+    pub node_url string
+    pub role string
+    pub current_term int
+    pub voted_for string
+    pub leader_id string
+    pub leader_url string
+    pub commit_index int
+    pub last_applied int
+    pub last_contact_ms int
+    pub election_timeout_ms int
+    pub peers []string
+    pub log []RaftLogEntry
+}
+
+pub struct VoteReq {
+    pub term int
+    pub candidate_id string
+    pub candidate_url string
+    pub last_log_index int
+    pub last_log_term int
+}
+
+pub struct VoteResp {
+    pub term int
+    pub vote_granted bool
+}
+
+pub struct AppendReq {
+    pub term int
+    pub leader_id string
+    pub leader_url string
+    pub prev_log_index int
+    pub prev_log_term int
+    pub entries []RaftLogEntry
+    pub leader_commit int
+}
+
+pub struct AppendResp {
+    pub term int
+    pub success bool
+    pub match_index int
+}
+
+fn raft_now_ms() int {
+    << time.now() / 1000000
+}
+
+pub fn empty_raft_state() RaftState {
+    << RaftState{
+        enabled: false,
+        node_id: "",
+        node_url: "",
+        role: RAFT_FOLLOWER,
+        current_term: 0,
+        voted_for: "",
+        leader_id: "",
+        leader_url: "",
+        commit_index: 0,
+        last_applied: 0,
+        last_contact_ms: raft_now_ms(),
+        election_timeout_ms: DEFAULT_ELECTION_TIMEOUT_MS,
+        peers: []string{},
+        log: []RaftLogEntry{}
+    }
+}
+
+pub fn clone_raft_entry(e &RaftLogEntry) RaftLogEntry {
+    << RaftLogEntry{
+        index: e.index,
+        term: e.term,
+        op: e.op + "",
+        state_xun: e.state_xun + ""
+    }
+}
+
+pub fn raft_state_path(root &string) string {
+    sub := "cluster/raft.xun"
+    << core.path_join2(root, &sub)
+}
+
+pub fn acquire_raft_lock(root &string) core.StoreLock {
+    sub := "cluster"
+    cdir := core.path_join2(root, &sub)
+    _ := core.try_mkdir_all(&cdir)
+    lsub := "cluster/raft.lock"
+    << core.acquire_store_lock(core.path_join2(root, &lsub)) >>>
+}
+
+fn raft_last_log_index(rs &RaftState) int {
+    if rs.log.len == 0 { << 0 }
+    << rs.log[rs.log.len - 1].index
+}
+
+fn raft_last_log_term(rs &RaftState) int {
+    if rs.log.len == 0 { << 0 }
+    << rs.log[rs.log.len - 1].term
+}
+
+fn raft_term_at(rs &RaftState, idx int) int {
+    if idx <= 0 { << 0 }
+    for i in 0:rs.log.len {
+        if rs.log[i].index == idx { << rs.log[i].term }
+    }
+    << -1
+}
+
+pub fn raft_quorum_size(rs &RaftState) int {
+    total := 1 + rs.peers.len
+    << (total / 2) + 1
+}
+
+pub fn encode_raft_state_xun(rs &RaftState) string {
+    $d := xun.new_doc()
+    rt := d.add_dict(-1, "")
+    d.set_root(rt)
+    _ := d.add_bool(rt, "enabled", rs.enabled)
+    _ := d.add_str(rt, "node_id", rs.node_id + "")
+    _ := d.add_str(rt, "node_url", rs.node_url + "")
+    _ := d.add_str(rt, "role", rs.role + "")
+    _ := d.add_int(rt, "current_term", rs.current_term)
+    _ := d.add_str(rt, "voted_for", rs.voted_for + "")
+    _ := d.add_str(rt, "leader_id", rs.leader_id + "")
+    _ := d.add_str(rt, "leader_url", rs.leader_url + "")
+    _ := d.add_int(rt, "commit_index", rs.commit_index)
+    _ := d.add_int(rt, "last_applied", rs.last_applied)
+    _ := d.add_int(rt, "last_contact_ms", rs.last_contact_ms)
+    _ := d.add_int(rt, "election_timeout_ms", rs.election_timeout_ms)
+    pl := d.add_list(rt, "peers")
+    for i in 0:rs.peers.len {
+        _ := d.push_str(pl, rs.peers[i] + "")
+    }
+    ll := d.add_list(rt, "log")
+    for i in 0:rs.log.len {
+        en := d.push_dict(ll)
+        _ := d.add_int(en, "index", rs.log[i].index)
+        _ := d.add_int(en, "term", rs.log[i].term)
+        _ := d.add_str(en, "op", rs.log[i].op + "")
+        _ := d.add_str(en, "state_xun", rs.log[i].state_xun + "")
+    }
+    << d.to_xun()
+}
+
+pub fn load_raft_state(root &string) RaftState {
+    $rs := empty_raft_state()
+    p := raft_state_path(root)
+    raw := core.try_read_str(&p)
+    if raw.len == 0 { << rs }
+    d := xun.parse(&raw)
+    if !d.ok() { << rs }
+    rt := d.root()
+    if rt < 0 || !d.is_dict(rt) { << rs }
+    rs.enabled = core.xun_get_bool(&d, rt, "enabled", false)
+    rs.node_id = core.xun_get_str(&d, rt, "node_id", "")
+    rs.node_url = core.xun_get_str(&d, rt, "node_url", "")
+    rs.role = core.xun_get_str(&d, rt, "role", RAFT_FOLLOWER)
+    rs.current_term = core.xun_get_int(&d, rt, "current_term", 0)
+    rs.voted_for = core.xun_get_str(&d, rt, "voted_for", "")
+    rs.leader_id = core.xun_get_str(&d, rt, "leader_id", "")
+    rs.leader_url = core.xun_get_str(&d, rt, "leader_url", "")
+    rs.commit_index = core.xun_get_int(&d, rt, "commit_index", 0)
+    rs.last_applied = core.xun_get_int(&d, rt, "last_applied", 0)
+    rs.last_contact_ms = core.xun_get_int(&d, rt, "last_contact_ms", raft_now_ms())
+    rs.election_timeout_ms = core.xun_get_int(&d, rt, "election_timeout_ms", DEFAULT_ELECTION_TIMEOUT_MS)
+    rs.peers = core.xun_get_str_list(&d, rt, "peers")
+    ll := d.get(rt, "log")
+    if ll >= 0 && d.is_list(ll) {
+        for i in 0:d.count(ll) {
+            en := d.at(ll, i)
+            if !d.is_dict(en) { -> }
+            rs.log.push(RaftLogEntry{
+                index: core.xun_get_int(&d, en, "index", 0),
+                term: core.xun_get_int(&d, en, "term", 0),
+                op: core.xun_get_str(&d, en, "op", "state"),
+                state_xun: core.xun_get_str(&d, en, "state_xun", "")
+            })
+        }
+    }
+    << rs
+}
+
+pub fn save_raft_state(root &string, rs &RaftState) int {
+    sub := "cluster"
+    cdir := core.path_join2(root, &sub)
+    _ := core.try_mkdir_all(&cdir)
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&cdir, 448)
+    }
+    p := raft_state_path(root)
+    txt := encode_raft_state_xun(rs)
+    rc := core.write_text_atomic(p + "", &txt) >>>
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&p, 384) // 0600
+    }
+    << rc
+}
+
+fn try_save_raft_state(root &string, rs &RaftState) {
+    _ := save_raft_state(root, rs) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn encode_raft_status_json(rs &RaftState) string {
+    << "{\"Enabled\":" + core.bool_to_str(rs.enabled) +
+       ",\"NodeId\":" + json.quote(&rs.node_id) +
+       ",\"Role\":" + json.quote(&rs.role) +
+       ",\"Term\":" + strconv.itoa(rs.current_term) +
+       ",\"VotedFor\":" + json.quote(&rs.voted_for) +
+       ",\"LeaderId\":" + json.quote(&rs.leader_id) +
+       ",\"LeaderUrl\":" + json.quote(&rs.leader_url) +
+       ",\"CommitIndex\":" + strconv.itoa(rs.commit_index) +
+       ",\"LastApplied\":" + strconv.itoa(rs.last_applied) +
+       ",\"LogLength\":" + strconv.itoa(rs.log.len) +
+       ",\"Quorum\":" + strconv.itoa(raft_quorum_size(rs)) +
+       ",\"Peers\":" + core.json_str_arr(&rs.peers) + "}"
+}
+
+pub fn raft_init_cluster(root &string, node_id &string, advertise_url &string, peers &[]string, initial_leader bool) RaftState {
+    lk := acquire_raft_lock(root) >>>
+    $rs := empty_raft_state()
+    rs.enabled = true
+    rs.node_id = *node_id + ""
+    rs.node_url = strings.trim_right(&strings.trim_space(advertise_url), "/")
+    $clean_peers := []string{}
+    for i in 0:peers.len {
+        pu := strings.trim_right(&strings.trim_space(&peers[i]), "/")
+        if pu.len > 0 && pu != rs.node_url {
+            clean_peers.push(pu)
+        }
+    }
+    rs.peers = clean_peers
+    // Stagger election timeout slightly per node ID to reduce split votes
+    $jitter := 0
+    for i in 0:rs.node_id.len {
+        jitter = (jitter * 31 + (rs.node_id[i] & 255)) % 2500
+    }
+    rs.election_timeout_ms = DEFAULT_ELECTION_TIMEOUT_MS + jitter
+    rs.last_contact_ms = raft_now_ms()
+    if initial_leader {
+        rs.role = RAFT_LEADER
+        rs.current_term = 1
+        rs.voted_for = rs.node_id + ""
+        rs.leader_id = rs.node_id + ""
+        rs.leader_url = rs.node_url + ""
+    } else {
+        rs.role = RAFT_FOLLOWER
+        rs.current_term = 0
+    }
+    _ := save_raft_state(root, &rs) >>> (e) {
+        lk.release()
+        >> e
+    }
+    lk.release()
+    << rs
+}
+
+fn apply_committed_raft_state(root &string, state_xun &string, leader_url &string) {
+    if state_xun.len == 0 { << }
+    incoming := parse_cluster_state_xun(state_xun)
+    slk := acquire_cluster_state_lock(root) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    $local := load_cluster_state(root)
+    local.cluster_enabled = true
+    if leader_url.len > 0 {
+        local.leader_url = *leader_url + ""
+        local.role = ROLE_WORKER
+    }
+    local.namespaces = core.clone_strings(&incoming.namespaces)
+    local.configs = []ConfigItem{}
+    for i in 0:incoming.configs.len {
+        local.configs.push(clone_config_item(&incoming.configs[i]))
+    }
+    local.deployments = []DeploymentSpec{}
+    for i in 0:incoming.deployments.len {
+        local.deployments.push(clone_deployment_spec(&incoming.deployments[i]))
+    }
+    local.services = []ServiceSpec{}
+    for i in 0:incoming.services.len {
+        local.services.push(clone_service_spec(&incoming.services[i]))
+    }
+    _ := try_save_cluster_state(root, &local)
+    slk.release()
+}
+
+pub fn raft_handle_vote(root &string, req &VoteReq) VoteResp {
+    lk := acquire_raft_lock(root) >>> (e) {
+        _ := e.msg()
+        << VoteResp{term: 0, vote_granted: false}
+    }
+    $rs := load_raft_state(root)
+    if req.term < rs.current_term {
+        lk.release()
+        << VoteResp{term: rs.current_term, vote_granted: false}
+    }
+    if req.term > rs.current_term {
+        rs.current_term = req.term
+        rs.voted_for = ""
+        rs.role = RAFT_FOLLOWER
+    }
+    my_last_term := raft_last_log_term(&rs)
+    my_last_idx := raft_last_log_index(&rs)
+    log_ok := req.last_log_term > my_last_term ||
+              (req.last_log_term == my_last_term && req.last_log_index >= my_last_idx)
+    can_vote := rs.voted_for.len == 0 || rs.voted_for == req.candidate_id
+    $granted := false
+    if can_vote && log_ok {
+        rs.voted_for = req.candidate_id + ""
+        rs.role = RAFT_FOLLOWER
+        rs.last_contact_ms = raft_now_ms()
+        granted = true
+    }
+    try_save_raft_state(root, &rs)
+    lk.release()
+    << VoteResp{term: rs.current_term, vote_granted: granted}
+}
+
+fn merge_raft_log_entry(log &[]RaftLogEntry, ne &RaftLogEntry) []RaftLogEntry {
+    $replaced := false
+    $kept := []RaftLogEntry{}
+    for j in 0:log.len {
+        if log[j].index < ne.index {
+            kept.push(clone_raft_entry(&log[j]))
+        } else if log[j].index == ne.index {
+            if log[j].term != ne.term {
+                replaced = true
+                <-
+            }
+            kept.push(clone_raft_entry(&log[j]))
+            replaced = true
+            <-
+        } else {
+            <-
+        }
+    }
+    $need_update := !replaced
+    if kept.len < log.len { need_update = true }
+    if need_update {
+        kept.push(clone_raft_entry(ne))
+        << kept
+    }
+    $same := []RaftLogEntry{}
+    for j in 0:log.len {
+        same.push(clone_raft_entry(&log[j]))
+    }
+    << same
+}
+
+fn trim_raft_log(log &[]RaftLogEntry, max_keep int) []RaftLogEntry {
+    if log.len <= max_keep {
+        $same := []RaftLogEntry{}
+        for i in 0:log.len { same.push(clone_raft_entry(&log[i])) }
+        << same
+    }
+    $trimmed := []RaftLogEntry{}
+    start := log.len - max_keep
+    for i in start:log.len {
+        trimmed.push(clone_raft_entry(&log[i]))
+    }
+    << trimmed
+}
+
+pub fn raft_handle_append(root &string, req &AppendReq) AppendResp {
+    lk := acquire_raft_lock(root) >>> (e) {
+        _ := e.msg()
+        << AppendResp{term: 0, success: false, match_index: 0}
+    }
+    $rs := load_raft_state(root)
+    if req.term < rs.current_term {
+        lk.release()
+        << AppendResp{term: rs.current_term, success: false, match_index: raft_last_log_index(&rs)}
+    }
+    if req.term > rs.current_term {
+        rs.current_term = req.term
+        rs.voted_for = ""
+    }
+    rs.role = RAFT_FOLLOWER
+    rs.leader_id = req.leader_id + ""
+    rs.leader_url = req.leader_url + ""
+    rs.last_contact_ms = raft_now_ms()
+
+    // Log matching property check when prev_log_index > 0 and we have older entries
+    if req.prev_log_index > 0 && rs.log.len > 0 {
+        prev_term := raft_term_at(&rs, req.prev_log_index)
+        if prev_term >= 0 && prev_term != req.prev_log_term {
+            try_save_raft_state(root, &rs)
+            lk.release()
+            << AppendResp{term: rs.current_term, success: false, match_index: raft_last_log_index(&rs)}
+        }
+    }
+
+    // Reconcile incoming entries
+    for i in 0:req.entries.len {
+        rs.log = merge_raft_log_entry(&rs.log, &req.entries[i])
+    }
+    rs.log = trim_raft_log(&rs.log, MAX_RAFT_LOG_KEEP)
+
+    $apply_xun := ""
+    last_idx := raft_last_log_index(&rs)
+    if req.leader_commit > rs.commit_index {
+        $nc := req.leader_commit
+        if nc > last_idx && last_idx > 0 { nc = last_idx }
+        rs.commit_index = nc
+    }
+    if rs.commit_index > rs.last_applied {
+        for i in 0:rs.log.len {
+            if rs.log[i].index > rs.last_applied && rs.log[i].index <= rs.commit_index {
+                if rs.log[i].state_xun.len > 0 {
+                    apply_xun = rs.log[i].state_xun + ""
+                }
+                rs.last_applied = rs.log[i].index
+            }
+        }
+    }
+    try_save_raft_state(root, &rs)
+    lk.release()
+
+    if apply_xun.len > 0 {
+        apply_committed_raft_state(root, &apply_xun, &req.leader_url)
+    }
+    << AppendResp{term: rs.current_term, success: true, match_index: last_idx}
+}
+
+fn encode_append_req_json(req &AppendReq) string {
+    $ents := "["
+    for i in 0:req.entries.len {
+        if i > 0 { ents = ents + "," }
+        e := &req.entries[i]
+        ents = ents + "{\"index\":" + strconv.itoa(e.index) +
+               ",\"term\":" + strconv.itoa(e.term) +
+               ",\"op\":" + json.quote(&e.op) +
+               ",\"state_xun\":" + json.quote(&e.state_xun) + "}"
+    }
+    ents = ents + "]"
+    << "{\"term\":" + strconv.itoa(req.term) +
+       ",\"leader_id\":" + json.quote(&req.leader_id) +
+       ",\"leader_url\":" + json.quote(&req.leader_url) +
+       ",\"prev_log_index\":" + strconv.itoa(req.prev_log_index) +
+       ",\"prev_log_term\":" + strconv.itoa(req.prev_log_term) +
+       ",\"leader_commit\":" + strconv.itoa(req.leader_commit) +
+       ",\"entries\":" + ents + "}"
+}
+
+fn send_vote_rpc_worker(peer_url string, token string, body string, out_ch chan VoteResp) {
+    $c := http.new_client()
+    c.set_timeout(2 * 1000000000)
+    hdrs := CLUSTER_TOKEN_HEADER + ": " + token + "\r\nContent-Type: application/json\r\n"
+    r := c.do_extra("POST", strings.trim_right(&peer_url, "/") + "/xubox/v1/cluster/raft/vote", hdrs, &body) >>> (e) {
+        _ := e.msg()
+        out_ch <- VoteResp{term: 0, vote_granted: false}
+        <<
+    }
+    if r.status_code() != 200 {
+        out_ch <- VoteResp{term: 0, vote_granted: false}
+        <<
+    }
+    rb := r.body()
+    d := json.parse(&rb)
+    if !d.ok() {
+        out_ch <- VoteResp{term: 0, vote_granted: false}
+        <<
+    }
+    out_ch <- VoteResp{
+        term: core.json_get_int(&d, d.root(), "term", 0),
+        vote_granted: core.json_get_bool(&d, d.root(), "vote_granted", false)
+    }
+}
+
+fn send_append_rpc_worker(peer_url string, token string, body string, out_ch chan AppendResp) {
+    $c := http.new_client()
+    c.set_timeout(2 * 1000000000)
+    hdrs := CLUSTER_TOKEN_HEADER + ": " + token + "\r\nContent-Type: application/json\r\n"
+    r := c.do_extra("POST", strings.trim_right(&peer_url, "/") + "/xubox/v1/cluster/raft/append", hdrs, &body) >>> (e) {
+        _ := e.msg()
+        out_ch <- AppendResp{term: 0, success: false, match_index: 0}
+        <<
+    }
+    if r.status_code() != 200 {
+        out_ch <- AppendResp{term: 0, success: false, match_index: 0}
+        <<
+    }
+    rb := r.body()
+    d := json.parse(&rb)
+    if !d.ok() {
+        out_ch <- AppendResp{term: 0, success: false, match_index: 0}
+        <<
+    }
+    out_ch <- AppendResp{
+        term: core.json_get_int(&d, d.root(), "term", 0),
+        success: core.json_get_bool(&d, d.root(), "success", false),
+        match_index: core.json_get_int(&d, d.root(), "match_index", 0)
+    }
+}
+
+fn broadcast_append_peers(peers &[]string, token &string, req &AppendReq, highest_term $&int) int {
+    if peers.len == 0 { << 0 }
+    body := encode_append_req_json(req)
+    out_ch := chan AppendResp{cap: peers.len}
+    for i in 0:peers.len {
+        xu send_append_rpc_worker(peers[i] + "", *token + "", body + "", out_ch)
+    }
+    $acks := 0
+    for _ in 0:peers.len {
+        resp := <- out_ch
+        if resp.term > *highest_term { *highest_term = resp.term }
+        if resp.success { acks += 1 }
+    }
+    << acks
+}
+
+pub fn raft_propose_state(root &string, st &ClusterState) bool {
+    rs0 := load_raft_state(root)
+    if !rs0.enabled || rs0.role != RAFT_LEADER { << true }
+
+    lk := acquire_raft_lock(root) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    $rs := load_raft_state(root)
+    if !rs.enabled || rs.role != RAFT_LEADER {
+        lk.release()
+        << false
+    }
+    prev_idx := raft_last_log_index(&rs)
+    prev_term := raft_last_log_term(&rs)
+    new_idx := prev_idx + 1
+    portable_xun := encode_cluster_state_xun(st)
+    entry := RaftLogEntry{
+        index: new_idx,
+        term: rs.current_term,
+        op: "state",
+        state_xun: portable_xun
+    }
+    rs.log.push(clone_raft_entry(&entry))
+    rs.log = trim_raft_log(&rs.log, MAX_RAFT_LOG_KEEP)
+    req := AppendReq{
+        term: rs.current_term,
+        leader_id: rs.node_id + "",
+        leader_url: rs.node_url + "",
+        prev_log_index: prev_idx,
+        prev_log_term: prev_term,
+        entries: [entry],
+        leader_commit: rs.commit_index
+    }
+    peers_copy := core.clone_strings(&rs.peers)
+    quorum := raft_quorum_size(&rs)
+    my_term := rs.current_term
+    try_save_raft_state(root, &rs)
+    lk.release()
+
+    $highest := my_term
+    acks := broadcast_append_peers(&peers_copy, &st.join_token, &req, $&highest)
+    committed := (1 + acks) >= quorum
+
+    lk2 := acquire_raft_lock(root) >>> (e) {
+        _ := e.msg()
+        << committed
+    }
+    $rs2 := load_raft_state(root)
+    if highest > rs2.current_term {
+        rs2.current_term = highest
+        rs2.role = RAFT_FOLLOWER
+        rs2.voted_for = ""
+        try_save_raft_state(root, &rs2)
+        lk2.release()
+        << false
+    }
+    if committed && new_idx > rs2.commit_index {
+        rs2.commit_index = new_idx
+        rs2.last_applied = new_idx
+        rs2.last_contact_ms = raft_now_ms()
+        try_save_raft_state(root, &rs2)
+    }
+    lk2.release()
+    << committed
+}
+
+pub fn raft_tick(root &string) RaftState {
+    rs0 := load_raft_state(root)
+    if !rs0.enabled { << rs0 }
+    cst := load_cluster_state(root)
+    now_ms := raft_now_ms()
+
+    if rs0.role == RAFT_LEADER {
+        $entries := []RaftLogEntry{}
+        if rs0.log.len > 0 {
+            last_li := rs0.log.len - 1
+            entries.push(clone_raft_entry(&rs0.log[last_li]))
+        }
+        req := AppendReq{
+            term: rs0.current_term,
+            leader_id: rs0.node_id + "",
+            leader_url: rs0.node_url + "",
+            prev_log_index: raft_last_log_index(&rs0),
+            prev_log_term: raft_last_log_term(&rs0),
+            entries: entries,
+            leader_commit: rs0.commit_index
+        }
+        $highest := rs0.current_term
+        _ := broadcast_append_peers(&rs0.peers, &cst.join_token, &req, $&highest)
+        if highest > rs0.current_term {
+            lk := acquire_raft_lock(root) >>> (e) {
+                _ := e.msg()
+                << rs0
+            }
+            $rs_step := load_raft_state(root)
+            if highest > rs_step.current_term {
+                rs_step.current_term = highest
+                rs_step.role = RAFT_FOLLOWER
+                rs_step.voted_for = ""
+                try_save_raft_state(root, &rs_step)
+            }
+            lk.release()
+            << rs_step
+        }
+        << rs0
+    }
+
+    // Follower / Candidate: check election timeout
+    if now_ms - rs0.last_contact_ms < rs0.election_timeout_ms {
+        << rs0
+    }
+    lk := acquire_raft_lock(root) >>> (e) {
+        _ := e.msg()
+        << rs0
+    }
+    $rs := load_raft_state(root)
+    rs.current_term += 1
+    rs.role = RAFT_CANDIDATE
+    rs.voted_for = rs.node_id + ""
+    rs.last_contact_ms = now_ms
+    cand_term := rs.current_term
+    cand_id := rs.node_id + ""
+    cand_url := rs.node_url + ""
+    last_i := raft_last_log_index(&rs)
+    last_t := raft_last_log_term(&rs)
+    peers_copy := core.clone_strings(&rs.peers)
+    quorum := raft_quorum_size(&rs)
+    try_save_raft_state(root, &rs)
+    lk.release()
+
+    $votes := 1 // self vote
+    $highest := cand_term
+    if peers_copy.len > 0 {
+        vbody := "{\"term\":" + strconv.itoa(cand_term) +
+                 ",\"candidate_id\":" + json.quote(&cand_id) +
+                 ",\"candidate_url\":" + json.quote(&cand_url) +
+                 ",\"last_log_index\":" + strconv.itoa(last_i) +
+                 ",\"last_log_term\":" + strconv.itoa(last_t) + "}"
+        out_ch := chan VoteResp{cap: peers_copy.len}
+        for i in 0:peers_copy.len {
+            xu send_vote_rpc_worker(peers_copy[i] + "", cst.join_token + "", vbody + "", out_ch)
+        }
+        for _ in 0:peers_copy.len {
+            vr := <- out_ch
+            if vr.term > highest { highest = vr.term }
+            if vr.vote_granted && vr.term == cand_term { votes += 1 }
+        }
+    }
+
+    lk2 := acquire_raft_lock(root) >>> (e) {
+        _ := e.msg()
+        << rs
+    }
+    $rs2 := load_raft_state(root)
+    if highest > rs2.current_term {
+        rs2.current_term = highest
+        rs2.role = RAFT_FOLLOWER
+        rs2.voted_for = ""
+        try_save_raft_state(root, &rs2)
+        lk2.release()
+        << rs2
+    }
+    if rs2.current_term == cand_term && votes >= quorum {
+        rs2.role = RAFT_LEADER
+        rs2.leader_id = rs2.node_id + ""
+        rs2.leader_url = rs2.node_url + ""
+        rs2.last_contact_ms = raft_now_ms()
+        try_save_raft_state(root, &rs2)
+        lk2.release()
+
+        // Promote local cluster role to leader
+        slk := acquire_cluster_state_lock(root) >>> (e) {
+            _ := e.msg()
+            << rs2
+        }
+        $local := load_cluster_state(root)
+        local.cluster_enabled = true
+        local.role = ROLE_LEADER
+        local.leader_url = rs2.node_url + ""
+        _ := try_save_cluster_state(root, &local)
+        slk.release()
+        << rs2
+    }
+    lk2.release()
+    << rs2
+}
+
+pub fn parse_vote_req_json(d &json.Doc, rt int) VoteReq {
+    << VoteReq{
+        term: core.json_get_int(d, rt, "term", 0),
+        candidate_id: core.json_get_str(d, rt, "candidate_id", ""),
+        candidate_url: core.json_get_str(d, rt, "candidate_url", ""),
+        last_log_index: core.json_get_int(d, rt, "last_log_index", 0),
+        last_log_term: core.json_get_int(d, rt, "last_log_term", 0)
+    }
+}
+
+pub fn parse_append_req_json(d &json.Doc, rt int) AppendReq {
+    $entries := []RaftLogEntry{}
+    el := d.get(rt, "entries")
+    if el >= 0 && d.is_list(el) {
+        for i in 0:d.count(el) {
+            en := d.at(el, i)
+            if d.is_dict(en) {
+                entries.push(RaftLogEntry{
+                    index: core.json_get_int(d, en, "index", 0),
+                    term: core.json_get_int(d, en, "term", 0),
+                    op: core.json_get_str(d, en, "op", "state"),
+                    state_xun: core.json_get_str(d, en, "state_xun", "")
+                })
+            }
+        }
+    }
+    << AppendReq{
+        term: core.json_get_int(d, rt, "term", 0),
+        leader_id: core.json_get_str(d, rt, "leader_id", ""),
+        leader_url: core.json_get_str(d, rt, "leader_url", ""),
+        prev_log_index: core.json_get_int(d, rt, "prev_log_index", 0),
+        prev_log_term: core.json_get_int(d, rt, "prev_log_term", 0),
+        entries: entries,
+        leader_commit: core.json_get_int(d, rt, "leader_commit", 0)
+    }
+}

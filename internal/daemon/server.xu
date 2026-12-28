@@ -9,9 +9,100 @@ xrt #internal/runtime
 #net/http
 #os
 #path/filepath
+#rate
 #strconv
 #strings
+#sync/semaphore
+#sync/singleflight
 #time
+
+struct DaemonMetrics {
+    requests_total int
+    active_conns int
+    auth_failures_total int
+    rate_limited_total int
+    pulls_total int
+    pulls_coalesced_total int
+    tunnels_total int
+    raft_rpcs_total int
+}
+
+struct DaemonRuntime {
+    conn_sem semaphore.Weighted
+    auth_limiter rate.Limiter
+    pull_fg oci.OciFlightGroup
+    metrics chan DaemonMetrics
+}
+
+fn new_daemon_runtime() DaemonRuntime {
+    mch := chan DaemonMetrics{cap: 1}
+    mch <- DaemonMetrics{
+        requests_total: 0,
+        active_conns: 0,
+        auth_failures_total: 0,
+        rate_limited_total: 0,
+        pulls_total: 0,
+        pulls_coalesced_total: 0,
+        tunnels_total: 0,
+        raft_rpcs_total: 0
+    }
+    << DaemonRuntime{
+        conn_sem: semaphore.new_weighted(256),
+        auth_limiter: rate.new(20, 40),
+        pull_fg: oci.new_oci_flight_group(),
+        metrics: mch
+    }
+}
+
+fn metrics_inc_req(rt &DaemonRuntime) {
+    $m := <- rt.metrics
+    m.requests_total += 1
+    m.active_conns += 1
+    rt.metrics <- m
+}
+
+fn metrics_conn_close(rt &DaemonRuntime) {
+    $m := <- rt.metrics
+    if m.active_conns > 0 { m.active_conns -= 1 }
+    rt.metrics <- m
+}
+
+fn metrics_inc_auth_fail(rt &DaemonRuntime) {
+    $m := <- rt.metrics
+    m.auth_failures_total += 1
+    rt.metrics <- m
+}
+
+fn metrics_inc_rate_limited(rt &DaemonRuntime) {
+    $m := <- rt.metrics
+    m.rate_limited_total += 1
+    rt.metrics <- m
+}
+
+fn metrics_record_pull(rt &DaemonRuntime, shared bool) {
+    $m := <- rt.metrics
+    m.pulls_total += 1
+    if shared { m.pulls_coalesced_total += 1 }
+    rt.metrics <- m
+}
+
+fn metrics_inc_tunnel(rt &DaemonRuntime) {
+    $m := <- rt.metrics
+    m.tunnels_total += 1
+    rt.metrics <- m
+}
+
+fn metrics_inc_raft(rt &DaemonRuntime) {
+    $m := <- rt.metrics
+    m.raft_rpcs_total += 1
+    rt.metrics <- m
+}
+
+fn metrics_snapshot(rt &DaemonRuntime) DaemonMetrics {
+    m := <- rt.metrics
+    rt.metrics <- m
+    << m
+}
 
 fn strip_docker_api_version(path &string) string {
     // Strip leading /v1.45 or /v1.44 etc.
@@ -107,7 +198,7 @@ fn check_cluster_token(root &string, req &http.Request) bool {
     st := cluster.load_cluster_state(root)
     if st.join_token.len == 0 { << false }
     tok := strings.trim_space(&req.header(cluster.CLUSTER_TOKEN_HEADER))
-    << tok == st.join_token
+    << core.constant_time_token_eq(&tok, &st.join_token)
 }
 
 fn is_authorized_api_request(root &string, req &http.Request) bool {
@@ -189,6 +280,7 @@ fn cluster_reconcile_loop(root string, proxy string, lb_notify_ch chan int, stop
             }
         }
         if quit { <- }
+        _ := cluster.raft_tick(&root)
         cluster.send_worker_heartbeat_once(&root)
         st := cluster.load_cluster_state(&root)
         if st.deployments.len > 0 || st.replicas.len > 0 {
@@ -198,9 +290,25 @@ fn cluster_reconcile_loop(root string, proxy string, lb_notify_ch chan int, stop
     }
 }
 
-fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) {
+fn handle_daemon_conn_entry(fd int, root string, proxy string, lb_notify_ch chan int, rt DaemonRuntime) {
+    $rt_mut := rt
+    permit := core.try_acquire_sem_permit(rt_mut.conn_sem)
+    if !permit.active {
+        permit.release()
+        daemon_write_err(fd, 503, "server busy: max concurrent API connections reached")
+        core.try_net_close(fd)
+        <<
+    }
+    metrics_inc_req(&rt_mut)
+    handle_daemon_conn(fd, root, proxy, lb_notify_ch, $&rt_mut)
+    metrics_conn_close(&rt_mut)
+    permit.release()
+}
+
+fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int, rt $&DaemonRuntime) {
+    core.tune_tcp_fd(fd)
     $req := http.new_request()
-    rc := req.read_timeout(fd, 60 * 1000000000) >>> (e) {
+    rc := req.read_timeout(fd, 15 * 1000000000) >>> (e) {
         _ := e.msg()
         core.try_net_close(fd)
         <<
@@ -226,13 +334,58 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
         <<
     }
     if !is_authorized_api_request(&root, &req) {
-        daemon_write_err(fd, 401, "unauthorized: valid X-XuBox-Token or Bearer token required")
+        metrics_inc_auth_fail(rt)
+        if !rt.auth_limiter.allow() {
+            metrics_inc_rate_limited(rt)
+            daemon_write_err(fd, 429, "too many failed authentication attempts; rate limited")
+        } else {
+            daemon_write_err(fd, 401, "unauthorized: valid X-XuBox-Token or Bearer token required")
+        }
+        core.try_net_close(fd)
+        <<
+    }
+
+    // 1b. Live telemetry metrics (Prometheus text & JSON)
+    if path == "/metrics" && method == "GET" {
+        m := metrics_snapshot(rt)
+        prom := "# TYPE xubox_api_requests_total counter\n" +
+                "xubox_api_requests_total " + strconv.itoa(m.requests_total) + "\n" +
+                "# TYPE xubox_api_active_connections gauge\n" +
+                "xubox_api_active_connections " + strconv.itoa(m.active_conns) + "\n" +
+                "# TYPE xubox_api_auth_failures_total counter\n" +
+                "xubox_api_auth_failures_total " + strconv.itoa(m.auth_failures_total) + "\n" +
+                "# TYPE xubox_api_rate_limited_total counter\n" +
+                "xubox_api_rate_limited_total " + strconv.itoa(m.rate_limited_total) + "\n" +
+                "# TYPE xubox_oci_pulls_total counter\n" +
+                "xubox_oci_pulls_total " + strconv.itoa(m.pulls_total) + "\n" +
+                "# TYPE xubox_oci_pulls_coalesced_total counter\n" +
+                "xubox_oci_pulls_coalesced_total " + strconv.itoa(m.pulls_coalesced_total) + "\n" +
+                "# TYPE xubox_tunnels_total counter\n" +
+                "xubox_tunnels_total " + strconv.itoa(m.tunnels_total) + "\n" +
+                "# TYPE xubox_raft_rpcs_total counter\n" +
+                "xubox_raft_rpcs_total " + strconv.itoa(m.raft_rpcs_total) + "\n"
+        _ := core.try_http_write(fd, 200, "text/plain; version=0.0.4; charset=utf-8", &prom)
+        core.try_net_close(fd)
+        <<
+    }
+    if path == "/xubox/v1/metrics" && method == "GET" {
+        m := metrics_snapshot(rt)
+        body := "{\"requests_total\":" + strconv.itoa(m.requests_total) +
+                ",\"active_connections\":" + strconv.itoa(m.active_conns) +
+                ",\"auth_failures_total\":" + strconv.itoa(m.auth_failures_total) +
+                ",\"rate_limited_total\":" + strconv.itoa(m.rate_limited_total) +
+                ",\"oci_pulls_total\":" + strconv.itoa(m.pulls_total) +
+                ",\"oci_pulls_coalesced_total\":" + strconv.itoa(m.pulls_coalesced_total) +
+                ",\"tunnels_total\":" + strconv.itoa(m.tunnels_total) +
+                ",\"raft_rpcs_total\":" + strconv.itoa(m.raft_rpcs_total) + "}"
+        daemon_write_json(fd, 200, body)
         core.try_net_close(fd)
         <<
     }
 
     // 2. HTTP 101 raw TCP tunnel for host <-> micro-VM port forwarding (SSRF-locked)
     if path == "/xubox/v1/tunnel" {
+        metrics_inc_tunnel(rt)
         target := req.query_value("target")
         if target.len == 0 {
             daemon_write_err(fd, 400, "missing target query parameter")
@@ -502,17 +655,65 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
         d := json.parse(&b)
         $cname := "xubox-cluster"
         $aurl := ""
+        $peers := []string{}
         if d.ok() {
             c2 := core.json_get_str(&d, d.root(), "cluster_name", "")
             if c2.len > 0 { cname = c2 }
             aurl = core.json_get_str(&d, d.root(), "advertise_url", "")
+            peers = core.json_get_str_list(&d, d.root(), "peers")
         }
-        st := cluster.init_leader_cluster(&root, cname, aurl) >>> (e) {
+        st := cluster.init_leader_cluster_with_peers(&root, cname, aurl, &peers) >>> (e) {
             daemon_write_err(fd, 500, e.msg())
             core.try_net_close(fd)
             <<
         }
         daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+        core.try_net_close(fd)
+        <<
+    }
+    if path == "/xubox/v1/cluster/raft/status" && method == "GET" {
+        rs := cluster.load_raft_state(&root)
+        daemon_write_json(fd, 200, cluster.encode_raft_status_json(&rs))
+        core.try_net_close(fd)
+        <<
+    }
+    if path == "/xubox/v1/cluster/raft/vote" && method == "POST" {
+        if !check_cluster_token(&root, &req) {
+            daemon_write_err(fd, 401, "invalid cluster token")
+            core.try_net_close(fd)
+            <<
+        }
+        metrics_inc_raft(rt)
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            core.try_net_close(fd)
+            <<
+        }
+        vreq := cluster.parse_vote_req_json(&d, d.root())
+        vresp := cluster.raft_handle_vote(&root, &vreq)
+        daemon_write_json(fd, 200, "{\"term\":" + strconv.itoa(vresp.term) + ",\"vote_granted\":" + core.bool_to_str(vresp.vote_granted) + "}")
+        core.try_net_close(fd)
+        <<
+    }
+    if path == "/xubox/v1/cluster/raft/append" && method == "POST" {
+        if !check_cluster_token(&root, &req) {
+            daemon_write_err(fd, 401, "invalid cluster token")
+            core.try_net_close(fd)
+            <<
+        }
+        metrics_inc_raft(rt)
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            core.try_net_close(fd)
+            <<
+        }
+        areq := cluster.parse_append_req_json(&d, d.root())
+        aresp := cluster.raft_handle_append(&root, &areq)
+        daemon_write_json(fd, 200, "{\"term\":" + strconv.itoa(aresp.term) + ",\"success\":" + core.bool_to_str(aresp.success) + ",\"match_index\":" + strconv.itoa(aresp.match_index) + "}")
         core.try_net_close(fd)
         <<
     }
@@ -567,7 +768,8 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
             running_pods: 0,
             status: cluster.NODE_READY,
             last_heartbeat_sec: time.now_time().sec,
-            labels: []core.KeyVal{}
+            labels: []core.KeyVal{},
+            pq_ek_hex: core.json_get_str(&d, d.root(), "pq_ek_hex", "")
         }
         reg := cluster.register_or_heartbeat_worker(&root, &tok, &w) >>> (e) {
             daemon_write_err(fd, 401, e.msg())
@@ -611,9 +813,48 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
         spec.limits.memory_bytes = core.json_get_int(&d, rt, "memory_bytes", 0)
         spec.limits.cpus_milli = core.json_get_int(&d, rt, "cpus_milli", 0)
         spec.limits.pids_limit = core.json_get_int(&d, rt, "pids_limit", 0)
-        // Materialize config_files pushed by leader
+        spec.limits.io_read_bps = core.json_get_int(&d, rt, "io_read_bps", 0)
+        spec.limits.io_write_bps = core.json_get_int(&d, rt, "io_write_bps", 0)
+        // Unwrap ML-KEM-768 + ChaCha20-Poly1305 post-quantum payload envelope when present
+        pq_env := core.json_get_str(&d, rt, "pq_envelope", "")
+        if pq_env.len > 0 {
+            pt_json := cluster.pq_open_on_worker(&root, &spec.name, &pq_env) >>> (e) {
+                daemon_write_err(fd, 400, "failed to decrypt post-quantum dispatch envelope: " + e.msg())
+                core.try_net_close(fd)
+                <<
+            }
+            pd := json.parse(&pt_json)
+            if pd.ok() && pd.root() >= 0 && pd.is_dict(pd.root()) {
+                spec.env = core.json_get_str_list(&pd, pd.root(), "env")
+                pcf_n := pd.get(pd.root(), "config_files")
+                if pcf_n >= 0 && pd.is_list(pcf_n) {
+                    msub := "cluster/mounts/agent_" + spec.name
+                    mdir := core.path_join2(&root, &msub)
+                    _ := core.try_remove_all(&mdir)
+                    _ := core.try_mkdir_all(&mdir)
+                    for i in 0:pd.count(pcf_n) {
+                        it := pd.at(pcf_n, i)
+                        ck := core.json_get_str(&pd, it, "key", "cfg")
+                        ct := core.json_get_str(&pd, it, "target", "")
+                        cc := core.json_get_str(&pd, it, "content", "")
+                        if ct.len > 0 {
+                            fp := mdir + "/" + strconv.itoa(i) + "_" + filepath.base(&ck)
+                            _ := core.try_write_str(&fp, &cc)
+                            is_sec := core.json_get_bool(&pd, it, "is_secret", false)
+                            if is_sec {
+                                _ := core.try_chmod(&fp, 384)
+                            } else {
+                                _ := core.try_chmod(&fp, 420)
+                            }
+                            spec.volumes.push(core.VolumeMount{source: fp, target: ct, read_only: true, is_named: false})
+                        }
+                    }
+                }
+            }
+        }
+        // Materialize plaintext config_files pushed by legacy leader (when no PQ envelope)
         cf_n := d.get(rt, "config_files")
-        if cf_n >= 0 && d.is_list(cf_n) {
+        if pq_env.len == 0 && cf_n >= 0 && d.is_list(cf_n) {
             msub := "cluster/mounts/agent_" + spec.name
             mdir := core.path_join2(&root, &msub)
             _ := core.try_remove_all(&mdir)
@@ -626,7 +867,12 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
                 if ct.len > 0 {
                     fp := mdir + "/" + strconv.itoa(i) + "_" + filepath.base(&ck)
                     _ := core.try_write_str(&fp, &cc)
-                    _ := core.try_chmod(&fp, 420)
+                    is_sec := core.json_get_bool(&d, it, "is_secret", false)
+                    if is_sec {
+                        _ := core.try_chmod(&fp, 384) // 0600 secret file
+                    } else {
+                        _ := core.try_chmod(&fp, 420)
+                    }
                     spec.volumes.push(core.VolumeMount{source: fp, target: ct, read_only: true, is_named: false})
                 }
             }
@@ -674,7 +920,7 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
             core.try_net_close(fd)
             <<
         }
-        st := core.load_container_state(&root, &id)
+        st := xrt.heal_container_state_if_dead(&root, &id)
         daemon_write_json(fd, 200, "{\"Id\":" + json.quote(&id) + ",\"Status\":" + json.quote(&st.status) + ",\"IpAddr\":" + json.quote(&st.ip_addr) + "}")
         core.try_net_close(fd)
         <<
@@ -722,7 +968,7 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
         cids := core.list_container_ids(&root)
         $running := 0
         for i in 0:cids.len {
-            st := core.load_container_state(&root, &cids[i])
+            st := xrt.heal_container_state_if_dead(&root, &cids[i])
             if st.status == core.CTR_RUNNING { running += 1 }
         }
         body := "{\"Name\":\"xubox\",\"ServerVersion\":" + json.quote(&core.XUBOX_VERSION) +
@@ -772,11 +1018,13 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
             core.try_net_close(fd)
         <<
         }
-        im := oci.registry_pull(&root, &ref_s, &arch_s, &proxy) >>> (e) {
+        $was_shared := false
+        im := oci.registry_pull_coalesced($&rt.pull_fg, &root, &ref_s, &arch_s, &proxy, $&was_shared) >>> (e) {
             daemon_write_err(fd, 500, e.msg())
             core.try_net_close(fd)
         <<
         }
+        metrics_record_pull(rt, was_shared)
         daemon_write_json(fd, 200, core.encode_image_summary_json(&im))
         core.try_net_close(fd)
         <<
@@ -803,7 +1051,7 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
             id := cids[i] + ""
             sp := core.load_container_spec(&root, &id) >>> (e) { _ := e.msg()
         -> }
-            st := core.load_container_state(&root, &id)
+            st := xrt.heal_container_state_if_dead(&root, &id)
             if !all && st.status != core.CTR_RUNNING && path == "/containers/json" && req.query_value("all").len > 0 {
                 ->
             }
@@ -862,6 +1110,8 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
         spec.limits.memory_bytes = core.json_get_int(&d, rt, "memory_bytes", 0)
         spec.limits.cpus_milli = core.json_get_int(&d, rt, "cpus_milli", 0)
         spec.limits.pids_limit = core.json_get_int(&d, rt, "pids_limit", 0)
+        spec.limits.io_read_bps = core.json_get_int(&d, rt, "io_read_bps", 0)
+        spec.limits.io_write_bps = core.json_get_int(&d, rt, "io_write_bps", 0)
         p_strs := core.json_get_str_list(&d, rt, "ports")
         for i in 0:p_strs.len {
             pm := core.try_parse_port_spec(&p_strs[i])
@@ -1287,6 +1537,7 @@ pub fn serve_daemon(root string, listen_addr string, unix_path string, proxy str
     }
     lb_notify_ch := chan int{cap: 16}
     bg_stop_ch := chan int{cap: 2}
+    rt := new_daemon_runtime()
     xu run_lb_actor_bg(root + "", lb_notify_ch, bg_stop_ch)
     xu cluster_reconcile_loop(root + "", proxy + "", lb_notify_ch, bg_stop_ch)
     select {
@@ -1314,7 +1565,7 @@ pub fn serve_daemon(root string, listen_addr string, unix_path string, proxy str
             time.sleep(10 * 1000000)
             ->
         }
-        xu handle_daemon_conn(cfd, root + "", proxy + "", lb_notify_ch)
+        xu handle_daemon_conn_entry(cfd, root + "", proxy + "", lb_notify_ch, rt)
     }
     select { bg_stop_ch <- 1 { } else { } }
     select { bg_stop_ch <- 1 { } else { } }

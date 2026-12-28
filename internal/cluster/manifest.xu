@@ -300,6 +300,10 @@ pub fn parse_cluster_manifest(raw &string, base_dir &string) ClusterManifest {
                 cs := strings.trim_space(&core.xun_get_str(&d, lim, "cpus", ""))
                 if cs.len > 0 { dep.limits.cpus_milli = core.try_parse_cpus(&cs, 0) }
                 dep.limits.pids_limit = core.xun_get_int(&d, lim, "pids", core.xun_get_int(&d, lim, "pids_limit", 0))
+                irs := strings.trim_space(&core.xun_get_str(&d, lim, "io_read_bps", ""))
+                if irs.len > 0 && irs != "0" { dep.limits.io_read_bps = core.try_parse_bytes(&irs, 0) }
+                iws := strings.trim_space(&core.xun_get_str(&d, lim, "io_write_bps", ""))
+                if iws.len > 0 && iws != "0" { dep.limits.io_write_bps = core.try_parse_bytes(&iws, 0) }
             }
             mf.deployments.push(dep)
         }
@@ -428,6 +432,8 @@ pub fn encode_cluster_state_xun(st &ClusterState) string {
         _ := d.add_int(lim, "memory_bytes", dep.limits.memory_bytes)
         _ := d.add_int(lim, "cpus_milli", dep.limits.cpus_milli)
         _ := d.add_int(lim, "pids_limit", dep.limits.pids_limit)
+        _ := d.add_int(lim, "io_read_bps", dep.limits.io_read_bps)
+        _ := d.add_int(lim, "io_write_bps", dep.limits.io_write_bps)
         pr := d.add_dict(dn, "probe")
         _ := d.add_str(pr, "kind", dep.probe.kind + "")
         _ := d.add_str(pr, "path", dep.probe.path + "")
@@ -490,6 +496,7 @@ pub fn encode_cluster_state_xun(st &ClusterState) string {
         _ := d.add_int(nn, "running_pods", nd.running_pods)
         _ := d.add_str(nn, "status", nd.status + "")
         _ := d.add_int(nn, "last_heartbeat_sec", nd.last_heartbeat_sec)
+        _ := d.add_str(nn, "pq_ek_hex", nd.pq_ek_hex + "")
         add_kv_dict($&d, nn, "labels", &nd.labels)
     }
     << d.to_xun()
@@ -601,6 +608,8 @@ pub fn parse_cluster_state_xun(raw &string) ClusterState {
                 dep.limits.memory_bytes = core.xun_get_int(&d, lim, "memory_bytes", 0)
                 dep.limits.cpus_milli = core.xun_get_int(&d, lim, "cpus_milli", 0)
                 dep.limits.pids_limit = core.xun_get_int(&d, lim, "pids_limit", 0)
+                dep.limits.io_read_bps = core.xun_get_int(&d, lim, "io_read_bps", 0)
+                dep.limits.io_write_bps = core.xun_get_int(&d, lim, "io_write_bps", 0)
             }
             st.deployments.push(dep)
         }
@@ -666,7 +675,8 @@ pub fn parse_cluster_state_xun(raw &string) ClusterState {
                 running_pods: core.xun_get_int(&d, nn, "running_pods", 0),
                 status: core.xun_get_str(&d, nn, "status", NODE_READY),
                 last_heartbeat_sec: core.xun_get_int(&d, nn, "last_heartbeat_sec", 0),
-                labels: read_kv_dict(&d, d.get(nn, "labels"))
+                labels: read_kv_dict(&d, d.get(nn, "labels")),
+                pq_ek_hex: core.xun_get_str(&d, nn, "pq_ek_hex", "")
             })
         }
     }
@@ -679,16 +689,70 @@ pub fn load_cluster_state(root &string) ClusterState {
     if raw.len == 0 {
         << empty_cluster_state()
     }
-    << parse_cluster_state_xun(&raw)
+    $st := parse_cluster_state_xun(&raw)
+    st.configs = open_cluster_configs_in_mem(root, &st.configs)
+    << st
+}
+
+pub fn encode_cluster_state_redacted_xun(st &ClusterState) string {
+    $red := clone_cluster_state_shallow(st)
+    red.configs = redact_cluster_configs_for_view(&st.configs)
+    << encode_cluster_state_xun(&red)
+}
+
+pub fn clone_cluster_state_shallow(st &ClusterState) ClusterState {
+    $cfgs := []ConfigItem{}
+    for i in 0:st.configs.len { cfgs.push(clone_config_item(&st.configs[i])) }
+    $deps := []DeploymentSpec{}
+    for i in 0:st.deployments.len { deps.push(clone_deployment_spec(&st.deployments[i])) }
+    $reps := []ReplicaInfo{}
+    for i in 0:st.replicas.len { reps.push(clone_replica_info(&st.replicas[i])) }
+    $svcs := []ServiceSpec{}
+    for i in 0:st.services.len { svcs.push(clone_service_spec(&st.services[i])) }
+    $nds := []ClusterNode{}
+    for i in 0:st.nodes.len { nds.push(clone_cluster_node(&st.nodes[i])) }
+    << ClusterState{
+        cluster_enabled: st.cluster_enabled,
+        role: st.role + "",
+        cluster_name: st.cluster_name + "",
+        node_id: st.node_id + "",
+        node_name: st.node_name + "",
+        advertise_url: st.advertise_url + "",
+        leader_url: st.leader_url + "",
+        join_token: st.join_token + "",
+        namespaces: core.clone_strings(&st.namespaces),
+        configs: cfgs,
+        deployments: deps,
+        replicas: reps,
+        services: svcs,
+        nodes: nds
+    }
+}
+
+pub fn acquire_cluster_state_lock(root &string) core.StoreLock {
+    sub := "cluster"
+    cdir := core.path_join2(root, &sub)
+    _ := core.try_mkdir_all(&cdir)
+    lsub := "cluster/state.lock"
+    << core.acquire_store_lock(core.path_join2(root, &lsub)) >>>
 }
 
 pub fn save_cluster_state(root &string, st &ClusterState) int {
     sub := "cluster"
     cdir := core.path_join2(root, &sub)
     _ := core.try_mkdir_all(&cdir)
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&cdir, 448) // 0700
+    }
     p := cluster_state_path(root)
-    txt := encode_cluster_state_xun(st)
-    << core.write_text_atomic(p, &txt) >>>
+    $sealed := clone_cluster_state_shallow(st)
+    sealed.configs = seal_cluster_configs_for_disk(root, &st.configs)
+    txt := encode_cluster_state_xun(&sealed)
+    rc := core.write_text_atomic(p + "", &txt) >>>
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&p, 384) // 0600 (protects join_token & secrets)
+    }
+    << rc
 }
 
 pub fn try_save_cluster_state(root &string, st &ClusterState) int {

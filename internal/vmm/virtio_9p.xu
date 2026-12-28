@@ -804,7 +804,9 @@ pub fn p9_test_dispatch(st $&P9State, req &string) string {
 
 pub fn vio_9p_process(d $&VirtioMmioDev, st $&P9State, ram_hva c_ptr, ram_base int, ram_size int) {
     $did_work := false
-    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+    $steps := 0
+    while steps < MAX_VIO_NOTIFY_BATCH && vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+        steps += 1
         ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q0)
         if !ch.valid { <- }
         did_work = true

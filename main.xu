@@ -27,7 +27,7 @@ fn main() int {
             i += 1
         }
         if id.len == 0 { << 1 }
-        _ := xrt.linux_run_container_sync(&root, &id, true) >>> (e) {
+        _ := xrt.linux_run_supervised_shim(&root, &id) >>> (e) {
             eprintln(e.msg())
             << 1
         }

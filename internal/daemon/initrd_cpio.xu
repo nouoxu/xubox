@@ -112,10 +112,6 @@ pub fn microvm_init_script() string {
        "mount -t devpts devpts /dev/pts\n" +
        "mount -t tmpfs tmpfs /dev/shm\n" +
        "mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true\n" +
-       "mount -t tmpfs -o size=75% tmpfs /var/lib/xubox\n" +
-       "chmod 700 /var/lib/xubox /host 2>/dev/null || true\n" +
-       "if [ -f /etc/xubox.token ]; then mv /etc/xubox.token /var/lib/xubox/machine_vm.token && chmod 600 /var/lib/xubox/machine_vm.token; fi\n" +
-       "if [ -f /etc/xubox.xun ]; then mv /etc/xubox.xun /var/lib/xubox/config.xun && chmod 600 /var/lib/xubox/config.xun; fi\n" +
        "# 1. Load boot block/fs drivers from initial initramfs BEFORE mounting modloop\n" +
        "for m in virtio_pci virtio_mmio virtio_blk squashfs loop; do modprobe \"$m\" 2>/dev/null || true; done\n" +
        "# 2. Mount Alpine modloop-virt squashfs and replace /lib/modules directory with symlink\n" +
@@ -124,9 +120,20 @@ pub fn microvm_init_script() string {
        "  rm -rf /lib/modules\n" +
        "  ln -s /.modloop/modules /lib/modules\n" +
        "fi\n" +
-       "# 3. Load container/network/9p drivers\n" +
-       "for m in virtio_net overlay veth bridge af_packet 9pnet_virtio 9p; do modprobe \"$m\" 2>/dev/null || true; done\n" +
-       "# 4. Mount macOS /Users host share over Virtio-9p\n" +
+       "# 3. Load filesystem/container/network/9p drivers\n" +
+       "for m in ext4 mbcache jbd2 crc16 crc32c_generic virtio_net overlay veth bridge af_packet 9pnet_virtio 9p; do modprobe \"$m\" 2>/dev/null || true; done\n" +
+       "# 4. Mount persistent RW ext2/ext4 disk (/dev/vdb) onto /var/lib/xubox (fallback to tmpfs)\n" +
+       "j=0; while [ $j -lt 10 ] && [ ! -b /dev/vdb ]; do sleep 0.1; j=$((j+1)); done\n" +
+       "if [ -b /dev/vdb ] && mount -t ext4 -o rw,noatime /dev/vdb /var/lib/xubox 2>/dev/null; then\n" +
+       "  echo '[xubox-vm] mounted persistent ext2/ext4 disk /dev/vdb on /var/lib/xubox'\n" +
+       "else\n" +
+       "  echo '[xubox-vm] /dev/vdb unavailable; falling back to tmpfs for /var/lib/xubox'\n" +
+       "  mount -t tmpfs -o size=75% tmpfs /var/lib/xubox\n" +
+       "fi\n" +
+       "chmod 700 /var/lib/xubox /host 2>/dev/null || true\n" +
+       "if [ -f /etc/xubox.token ]; then mv /etc/xubox.token /var/lib/xubox/machine_vm.token && chmod 600 /var/lib/xubox/machine_vm.token; fi\n" +
+       "if [ -f /etc/xubox.xun ]; then mv /etc/xubox.xun /var/lib/xubox/config.xun && chmod 600 /var/lib/xubox/config.xun; fi\n" +
+       "# 5. Mount macOS /Users host share over Virtio-9p\n" +
        "mount -t 9p -o trans=virtio,version=9p2000.L,msize=65536 hostshare /host 2>/dev/null || true\n" +
        "# 5. glibc-to-musl dynamic loader compatibility links for Xu Linux ELF64 PIE binary\n" +
        "MUSL=$(ls /lib/ld-musl-*.so.1 2>/dev/null | head -n 1)\n" +

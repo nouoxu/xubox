@@ -21,7 +21,7 @@ pub fn cgroup_apply(id &string, limits &core.ResourceLimits, pid int) int {
     _ := core.try_mkdir_all(&base)
     // Best-effort enable controllers
     root_sc := "/sys/fs/cgroup/cgroup.subtree_control"
-    sc_val := "+cpu +memory +pids"
+    sc_val := "+cpu +memory +pids +io"
     _ := core.try_write_str(&root_sc, &sc_val)
     base_sc := base + "/cgroup.subtree_control"
     _ := core.try_write_str(&base_sc, &sc_val)
@@ -44,12 +44,39 @@ pub fn cgroup_apply(id &string, limits &core.ResourceLimits, pid int) int {
     p_p := cg + "/pids.max"
     v_p := strconv.itoa(eff_pids)
     _ := core.try_write_str(&p_p, &v_p)
+    if limits.io_read_bps > 0 || limits.io_write_bps > 0 {
+        cgroup_apply_io_max(&cg, limits.io_read_bps, limits.io_write_bps)
+    }
     if pid > 0 {
         p_pr := cg + "/cgroup.procs"
         v_pr := strconv.itoa(pid)
         _ := core.try_write_str(&p_pr, &v_pr)
     }
     << 0
+}
+
+fn cgroup_apply_io_max(cg &string, rbps int, wbps int) {
+    $rs := "max"
+    if rbps > 0 { rs = strconv.itoa(rbps) }
+    $ws := "max"
+    if wbps > 0 { ws = strconv.itoa(wbps) }
+    part_p := "/proc/partitions"
+    raw := core.try_read_str(&part_p)
+    lines := strings.split(&raw, "\n")
+    p_io := *cg + "/io.max"
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        toks := strings.fields(&ln)
+        if toks.len < 4 { -> }
+        maj := core.try_atoi(&toks[0], -1)
+        min := core.try_atoi(&toks[1], -1)
+        // Apply to whole-disk virtio/nvme/scsi block majors (254=vda/vdb, 253=dm/vd, 259=nvme, 8=sd)
+        if (maj == 254 || maj == 253 || maj == 259 || maj == 8) && (min % 16) == 0 && min >= 0 {
+            rule := strconv.itoa(maj) + ":" + strconv.itoa(min) + " rbps=" + rs + " wbps=" + ws
+            _ := core.try_write_str(&p_io, &rule)
+        }
+    }
 }
 
 pub fn cgroup_cleanup(id &string) {

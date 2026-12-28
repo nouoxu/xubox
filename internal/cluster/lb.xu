@@ -6,6 +6,16 @@
 #strings
 #time
 
+const MAX_LB_ACTIVE_CONNS = 2048
+
+const LB_COOLDOWN_MS = 3000
+
+struct LbEndpointState {
+    addr string
+    active_conns int
+    cooldown_until_ms int
+}
+
 struct ActiveLbEntry {
     key string
     host_ip string
@@ -14,6 +24,10 @@ struct ActiveLbEntry {
     lfd int
     upd_ch chan string
     quit_ch chan int
+}
+
+fn lb_now_ms() int {
+    << time.now() / 1000000
 }
 
 fn encode_lb_endpoints(eps &[]string) string {
@@ -36,26 +50,121 @@ fn decode_lb_endpoints(raw &string) []string {
     << out
 }
 
-fn lb_connect_first(eps &[]string, rr $&int) int {
-    if eps.len == 0 { << -1 }
-    start := (*rr) % eps.len
-    *rr = (*rr + 1) % eps.len
-    for offset in 0:eps.len {
-        idx := (start + offset) % eps.len
-        ep := eps[idx] + ""
-        fd := core.try_net_dial_ns(&ep, 1500 * 1000000)
-        if fd >= 0 { << fd }
+fn sync_lb_endpoint_states(states &[]LbEndpointState, new_addrs &[]string) []LbEndpointState {
+    $next := []LbEndpointState{}
+    for i in 0:new_addrs.len {
+        addr := new_addrs[i] + ""
+        $active := 0
+        $cd := 0
+        for j in 0:states.len {
+            if states[j].addr == addr {
+                active = states[j].active_conns
+                cd = states[j].cooldown_until_ms
+                <-
+            }
+        }
+        next.push(LbEndpointState{addr: addr, active_conns: active, cooldown_until_ms: cd})
     }
-    << -1
+    << next
 }
 
-fn lb_relay_bg(a int, b int) {
+fn drain_lb_done(done_ch chan string, states $&[]LbEndpointState) {
+    while true {
+        $got := false
+        $ep := ""
+        select {
+            v := <- done_ch {
+                ep = v
+                got = true
+            }
+            else { }
+        }
+        if !got { <- }
+        for i in 0:states.len {
+            if states[i].addr == ep && states[i].active_conns > 0 {
+                states[i].active_conns -= 1
+                <-
+            }
+        }
+    }
+}
+
+struct LbDialResult {
+    fd int
+    addr string
+}
+
+fn lb_connect_best(states $&[]LbEndpointState, strategy &string, rr $&int) LbDialResult {
+    n := states.len
+    if n == 0 { << LbDialResult{fd: -1, addr: ""} }
+    now_ms := lb_now_ms()
+    strat := strings.to_lower(&strings.trim_space(strategy))
+    $start := (*rr) % n
+    if strat == "random" {
+        start = (time.now() + *rr) % n
+        if start < 0 { start = -start }
+    }
+    *rr = (*rr + 1) % n
+
+    // Build ordered candidate indices (healthy first, cooled-down fallback second)
+    $order := []int{}
+    for pass in 0:2 {
+        $picked := []bool{}
+        for _ in 0:n { picked.push(false) }
+        for _ in 0:n {
+            $best_i := -1
+            $best_load := 999999999
+            for off in 0:n {
+                idx := (start + off) % n
+                if picked[idx] { -> }
+                is_healthy := now_ms >= states[idx].cooldown_until_ms
+                if (pass == 0 && !is_healthy) || (pass == 1 && is_healthy) { -> }
+                if strat == "least-conn" {
+                    if states[idx].active_conns < best_load {
+                        best_load = states[idx].active_conns
+                        best_i = idx
+                    }
+                } else {
+                    best_i = idx
+                    <-
+                }
+            }
+            if best_i < 0 { <- }
+            picked[best_i] = true
+            order.push(best_i)
+        }
+    }
+
+    for oi in 0:order.len {
+        idx := order[oi]
+        ep := states[idx].addr + ""
+        fd := core.try_net_dial_ns(&ep, 1500 * 1000000)
+        if fd >= 0 {
+            states[idx].active_conns += 1
+            states[idx].cooldown_until_ms = 0
+            << LbDialResult{fd: fd, addr: ep}
+        }
+        // Passive outlier circuit breaker: cool down failed backend for 3s
+        states[idx].cooldown_until_ms = lb_now_ms() + LB_COOLDOWN_MS
+    }
+    << LbDialResult{fd: -1, addr: ""}
+}
+
+fn lb_relay_bg(a int, b int, ep string, done_ep_ch chan string, sem chan int) {
     core.tcp_bidirectional_relay(a, b)
+    select {
+        done_ep_ch <- ep { }
+        else { }
+    }
+    _ := <- sem
 }
 
-fn lb_accept_loop(lfd int, init_eps []string, upd_ch chan string, quit_ch chan int) {
-    $eps := core.clone_strings(&init_eps)
+fn lb_accept_loop(lfd int, init_eps []string, strategy string, upd_ch chan string, quit_ch chan int) {
+    empty_st := []LbEndpointState{}
+    $states := sync_lb_endpoint_states(&empty_st, &init_eps)
     $rr := 0
+    done_ep_ch := chan string{cap: 4096}
+    sem := chan int{cap: MAX_LB_ACTIVE_CONNS}
     while true {
         $stop := false
         select {
@@ -67,13 +176,15 @@ fn lb_accept_loop(lfd int, init_eps []string, upd_ch chan string, quit_ch chan i
             $got := false
             select {
                 ne := <- upd_ch {
-                    eps = decode_lb_endpoints(&ne)
+                    eps := decode_lb_endpoints(&ne)
+                    states = sync_lb_endpoint_states(&states, &eps)
                     got = true
                 }
                 else { }
             }
             if !got { <- }
         }
+        drain_lb_done(done_ep_ch, $&states)
         cfd := core.try_net_accept(lfd)
         $stop2 := false
         select {
@@ -88,23 +199,35 @@ fn lb_accept_loop(lfd int, init_eps []string, upd_ch chan string, quit_ch chan i
             $got2 := false
             select {
                 ne := <- upd_ch {
-                    eps = decode_lb_endpoints(&ne)
+                    eps := decode_lb_endpoints(&ne)
+                    states = sync_lb_endpoint_states(&states, &eps)
                     got2 = true
                 }
                 else { }
             }
             if !got2 { <- }
         }
+        drain_lb_done(done_ep_ch, $&states)
         if cfd < 0 {
             time.sleep(20 * 1000000)
             ->
         }
-        up_fd := lb_connect_first(&eps, $&rr)
-        if up_fd < 0 {
+        $acquired := false
+        select {
+            sem <- 1 { acquired = true }
+            else { }
+        }
+        if !acquired {
             core.try_net_close(cfd)
             ->
         }
-        xu lb_relay_bg(cfd, up_fd)
+        res := lb_connect_best($&states, &strategy, $&rr)
+        if res.fd < 0 {
+            core.try_net_close(cfd)
+            _ := <- sem
+            ->
+        }
+        xu lb_relay_bg(cfd, res.fd, res.addr, done_ep_ch, sem)
     }
     core.try_net_close(lfd)
 }
@@ -117,15 +240,19 @@ fn try_listen_lb(addr &string) int {
     << tl.detach_fd()
 }
 
-pub fn start_single_service_lb(listen_addr string, init_eps []string, upd_ch chan string, quit_ch chan int) string {
+pub fn start_single_service_lb_with_strategy(listen_addr string, init_eps []string, strategy string, upd_ch chan string, quit_ch chan int) string {
     $tl := net.listen_on("tcp", listen_addr + "") >>> (e) {
         _ := e.msg()
         << ""
     }
     bound := tl.addr()
     lfd := tl.detach_fd()
-    xu lb_accept_loop(lfd, init_eps, upd_ch, quit_ch)
+    xu lb_accept_loop(lfd, init_eps, strategy, upd_ch, quit_ch)
     << bound
+}
+
+pub fn start_single_service_lb(listen_addr string, init_eps []string, upd_ch chan string, quit_ch chan int) string {
+    << start_single_service_lb_with_strategy(listen_addr, init_eps, "round-robin", upd_ch, quit_ch)
 }
 
 fn find_active_lb(entries &[]ActiveLbEntry, key &string) int {
@@ -167,7 +294,9 @@ pub fn run_service_lb_actor(root string, notify_ch chan int, stop_ch chan int) {
                 if lfd >= 0 {
                     uch := chan string{cap: 4}
                     qch := chan int{cap: 1}
-                    xu lb_accept_loop(lfd, core.clone_strings(&sv.endpoints), uch, qch)
+                    $strat := sv.strategy + ""
+                    if strat.len == 0 { strat = "round-robin" }
+                    xu lb_accept_loop(lfd, core.clone_strings(&sv.endpoints), strat, uch, qch)
                     entries.push(ActiveLbEntry{
                         key: key,
                         host_ip: hip,

@@ -7,6 +7,7 @@
 #net/url
 #strconv
 #strings
+#sync/singleflight
 #time
 
 pub struct ImageRef {
@@ -509,6 +510,34 @@ pub fn registry_push(root &string, ref_raw &string, proxy &string) string {
         >> errors.new("registry push manifest failed: HTTP " + strconv.itoa(mr.status_code()))
     }
     << im.digest
+}
+
+fn try_registry_pull_err(root &string, ref_raw &string, want_arch &string, proxy &string, err_out $&string) string {
+    im := registry_pull(root, ref_raw, want_arch, proxy) >>> (e) {
+        *err_out = e.msg()
+        << ""
+    }
+    << im.repo_tag + ""
+}
+
+pub fn registry_pull_coalesced(fg $&OciFlightGroup, root &string, ref_raw &string, want_arch &string, proxy &string, was_shared $&bool) core.LocalImage {
+    key := *ref_raw + "|" + *want_arch
+    t := oci_flight_begin(fg, key)
+    if !t.is_leader {
+        *was_shared = true
+        if t.res.err.len > 0 {
+            >> errors.new(t.res.err)
+        }
+        << find_local_image(root, ref_raw) >>>
+    }
+    $err_s := ""
+    rtag := try_registry_pull_err(root, ref_raw, want_arch, proxy, $&err_s)
+    shared := oci_flight_end(fg, &t, rtag, err_s + "")
+    *was_shared = shared
+    if err_s.len > 0 {
+        >> errors.new(err_s)
+    }
+    << find_local_image(root, ref_raw) >>>
 }
 
 pub fn try_reg_pull(root &string, iref &string, arch &string, proxy &string) core.LocalImage {

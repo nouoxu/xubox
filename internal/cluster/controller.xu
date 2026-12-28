@@ -179,8 +179,15 @@ fn inspect_replica_status(root &string, rep &ReplicaInfo, join_token &string) st
     $cid := core.try_find_container_id(root, &rep.container_id)
     if cid.len == 0 { cid = core.try_find_container_id(root, &rep.pod_name) }
     if cid.len == 0 { << "" }
-    st := core.load_container_state(root, &cid)
+    st := xrt.heal_container_state_if_dead(root, &cid)
     << st.status + ""
+}
+
+fn try_pq_seal_for_worker(ek_hex &string, aad &string, plaintext &string) string {
+    << pq_seal_for_worker(ek_hex, aad, plaintext) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
 }
 
 fn spawn_replica_container(
@@ -238,19 +245,35 @@ fn spawn_replica_container(
         exp_v := expand_pod_template(&raw_v, &pod_name, &dep.namespace, &pod_ip, pod_port, ordinal, &target_node.name)
         if target_node.api_url.len > 0 {
             if cf_n > 0 { cfg_files_json = cfg_files_json + "," }
-            cfg_files_json = cfg_files_json + "{\"key\":" + json.quote(&cm.key) + ",\"target\":" + json.quote(&cm.target) + ",\"content\":" + json.quote(&exp_v) + "}"
+            cfg_files_json = cfg_files_json + "{\"key\":" + json.quote(&cm.key) + ",\"target\":" + json.quote(&cm.target) + ",\"is_secret\":" + core.bool_to_str(cm.is_secret) + ",\"content\":" + json.quote(&exp_v) + "}"
             cf_n += 1
         } else {
             f_p := mdir + "/" + strconv.itoa(i) + "_" + filepath.base(&cm.key)
             _ := core.try_write_str(&f_p, &exp_v)
-            _ := core.try_chmod(&f_p, 420)
+            if cm.is_secret {
+                _ := core.try_chmod(&f_p, 384) // 0600 secret file
+            } else {
+                _ := core.try_chmod(&f_p, 420) // 0644 config file
+            }
             vols.push(core.VolumeMount{source: f_p, target: cm.target + "", read_only: true, is_named: false})
         }
     }
     cfg_files_json = cfg_files_json + "]"
 
-    // Remote worker dispatch
+    // Remote worker dispatch (ML-KEM-768 + BLAKE3 + ChaCha20-Poly1305 PQ wire envelope when worker exposes pq_ek_hex)
     if target_node.api_url.len > 0 {
+        $env_json := core.json_str_arr(&envs)
+        $cf_json := cfg_files_json + ""
+        $pq_env := ""
+        if target_node.pq_ek_hex.len > 0 {
+            secret_pt := "{\"env\":" + env_json + ",\"config_files\":" + cf_json + "}"
+            sealed := try_pq_seal_for_worker(&target_node.pq_ek_hex, &pod_name, &secret_pt)
+            if sealed.len > 0 {
+                pq_env = sealed
+                env_json = "[]"
+                cf_json = "[]"
+            }
+        }
         body := "{\"name\":" + json.quote(&pod_name) +
                 ",\"image\":" + json.quote(&dep.image) +
                 ",\"hostname\":" + json.quote(&pod_name) +
@@ -259,12 +282,15 @@ fn spawn_replica_container(
                 ",\"network\":" + json.quote(&dep.network) +
                 ",\"entrypoint\":" + core.json_str_arr(&dep.entrypoint) +
                 ",\"cmd\":" + core.json_str_arr(&dep.cmd) +
-                ",\"env\":" + core.json_str_arr(&envs) +
+                ",\"env\":" + env_json +
                 ",\"dns\":" + core.json_str_arr(&dep.dns) +
                 ",\"memory_bytes\":" + strconv.itoa(dep.limits.memory_bytes) +
                 ",\"cpus_milli\":" + strconv.itoa(dep.limits.cpus_milli) +
                 ",\"pids_limit\":" + strconv.itoa(dep.limits.pids_limit) +
-                ",\"config_files\":" + cfg_files_json + "}"
+                ",\"io_read_bps\":" + strconv.itoa(dep.limits.io_read_bps) +
+                ",\"io_write_bps\":" + strconv.itoa(dep.limits.io_write_bps) +
+                ",\"config_files\":" + cf_json +
+                ",\"pq_envelope\":" + json.quote(&pq_env) + "}"
         r := worker_http_post(&target_node.api_url, "/xubox/v1/cluster/agent/run", &st.join_token, &body)
         $cid := ""
         $w_ip := ""
@@ -343,7 +369,9 @@ fn spawn_replica_container(
     sp.limits = core.ResourceLimits{
         memory_bytes: dep.limits.memory_bytes,
         cpus_milli: dep.limits.cpus_milli,
-        pids_limit: dep.limits.pids_limit
+        pids_limit: dep.limits.pids_limit,
+        io_read_bps: dep.limits.io_read_bps,
+        io_write_bps: dep.limits.io_write_bps
     }
     sp.labels = [
         core.KeyVal{key: "xubox.deployment", val: dep.name + ""},
@@ -451,9 +479,10 @@ pub fn reconcile_once(root &string, proxy &string) ClusterState {
     }
     st.replicas = kept_reps
 
-    // Reconcile each deployment's desired replicas [0..replicas)
+    // Reconcile each deployment's desired replicas [0..replicas) with canary-safe rolling gate
     for di in 0:st.deployments.len {
         dep := clone_deployment_spec(&st.deployments[di])
+        $rolling_halted := false
         for ord in 0:dep.replicas {
             ri := find_rep_idx(&st.replicas, &dep.namespace, &dep.name, ord)
             if ri < 0 {
@@ -465,10 +494,20 @@ pub fn reconcile_once(root &string, proxy &string) ClusterState {
                 live_st := inspect_replica_status(root, &cur, &st.join_token)
                 nd_st := find_node_status(&nodes, &cur.node_id)
                 $need_replace := false
-                if cur.template_hash != dep.template_hash { need_replace = true }
-                else if nd_st != NODE_READY { need_replace = true }
-                else if live_st != core.CTR_RUNNING { need_replace = true }
-                else {
+                $is_rolling_update := false
+                if cur.template_hash != dep.template_hash {
+                    if rolling_halted && live_st == core.CTR_RUNNING {
+                        // Halt rolling update after canary failure to keep remaining replicas serving
+                        st.replicas[ri] = clone_replica_info(&cur)
+                        ->
+                    }
+                    need_replace = true
+                    is_rolling_update = true
+                } else if nd_st != NODE_READY {
+                    need_replace = true
+                } else if live_st != core.CTR_RUNNING {
+                    need_replace = true
+                } else {
                     cur.status = live_st + ""
                     if run_replica_probe(root, &cur, &dep.probe, &st.join_token) {
                         cur.ready = true
@@ -488,7 +527,11 @@ pub fn reconcile_once(root &string, proxy &string) ClusterState {
                     remove_replica_container(root, &cur, &st.join_token)
                     nd := select_node_for_replica(&nodes, &dep, &st.replicas, ord)
                     nr := spawn_replica_container(root, &st, &dep, &nd, ord, proxy, prev_restarts + 1)
+                    nr_healthy := nr.status == core.CTR_RUNNING && (dep.probe.kind.len == 0 || nr.ready)
                     st.replicas[ri] = nr
+                    if is_rolling_update && !nr_healthy {
+                        rolling_halted = true
+                    }
                 } else {
                     st.replicas[ri] = clone_replica_info(&cur)
                 }
@@ -524,7 +567,23 @@ pub fn reconcile_once(root &string, proxy &string) ClusterState {
         st.services[si].endpoints = eps
     }
 
+    // Merge fresh worker heartbeats/node list under state.lock before persisting
+    slk := acquire_cluster_state_lock(root) >>> (e) {
+        _ := e.msg()
+        _ := try_save_cluster_state(root, &st)
+        lk.release()
+        << st
+    }
+    fresh := load_cluster_state(root)
+    if fresh.nodes.len > 0 {
+        $merged_nodes := []ClusterNode{}
+        for ni in 0:fresh.nodes.len {
+            merged_nodes.push(clone_cluster_node(&fresh.nodes[ni]))
+        }
+        st.nodes = merged_nodes
+    }
     _ := try_save_cluster_state(root, &st)
+    slk.release()
     lk.release()
     << st
 }
@@ -540,6 +599,7 @@ pub fn apply_manifest_raw(root &string, raw_xun &string, base_dir &string, proxy
         chk.volumes = core.clone_volumes(&dp.volumes)
         _ := core.validate_container_security_policy(&ecfg, &chk) >>>
     }
+    slk := acquire_cluster_state_lock(root) >>>
     $st := load_cluster_state(root)
     $has_ns := false
     for i in 0:st.namespaces.len { if st.namespaces[i] == mf.namespace { has_ns = true <- } }
@@ -564,24 +624,39 @@ pub fn apply_manifest_raw(root &string, raw_xun &string, base_dir &string, proxy
         idx := find_svc_idx(&st.services, &sv.namespace, &sv.name)
         if idx >= 0 { st.services[idx] = clone_service_spec(&sv) } else { st.services.push(clone_service_spec(&sv)) }
     }
-    _ := save_cluster_state(root, &st) >>>
+    _ := save_cluster_state(root, &st) >>> (e) {
+        slk.release()
+        >> e
+    }
+    slk.release()
+    _ := raft_propose_state(root, &st)
     << reconcile_once(root, proxy)
 }
 
 pub fn scale_deployment(root &string, ns_in &string, name &string, replicas int, proxy &string) ClusterState {
     ns := normalize_ns(ns_in)
     if replicas < 0 { >> errors.new("replicas must be >= 0") }
+    slk := acquire_cluster_state_lock(root) >>>
     $st := load_cluster_state(root)
     idx := find_dep_idx(&st.deployments, &ns, name)
-    if idx < 0 { >> errors.new("deployment not found: " + ns + "/" + *name) }
+    if idx < 0 {
+        slk.release()
+        >> errors.new("deployment not found: " + ns + "/" + *name)
+    }
     st.deployments[idx].replicas = replicas
-    _ := save_cluster_state(root, &st) >>>
+    _ := save_cluster_state(root, &st) >>> (e) {
+        slk.release()
+        >> e
+    }
+    slk.release()
+    _ := raft_propose_state(root, &st)
     << reconcile_once(root, proxy)
 }
 
 pub fn delete_resource(root &string, kind_in &string, ns_in &string, name &string, proxy &string) ClusterState {
     ns := normalize_ns(ns_in)
     kind := strings.to_lower(&strings.trim_space(kind_in))
+    slk := acquire_cluster_state_lock(root) >>>
     $st := load_cluster_state(root)
     if kind == "deployment" || kind == "deploy" || kind == "deployments" {
         $kept := []DeploymentSpec{}
@@ -610,12 +685,18 @@ pub fn delete_resource(root &string, kind_in &string, ns_in &string, name &strin
         }
         st.configs = kept
     }
-    _ := save_cluster_state(root, &st) >>>
+    _ := save_cluster_state(root, &st) >>> (e) {
+        slk.release()
+        >> e
+    }
+    slk.release()
+    _ := raft_propose_state(root, &st)
     << reconcile_once(root, proxy)
 }
 
 pub fn delete_by_manifest_raw(root &string, raw_xun &string, base_dir &string, proxy &string) ClusterState {
     mf := parse_cluster_manifest(raw_xun, base_dir) >>>
+    slk := acquire_cluster_state_lock(root) >>>
     $st := load_cluster_state(root)
     $kept_d := []DeploymentSpec{}
     for i in 0:st.deployments.len {
@@ -654,7 +735,12 @@ pub fn delete_by_manifest_raw(root &string, raw_xun &string, base_dir &string, p
         if !drop { kept_c.push(clone_config_item(&st.configs[i])) }
     }
     st.configs = kept_c
-    _ := save_cluster_state(root, &st) >>>
+    _ := save_cluster_state(root, &st) >>> (e) {
+        slk.release()
+        >> e
+    }
+    slk.release()
+    _ := raft_propose_state(root, &st)
     << reconcile_once(root, proxy)
 }
 
@@ -773,7 +859,7 @@ pub fn encode_cluster_status_json(st &ClusterState) string {
     }
     nds_j = nds_j + "]"
 
-    state_xun := encode_cluster_state_xun(st)
+    state_xun := encode_cluster_state_redacted_xun(st)
     << "{\"ClusterEnabled\":" + core.bool_to_str(st.cluster_enabled) +
        ",\"Role\":" + json.quote(&st.role) +
        ",\"ClusterName\":" + json.quote(&st.cluster_name) +

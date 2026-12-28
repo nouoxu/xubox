@@ -32,6 +32,14 @@ pub fn ensure_store_dirs(root &string) int {
         p := path_join2(root, &sub)
         os.mkdir_all(p) >>>
     }
+    if const @target_os != "windows" {
+        priv_subs := ["keys", "cluster", "cluster/mounts"]
+        for i in 0:priv_subs.len {
+            ps := priv_subs[i] + ""
+            pp := path_join2(root, &ps)
+            _ := try_chmod(&pp, 448) // 0700 owner-only
+        }
+    }
     << 0
 }
 
@@ -206,6 +214,8 @@ pub fn encode_container_spec_xun(spec &ContainerSpec) string {
     _ := d.add_int(lim, "memory_bytes", spec.limits.memory_bytes)
     _ := d.add_int(lim, "cpus_milli", spec.limits.cpus_milli)
     _ := d.add_int(lim, "pids_limit", spec.limits.pids_limit)
+    _ := d.add_int(lim, "io_read_bps", spec.limits.io_read_bps)
+    _ := d.add_int(lim, "io_write_bps", spec.limits.io_write_bps)
     if spec.labels.len > 0 {
         lbls := d.add_dict(rt, "labels")
         for i in 0:spec.labels.len {
@@ -283,6 +293,8 @@ pub fn parse_container_spec_xun(raw &string, fallback_id &string) ContainerSpec 
         sp.limits.memory_bytes = xun_get_int(&d, lim, "memory_bytes", 0)
         sp.limits.cpus_milli = xun_get_int(&d, lim, "cpus_milli", 0)
         sp.limits.pids_limit = xun_get_int(&d, lim, "pids_limit", 0)
+        sp.limits.io_read_bps = xun_get_int(&d, lim, "io_read_bps", 0)
+        sp.limits.io_write_bps = xun_get_int(&d, lim, "io_write_bps", 0)
     }
     lbl_n := d.get(rt, "labels")
     if lbl_n >= 0 && d.is_dict(lbl_n) {
@@ -320,6 +332,8 @@ pub fn encode_container_state_xun(st &ContainerState) string {
     _ := d.add_str(rt, "error", st.error + "")
     _ := d.add_bool(rt, "overlay_active", st.overlay_active)
     _ := d.add_str(rt, "ip_addr", st.ip_addr + "")
+    _ := d.add_int(rt, "restart_count", st.restart_count)
+    _ := d.add_bool(rt, "manual_stop", st.manual_stop)
     << d.to_xun()
 }
 
@@ -339,6 +353,8 @@ pub fn parse_container_state_xun(raw &string, fallback_id &string) ContainerStat
     st.error = xun_get_str(&d, rt, "error", "")
     st.overlay_active = xun_get_bool(&d, rt, "overlay_active", false)
     st.ip_addr = xun_get_str(&d, rt, "ip_addr", "")
+    st.restart_count = xun_get_int(&d, rt, "restart_count", 0)
+    st.manual_stop = xun_get_bool(&d, rt, "manual_stop", false)
     << st
 }
 
@@ -489,6 +505,8 @@ pub fn find_container_id(root &string, query &string) string {
 
 pub fn ensure_default_network_and_volumes(root &string) int {
     ensure_store_dirs(root) >>>
+    lk_sub := "networks/ipam.lock"
+    lk := acquire_store_lock(path_join2(root, &lk_sub)) >>>
     nets := load_networks_index(root)
     $has_bridge := false
     for i in 0:nets.len {
@@ -508,8 +526,12 @@ pub fn ensure_default_network_and_volumes(root &string) int {
             next_ip: 2,
             created: time.now_time().format_rfc3339()
         })
-        _ := save_networks_index(root, &nw) >>>
+        _ := save_networks_index(root, &nw) >>> (e) {
+            lk.release()
+            >> e
+        }
     }
+    lk.release()
     << 0
 }
 

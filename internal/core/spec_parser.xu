@@ -832,6 +832,14 @@ pub fn parse_container_run_file(content &string, base_dir &string) ContainerSpec
         } else if d.get(lim, "pids_limit") >= 0 {
             sp.limits.pids_limit = xun_get_int(&d, lim, "pids_limit", 0)
         }
+        if d.get(lim, "io_read_bps") >= 0 {
+            irs := strings.trim_space(&xun_get_str(&d, lim, "io_read_bps", ""))
+            if irs.len > 0 && irs != "0" { sp.limits.io_read_bps = parse_byte_size(&irs) >>> }
+        }
+        if d.get(lim, "io_write_bps") >= 0 {
+            iws := strings.trim_space(&xun_get_str(&d, lim, "io_write_bps", ""))
+            if iws.len > 0 && iws != "0" { sp.limits.io_write_bps = parse_byte_size(&iws) >>> }
+        }
     }
     if sp.limits.memory_bytes <= 0 && d.get(rt, "memory") >= 0 {
         ms := strings.trim_space(&xun_get_str(&d, rt, "memory", ""))

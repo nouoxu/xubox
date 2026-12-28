@@ -1,20 +1,84 @@
 @internal/core
 
+#errors
 #os
+#sync/semaphore
+#time
 
 // Compile-time linear obligation for cross-process file locking.
-// Every control-flow path must discharge via unlock_now() or release().
+// Every control-flow path must discharge via release().
 @obligation
 pub struct StoreLock {
     pub file os.File
     pub active bool
 }
 
+// Compile-time linear obligation for weighted semaphore concurrency permits.
+// Guarantees every accepted connection/request path releases its slot exactly once.
+@obligation
+pub struct SemPermit {
+    pub sem semaphore.Weighted
+    pub active bool
+}
+
+fn try_sem_release_one(s $&semaphore.Weighted) int {
+    _ := s.release(1) >>> (e) {
+        _ := e.msg()
+        << 0
+    }
+    << 0
+}
+
+pub fn try_acquire_sem_permit(sem semaphore.Weighted) SemPermit {
+    $s := sem
+    ok := s.try_acquire(1)
+    << SemPermit{sem: s, active: ok}
+}
+
+pub fn (p SemPermit) release() {
+    if p.active {
+        $s := p.sem
+        _ := try_sem_release_one($&s)
+    }
+}
+
+fn try_open_lock_once(path &string, err_out $&string) os.File {
+    << os.open_lock(path + "", false) >>> (e) {
+        *err_out = e.msg()
+        << os.closed_file()
+    }
+}
+
 pub fn acquire_store_lock(path string) StoreLock {
-    f := os.open_lock(path + "", false) >>>
-    << StoreLock{file: f, active: true}
+    $last_err := ""
+    for attempt in 0:400 {
+        $err_s := ""
+        f := try_open_lock_once(&path, $&err_s)
+        if err_s.len == 0 {
+            << StoreLock{file: f, active: true}
+        }
+        last_err = err_s
+        if attempt < 20 {
+            time.sleep(1 * 1000000)
+        } else if attempt < 100 {
+            time.sleep(5 * 1000000)
+        } else {
+            time.sleep(15 * 1000000)
+        }
+    }
+    >> errors.new("store lock timeout (" + path + "): " + last_err)
+}
+
+pub fn acquire_layer_lock(root &string, chain_id &string) StoreLock {
+    lsub := "layers"
+    ldir := path_join2(root, &lsub)
+    _ := try_mkdir_all(&ldir)
+    lpath_sub := "layers/" + strip_sha256_prefix(chain_id) + ".lock"
+    << acquire_store_lock(path_join2(root, &lpath_sub)) >>>
 }
 
 pub fn (l StoreLock) release() {
+    // StoreLock takes ownership of `l.file` (non-Copy os.File with drop hook);
+    // leaving release() deterministically closes the fd and releases the flock.
     _ := l.active
 }

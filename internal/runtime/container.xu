@@ -11,6 +11,8 @@
 #strings
 #time
 
+const MAX_EXEC_OUTPUT_BYTES = 16777216 // 16 MiB exec output cap
+
 // ===== Container Rootfs Preparation (OverlayFS + CoW Materialize Fallback) =====
 
 pub fn prepare_container_rootfs(root &string, spec &core.ContainerSpec, img &core.LocalImage) MountObligation {
@@ -420,6 +422,63 @@ fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, mer
     exec_with_argv_env(s, &exec_path, &argv, &env)
 }
 
+// Restart decision helper for container supervisor (`__shim`).
+pub fn should_restart_container(policy &string, exit_code int, next_attempt int, manual_stop bool) bool {
+    if manual_stop { << false }
+    p := strings.to_lower(&strings.trim_space(policy))
+    if p == "always" || p == "unless-stopped" { << true }
+    if p == "on-failure" { << exit_code != 0 }
+    if strings.has_prefix(&p, "on-failure:") {
+        if exit_code == 0 { << false }
+        max_s := p[11:p.len]
+        max_n := core.try_atoi(&max_s, 0)
+        if max_n <= 0 { << true }
+        << next_attempt <= max_n
+    }
+    << false
+}
+
+// Reconcile stale "running" container state left behind by SIGKILL/VM panic.
+pub fn heal_container_state_if_dead(root &string, id &string) core.ContainerState {
+    $st := core.load_container_state(root, id)
+    if const @target_os == "linux" {
+        if st.status == core.CTR_RUNNING && st.pid > 0 && !core.is_pid_alive(st.pid) {
+            shim_alive := st.shim_pid > 0 && core.is_pid_alive(st.shim_pid)
+            if !shim_alive {
+                st.status = core.CTR_EXITED
+                st.finished_at = time.now_time().format_rfc3339()
+                st.overlay_active = false
+                cgroup_cleanup(id)
+                _ := core.try_save_container_state(root, &st)
+            }
+        }
+    }
+    << st
+}
+
+fn rotate_container_log_if_needed(log_path &string, max_bytes int) {
+    if max_bytes < 4096 { << }
+    sz := core.try_file_size(log_path)
+    if sz <= max_bytes * 2 { << }
+    raw := core.try_read_str(log_path)
+    if raw.len <= max_bytes { << }
+    tail := raw[(raw.len - max_bytes):raw.len]
+    $wf := os.open_file(log_path + "", os.O_WRONLY, 420) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    _ := wf.write(tail + "") >>> (e) {
+        _ := e.msg()
+        core.try_close_file($&wf)
+        <<
+    }
+    core.try_close_file($&wf)
+    _ := os.truncate_file(log_path + "", tail.len) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
 pub fn create_container_record(root &string, spec_in &core.ContainerSpec) core.ContainerSpec {
     core.ensure_store_dirs(root) >>>
     $spec := core.ContainerSpec{
@@ -453,7 +512,9 @@ pub fn create_container_record(root &string, spec_in &core.ContainerSpec) core.C
         limits: core.ResourceLimits{
             memory_bytes: spec_in.limits.memory_bytes,
             cpus_milli: spec_in.limits.cpus_milli,
-            pids_limit: spec_in.limits.pids_limit
+            pids_limit: spec_in.limits.pids_limit,
+            io_read_bps: spec_in.limits.io_read_bps,
+            io_write_bps: spec_in.limits.io_write_bps
         },
         created: spec_in.created + "",
         labels: core.clone_kvs(&spec_in.labels)
@@ -555,16 +616,42 @@ pub fn create_container_record(root &string, spec_in &core.ContainerSpec) core.C
         }
     }
 
+    lk_sub := "containers/create.lock"
+    lk := core.acquire_store_lock(core.path_join2(root, &lk_sub)) >>>
+    existing_ids := core.list_container_ids(root)
+    for i in 0:existing_ids.len {
+        eid := existing_ids[i] + ""
+        esp := core.try_load_container_spec(root, &eid)
+        if esp.name == spec.name && esp.id != spec.id {
+            lk.release()
+            >> errors.new("container name already in use: " + spec.name)
+        }
+    }
     csub := "containers/" + spec.id
     cdir := core.path_join2(root, &csub)
-    os.mkdir_all(cdir) >>>
-    _ := core.save_container_spec(root, &spec) >>>
+    os.mkdir_all(cdir) >>> (e) {
+        lk.release()
+        >> e
+    }
+    _ := core.save_container_spec(root, &spec) >>> (e) {
+        lk.release()
+        >> e
+    }
     st := core.empty_container_state(spec.id + "")
-    _ := core.save_container_state(root, &st) >>>
-        << spec
+    _ := core.save_container_state(root, &st) >>> (e) {
+        lk.release()
+        >> e
+    }
+    lk.release()
+    << spec
 }
 
 pub fn assign_publish_all_ports(root &string, ports $&[]core.PortMapping) {
+    lk_sub := "containers/create.lock"
+    lk := core.acquire_store_lock(core.path_join2(root, &lk_sub)) >>> (e) {
+        _ := e.msg()
+        <<
+    }
     ecfg := core.load_engine_config(*root + "")
     $def_hip := ecfg.default_host_ip + ""
     if def_hip.len == 0 { def_hip = "0.0.0.0" }
@@ -588,13 +675,17 @@ pub fn assign_publish_all_ports(root &string, ports $&[]core.PortMapping) {
             next_hp += 1
         }
     }
+    lk.release()
 }
 
-pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int {
+fn linux_run_container_attempt(root &string, id &string, capture_log bool, restart_count int, truncate_log bool, defer_auto_remove bool) int {
     if const @target_os != "linux" {
         _ := root
         _ := id
         _ := capture_log
+        _ := restart_count
+        _ := truncate_log
+        _ := defer_auto_remove
         >> errors.new("native container runtime requires Linux kernel")
     }
     $spec := core.load_container_spec(root, id) >>>
@@ -638,10 +729,14 @@ pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int 
         >> e
     }
 
-    // Create stdout/stderr log pipe if capturing logs
+    // Create stdout/stderr log pipe if capturing logs (append across restarts for live rotation)
     $log_f := os.closed_file()
     if capture_log {
-        log_f = os.open_file(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 420) >>> (e) {
+        $lf_flags := os.O_WRONLY | os.O_CREAT | os.O_APPEND_FLAG
+        if truncate_log {
+            lf_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        }
+        log_f = os.open_file(log_path, lf_flags, 420) >>> (e) {
             ml.rollback()
             >> e
         }
@@ -740,6 +835,7 @@ pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int 
     }
 
     // Persist running state
+    prev_st := core.load_container_state(root, &spec.id)
     $st := core.ContainerState{
         id: spec.id + "",
         status: core.CTR_RUNNING,
@@ -750,7 +846,9 @@ pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int 
         finished_at: "",
         error: "",
         overlay_active: overlay_ok,
-        ip_addr: spec.ip_addr + ""
+        ip_addr: spec.ip_addr + "",
+        restart_count: restart_count,
+        manual_stop: prev_st.manual_stop
     }
     _ := core.try_save_container_state(root, &st)
 
@@ -763,11 +861,20 @@ pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int 
         ffi.free(go_byte)
     }
 
-    // Wait for container exit
+    // Wait for container exit while periodically enforcing live disk log_max_bytes rotation
     $exit_code := 0
+    $tick := 0
     unsafe {
         st_buf := ffi.calloc(8)
-        _ := lx_waitpid(s.waitpid_fn, i32(pid), st_buf, i32(0))
+        while true {
+            wrc := int(lx_waitpid(s.waitpid_fn, i32(pid), st_buf, i32(1))) // WNOHANG
+            if wrc == pid || wrc < 0 { <- }
+            time.sleep(50 * 1000000)
+            tick += 1
+            if capture_log && (tick % 40) == 0 {
+                rotate_container_log_if_needed(&log_path, spec.log_max_bytes)
+            }
+        }
         ws := int(ffi.read_i32(st_buf, 0))
         ffi.free(st_buf)
         if (ws & 127) == 0 {
@@ -776,24 +883,78 @@ pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int 
             exit_code = 128 + (ws & 127)
         }
     }
+    if capture_log {
+        rotate_container_log_if_needed(&log_path, spec.log_max_bytes)
+    }
 
     // Clean up cgroup, mount obligation, and update state
     cgroup_cleanup(&spec.id)
     ml.rollback()
 
-    st.status = core.CTR_EXITED
+    latest_st := core.load_container_state(root, &spec.id)
+    st.manual_stop = latest_st.manual_stop
+    if latest_st.manual_stop {
+        st.status = core.CTR_STOPPED
+    } else {
+        st.status = core.CTR_EXITED
+    }
     st.exit_code = exit_code
     st.finished_at = time.now_time().format_rfc3339()
     st.overlay_active = false
     _ := core.try_save_container_state(root, &st)
 
-    if spec.auto_remove {
+    if spec.auto_remove && !defer_auto_remove {
         _ := core.try_remove_all(&cdir)
     }
     << exit_code
 }
 
+pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int {
+    << linux_run_container_attempt(root, id, capture_log, 0, true, false) >>>
+}
+
+// Supervised detached container shim honoring restart_policy with exponential backoff.
+pub fn linux_run_supervised_shim(root &string, id &string) int {
+    if const @target_os != "linux" {
+        _ := root
+        _ := id
+        >> errors.new("native container runtime requires Linux kernel")
+    }
+    $restarts := 0
+    $backoff_ms := 200
+    $last_code := 0
+    while true {
+        spec := core.load_container_spec(root, id) >>>
+        st0 := core.load_container_state(root, id)
+        if st0.manual_stop { << last_code }
+        t0 := time.now_time().sec
+        last_code = linux_run_container_attempt(root, id, true, restarts, restarts == 0, true) >>>
+        elapsed_s := time.now_time().sec - t0
+        cur_st := core.load_container_state(root, id)
+        if !should_restart_container(&spec.restart_policy, last_code, restarts + 1, cur_st.manual_stop) {
+            if spec.auto_remove {
+                csub := "containers/" + *id
+                cdir := core.path_join2(root, &csub)
+                _ := core.try_remove_all(&cdir)
+            }
+            << last_code
+        }
+        restarts += 1
+        if elapsed_s >= 10 {
+            backoff_ms = 200
+        }
+        time.sleep(backoff_ms * 1000000)
+        backoff_ms = backoff_ms * 2
+        if backoff_ms > 5000 { backoff_ms = 5000 }
+    }
+    << last_code
+}
+
 pub fn linux_spawn_detached_shim(root &string, id &string) int {
+    $st0 := core.load_container_state(root, id)
+    st0.manual_stop = false
+    st0.error = ""
+    _ := core.try_save_container_state(root, &st0)
     self_bin := os.args()[0] + ""
     $cmd := exec.command(self_bin, "__shim", "--root", root + "", "--id", id + "")
     _ := cmd.start() >>>
@@ -811,6 +972,9 @@ pub fn linux_spawn_detached_shim(root &string, id &string) int {
 pub fn linux_stop_container(root &string, query &string, force bool) int {
     id := core.find_container_id(root, query) >>>
     $st := core.load_container_state(root, &id)
+    // Mark manual_stop BEFORE signaling so supervised __shim will not auto-restart
+    st.manual_stop = true
+    _ := core.try_save_container_state(root, &st)
     if st.status == core.CTR_RUNNING && st.pid > 0 {
         $sig := 15 // SIGTERM
         if force { sig = 9 } // SIGKILL
@@ -827,7 +991,11 @@ pub fn linux_stop_container(root &string, query &string, force bool) int {
             }
         }
     }
+    if st.shim_pid > 0 && st.shim_pid != os.getpid() && core.is_pid_alive(st.shim_pid) {
+        _ := core.try_kill_pid(st.shim_pid, 15)
+    }
     st.status = core.CTR_STOPPED
+    st.manual_stop = true
     st.finished_at = time.now_time().format_rfc3339()
     _ := core.try_save_container_state(root, &st)
     << 0
@@ -963,12 +1131,24 @@ pub fn linux_exec_in_container(root &string, query &string, argv &[]string) core
     }
     _ := cgroup_apply(&id, &spec.limits, pid)
     unsafe { _ := lx_close(s.close_fn, i32(w_fd)) }
-    $output := ""
+    $ob := strings.builder()
+    $stored := 0
     while true {
         chunk := core.try_read_file_chunk(&p.r, 8192)
         if chunk.len == 0 { <- }
-        output = output + chunk
+        if stored < MAX_EXEC_OUTPUT_BYTES {
+            rem := MAX_EXEC_OUTPUT_BYTES - stored
+            if chunk.len <= rem {
+                _ := ob.write_string(&chunk)
+                stored += chunk.len
+            } else {
+                part := chunk[0:rem]
+                _ := ob.write_string(&part)
+                stored += rem
+            }
+        }
     }
+    output := ob.text()
     $ecode := 0
     unsafe {
         sb := ffi.calloc(8)

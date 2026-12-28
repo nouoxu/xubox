@@ -53,7 +53,9 @@ pub fn new_virtio_net_dev(irq_intid int) VirtioMmioDev {
 // Called ONLY on pinned vCPU thread (strictly non-blocking channel ops)
 pub fn vio_net_handle_tx(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_size int, tx_ch chan string) {
     $did_work := false
-    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q1) {
+    $steps := 0
+    while steps < MAX_VIO_NOTIFY_BATCH && vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q1) {
+        steps += 1
         ch := vio_vq_pop(ram_hva, ram_base, ram_size, $&d.q1)
         if !ch.valid { <- }
         did_work = true
@@ -75,7 +77,9 @@ pub fn vio_net_handle_tx(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_siz
 // Called ONLY on pinned vCPU thread (strictly non-blocking channel ops)
 pub fn vio_net_drain_rx(d $&VirtioMmioDev, ram_hva c_ptr, ram_base int, ram_size int, rx_ch chan string) bool {
     $injected := false
-    while vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+    $steps := 0
+    while steps < MAX_VIO_NOTIFY_BATCH && vio_vq_has_avail(ram_hva, ram_base, ram_size, &d.q0) {
+        steps += 1
         $got := false
         $frame := ""
         select {
@@ -505,7 +509,7 @@ pub fn run_vmm_nat_worker(
     $guest_mac := [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
     host_dns := nat_load_host_dns()
 
-    ev_ch := chan NatEvent{cap: 512}
+    ev_ch := chan NatEvent{cap: 2048}
     acc_stop := chan int{cap: 1}
     $lfd := -1
     listen_addr := "127.0.0.1:" + strconv.itoa(api_port)
@@ -532,7 +536,7 @@ pub fn run_vmm_nat_worker(
 
         $did := false
         // 1. Process guest TX Ethernet frames
-        for _ in 0:64 {
+        for _ in 0:256 {
             $got := false
             $frame := ""
             select {
@@ -655,12 +659,16 @@ pub fn run_vmm_nat_worker(
                             flows[idx].last_tx_ms = nat_now_ms()
                         }
                     }
+                    // Flush deferred host FIN as soon as unacked window drains
+                    if flows[idx].unacked.len == 0 && flows[idx].fin_from_host {
+                        nat_try_send_unacked($&flows[idx], &guest_mac, &gw_mac, rx_ch, wake_ch, false)
+                    }
                 }
                 // Guest payload -> host socket
                 if tpay.len > 0 {
                     if (seq & 0xffffffff) == (flows[idx].rcv_nxt & 0xffffffff) {
                         if flows[idx].host_fd >= 0 {
-                            _ := core.try_net_write(flows[idx].host_fd, &tpay)
+                            _ := core.try_net_write_all(flows[idx].host_fd, &tpay)
                         }
                         flows[idx].rcv_nxt = (flows[idx].rcv_nxt + tpay.len) & 0xffffffff
                     }
@@ -695,7 +703,7 @@ pub fn run_vmm_nat_worker(
         }
 
         // 2. Process async host socket events
-        for _ in 0:64 {
+        for _ in 0:256 {
             $got := false
             $ev := NatEvent{kind: "", flow_id: 0, fd: -1, data: "", src_ip: 0, src_port: 0, dst_ip: 0, dst_port: 0}
             select {
@@ -781,11 +789,20 @@ pub fn run_vmm_nat_worker(
             last_tick = now_ms
             for i in 0:flows.len {
                 if !flows[i].active { -> }
-                if flows[i].state == VMM_FLOW_SYN_SENT && now_ms - flows[i].last_tx_ms >= 300 {
+                age_ms := now_ms - flows[i].last_tx_ms
+                if (flows[i].state == VMM_FLOW_CONNECTING || flows[i].state == VMM_FLOW_SYN_SENT) && age_ms >= 15000 {
+                    nat_close_flow($&flows[i])
+                    ->
+                }
+                if age_ms >= 300000 {
+                    nat_close_flow($&flows[i])
+                    ->
+                }
+                if flows[i].state == VMM_FLOW_SYN_SENT && age_ms >= 300 {
                     spkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, flows[i].remote_ip, flows[i].guest_ip, flows[i].remote_port, flows[i].guest_port, flows[i].snd_una, 0, VMM_TCP_SYN, &empty)
                     flows[i].last_tx_ms = now_ms
                     nat_enqueue_rx(rx_ch, spkt, wake_ch)
-                } else if flows[i].unacked.len > 0 && now_ms - flows[i].last_tx_ms >= 200 {
+                } else if flows[i].unacked.len > 0 && age_ms >= 200 {
                     nat_try_send_unacked($&flows[i], &guest_mac, &gw_mac, rx_ch, wake_ch, true)
                 }
             }

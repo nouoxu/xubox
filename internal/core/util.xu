@@ -264,19 +264,67 @@ pub fn wake_tcp_listener(addr &string) {
     if wfd >= 0 { try_net_close(wfd) }
 }
 
+pub fn tune_tcp_fd(fd int) {
+    if fd < 0 { << }
+    net.set_nosigpipe(fd)
+}
+
+pub fn try_net_shutdown_wr(fd int) {
+    if fd < 0 { << }
+    _ := os.shutdown(fd, 1) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_net_shutdown_rd(fd int) {
+    if fd < 0 { << }
+    _ := os.shutdown(fd, 0) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_net_write_all(fd int, data &string) bool {
+    if fd < 0 { << false }
+    if data.len == 0 { << true }
+    $off := 0
+    while off < data.len {
+        $nw := -1
+        if off == 0 {
+            nw = try_net_write(fd, data)
+        } else {
+            chunk := (*data)[off:data.len]
+            nw = try_net_write(fd, &chunk)
+        }
+        if nw <= 0 { << false }
+        off += nw
+    }
+    << true
+}
+
 // ===== M:N Coroutine Bidirectional TCP Stream Relay =====
 
 fn tcp_pipe_half(src_fd int, dst_fd int, done chan int) {
     while true {
         chunk := try_net_read(src_fd, 32768)
-        if chunk.len == 0 { <- }
-        nw := try_net_write(dst_fd, &chunk)
-        if nw <= 0 { <- }
+        if chunk.len == 0 {
+            // Propagate TCP half-close (FIN) so request/response peers flush cleanly
+            try_net_shutdown_wr(dst_fd)
+            <-
+        }
+        if !try_net_write_all(dst_fd, &chunk) {
+            try_net_shutdown_rd(src_fd)
+            try_net_shutdown_wr(dst_fd)
+            <-
+        }
     }
     done <- 1
 }
 
 pub fn tcp_bidirectional_relay(fd_a int, fd_b int) {
+    tune_tcp_fd(fd_a)
+    tune_tcp_fd(fd_b)
     done := chan int{cap: 2}
     xu.scope {
         xu tcp_pipe_half(fd_a, fd_b, done)

@@ -1,0 +1,296 @@
+@internal/cluster
+
+#crypto/blake3
+#crypto/chacha20poly1305
+#crypto/mlkem
+#crypto/rand
+#encoding/hex
+#errors
+#internal/core
+#os
+#strings
+
+pub const SECRET_ENC_PREFIX = "xubox-enc:v1:"
+
+pub const PQ_WIRE_PREFIX = "xubox-pq1:"
+
+fn ensure_keys_dir(root &string) string {
+    ksub := "keys"
+    kdir := core.path_join2(root, &ksub)
+    _ := core.try_mkdir_all(&kdir)
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&kdir, 448) // 0700 owner-only
+    }
+    << kdir
+}
+
+fn acquire_keys_lock(root &string) core.StoreLock {
+    _ := ensure_keys_dir(root)
+    lsub := "keys/master.lock"
+    << core.acquire_store_lock(core.path_join2(root, &lsub)) >>>
+}
+
+// ===== Cluster Master Key & ChaCha20-Poly1305 At-Rest Secret Encryption =====
+
+pub fn ensure_cluster_master_key(root &string) string {
+    lk := acquire_keys_lock(root) >>>
+    msub := "keys/cluster_master.key"
+    mp := core.path_join2(root, &msub)
+    existing_hex := strings.trim_space(&core.try_read_str(&mp))
+    if existing_hex.len == 64 {
+        raw := hex.decode_string(existing_hex) >>> (e) {
+            lk.release()
+            >> e
+        }
+        if raw.len == 32 {
+            lk.release()
+            << raw
+        }
+    }
+    raw_new := rand.read(32) >>> (e) {
+        lk.release()
+        >> e
+    }
+    raw_hex := hex.encode_to_string(raw_new + "")
+    _ := core.write_text_atomic(mp + "", &raw_hex) >>> (e) {
+        lk.release()
+        >> e
+    }
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&mp, 384) // 0600 owner-only
+    }
+    lk.release()
+    << raw_new
+}
+
+fn derive_secret_aead_key(root &string) string {
+    mk := ensure_cluster_master_key(root) >>>
+    << blake3.derive_key("xubox-cluster-secret-at-rest-v1", &mk)
+}
+
+pub fn seal_secret_value(root &string, ns &string, secret_name &string, key_name &string, plaintext &string) string {
+    if strings.has_prefix(plaintext, SECRET_ENC_PREFIX) {
+        << *plaintext + ""
+    }
+    aead_key := derive_secret_aead_key(root) >>>
+    nonce := rand.read(chacha20poly1305.NONCE_SIZE) >>>
+    aad := *ns + "/" + *secret_name + ":" + *key_name
+    aead := chacha20poly1305.new(&aead_key) >>>
+    ct := aead.seal(&nonce, plaintext, &aad) >>>
+    << SECRET_ENC_PREFIX + hex.encode_to_string(nonce) + ":" + hex.encode_to_string(ct)
+}
+
+pub fn open_secret_value(root &string, ns &string, secret_name &string, key_name &string, stored &string) string {
+    if !strings.has_prefix(stored, SECRET_ENC_PREFIX) {
+        << *stored + ""
+    }
+    body := (*stored)[SECRET_ENC_PREFIX.len:stored.len]
+    col := strings.index_byte(&body, 58)
+    if col <= 0 || col + 1 >= body.len {
+        >> errors.new("corrupt encrypted secret format")
+    }
+    nonce_hex := body[0:col]
+    ct_hex := body[(col + 1):body.len]
+    nonce := hex.decode_string(nonce_hex) >>>
+    ct := hex.decode_string(ct_hex) >>>
+    aead_key := derive_secret_aead_key(root) >>>
+    aad := *ns + "/" + *secret_name + ":" + *key_name
+    aead := chacha20poly1305.new(&aead_key) >>>
+    << aead.open(&nonce, &ct, &aad) >>>
+}
+
+fn try_seal_secret_value(root &string, ns &string, secret_name &string, key_name &string, plaintext &string) string {
+    << seal_secret_value(root, ns, secret_name, key_name, plaintext) >>> (e) {
+        _ := e.msg()
+        << *plaintext + ""
+    }
+}
+
+fn try_open_secret_value(root &string, ns &string, secret_name &string, key_name &string, stored &string) string {
+    << open_secret_value(root, ns, secret_name, key_name, stored) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn seal_cluster_configs_for_disk(root &string, configs &[]ConfigItem) []ConfigItem {
+    $out := []ConfigItem{}
+    for i in 0:configs.len {
+        c := &configs[i]
+        $kvs := []core.KeyVal{}
+        for k in 0:c.data.len {
+            kv := &c.data[k]
+            if c.is_secret {
+                enc := try_seal_secret_value(root, &c.namespace, &c.name, &kv.key, &kv.val)
+                kvs.push(core.KeyVal{key: kv.key + "", val: enc})
+            } else {
+                kvs.push(core.KeyVal{key: kv.key + "", val: kv.val + ""})
+            }
+        }
+        out.push(ConfigItem{
+            namespace: c.namespace + "",
+            name: c.name + "",
+            is_secret: c.is_secret,
+            data: kvs,
+            updated_at: c.updated_at + ""
+        })
+    }
+    << out
+}
+
+pub fn open_cluster_configs_in_mem(root &string, configs &[]ConfigItem) []ConfigItem {
+    $out := []ConfigItem{}
+    for i in 0:configs.len {
+        c := &configs[i]
+        $kvs := []core.KeyVal{}
+        for k in 0:c.data.len {
+            kv := &c.data[k]
+            if c.is_secret && strings.has_prefix(&kv.val, SECRET_ENC_PREFIX) {
+                dec := try_open_secret_value(root, &c.namespace, &c.name, &kv.key, &kv.val)
+                kvs.push(core.KeyVal{key: kv.key + "", val: dec})
+            } else {
+                kvs.push(core.KeyVal{key: kv.key + "", val: kv.val + ""})
+            }
+        }
+        out.push(ConfigItem{
+            namespace: c.namespace + "",
+            name: c.name + "",
+            is_secret: c.is_secret,
+            data: kvs,
+            updated_at: c.updated_at + ""
+        })
+    }
+    << out
+}
+
+pub fn redact_cluster_configs_for_view(configs &[]ConfigItem) []ConfigItem {
+    $out := []ConfigItem{}
+    for i in 0:configs.len {
+        c := &configs[i]
+        $kvs := []core.KeyVal{}
+        for k in 0:c.data.len {
+            kv := &c.data[k]
+            if c.is_secret {
+                kvs.push(core.KeyVal{key: kv.key + "", val: "<encrypted:chacha20poly1305>"})
+            } else {
+                kvs.push(core.KeyVal{key: kv.key + "", val: kv.val + ""})
+            }
+        }
+        out.push(ConfigItem{
+            namespace: c.namespace + "",
+            name: c.name + "",
+            is_secret: c.is_secret,
+            data: kvs,
+            updated_at: c.updated_at + ""
+        })
+    }
+    << out
+}
+
+// ===== Post-Quantum Worker Wire Envelope (ML-KEM-768 + BLAKE3 + ChaCha20-Poly1305) =====
+
+fn ensure_node_mlkem768_keys(root &string) mlkem.DecapsulationKey768 {
+    lk := acquire_keys_lock(root) >>>
+    sd_sub := "keys/node_mlkem768.seed"
+    ek_sub := "keys/node_mlkem768.ek"
+    sd_p := core.path_join2(root, &sd_sub)
+    ek_p := core.path_join2(root, &ek_sub)
+    sd_hex := strings.trim_space(&core.try_read_str(&sd_p))
+    if sd_hex.len == mlkem.SEED_SIZE * 2 {
+        sd_raw := hex.decode_string(sd_hex) >>> (e) {
+            lk.release()
+            >> e
+        }
+        if sd_raw.len == mlkem.SEED_SIZE {
+            dk := mlkem.new_decapsulation_key_768(&sd_raw) >>> (e) {
+                lk.release()
+                >> e
+            }
+            if core.try_stat_ex(&ek_p).size <= 0 {
+                ek_obj := dk.encapsulation_key()
+                ek_hex := hex.encode_to_string(ek_obj.bytes())
+                _ := core.write_text_atomic(ek_p + "", &ek_hex) >>> (e) {
+                    lk.release()
+                    >> e
+                }
+            }
+            lk.release()
+            << dk
+        }
+    }
+    dk_new := mlkem.generate_key_768() >>> (e) {
+        lk.release()
+        >> e
+    }
+    sd_out := hex.encode_to_string(dk_new.bytes())
+    ek_obj := dk_new.encapsulation_key()
+    ek_out := hex.encode_to_string(ek_obj.bytes())
+    _ := core.write_text_atomic(sd_p + "", &sd_out) >>> (e) {
+        lk.release()
+        >> e
+    }
+    _ := core.write_text_atomic(ek_p + "", &ek_out) >>> (e) {
+        lk.release()
+        >> e
+    }
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&sd_p, 384) // 0600 owner-only ML-KEM-768 decapsulation seed
+        _ := core.try_chmod(&ek_p, 420) // 0644 public encapsulation key
+    }
+    lk.release()
+    << dk_new
+}
+
+pub fn ensure_node_mlkem768_ek_hex(root &string) string {
+    dk := ensure_node_mlkem768_keys(root) >>>
+    ek := dk.encapsulation_key()
+    << hex.encode_to_string(ek.bytes())
+}
+
+pub fn try_ensure_node_mlkem768_ek_hex(root &string) string {
+    << ensure_node_mlkem768_ek_hex(root) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn pq_seal_for_worker(ek_hex &string, aad &string, plaintext &string) string {
+    ek_bytes := hex.decode_string(strings.trim_space(ek_hex)) >>>
+    ek := mlkem.new_encapsulation_key_768(&ek_bytes) >>>
+    enc := ek.encapsulate() >>>
+    aead_key := blake3.derive_key("xubox-pq-worker-envelope-v1", &enc.shared_key)
+    nonce := rand.read(chacha20poly1305.NONCE_SIZE) >>>
+    aead := chacha20poly1305.new(&aead_key) >>>
+    ct := aead.seal(&nonce, plaintext, aad) >>>
+    << PQ_WIRE_PREFIX +
+       hex.encode_to_string(enc.ciphertext) + ":" +
+       hex.encode_to_string(nonce) + ":" +
+       hex.encode_to_string(ct)
+}
+
+pub fn pq_open_on_worker(root &string, aad &string, envelope &string) string {
+    if !strings.has_prefix(envelope, PQ_WIRE_PREFIX) {
+        >> errors.new("invalid post-quantum envelope prefix")
+    }
+    rest := (*envelope)[PQ_WIRE_PREFIX.len:envelope.len]
+    c1 := strings.index_byte(&rest, 58)
+    if c1 <= 0 || c1 + 1 >= rest.len {
+        >> errors.new("corrupt post-quantum envelope (missing kem ciphertext)")
+    }
+    kem_hex := rest[0:c1]
+    rest2 := rest[(c1 + 1):rest.len]
+    c2 := strings.index_byte(&rest2, 58)
+    if c2 <= 0 || c2 + 1 >= rest2.len {
+        >> errors.new("corrupt post-quantum envelope (missing nonce/ciphertext)")
+    }
+    nonce_hex := rest2[0:c2]
+    ct_hex := rest2[(c2 + 1):rest2.len]
+    kem_ct := hex.decode_string(kem_hex) >>>
+    nonce := hex.decode_string(nonce_hex) >>>
+    ct := hex.decode_string(ct_hex) >>>
+    dk := ensure_node_mlkem768_keys(root) >>>
+    shared := dk.decapsulate(&kem_ct) >>>
+    aead_key := blake3.derive_key("xubox-pq-worker-envelope-v1", &shared)
+    aead := chacha20poly1305.new(&aead_key) >>>
+    << aead.open(&nonce, &ct, aad) >>>
+}

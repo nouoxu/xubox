@@ -1,0 +1,116 @@
+@internal/oci
+
+#sync/singleflight
+
+// Keyed zero-closure request coalescer built on #sync/singleflight.Result.
+// Multiple concurrent pull or layer-extract requests sharing the same key
+// execute the leader operation exactly once; followers wait on the broadcast
+// channel and receive the leader's result with shared = true.
+
+struct OciActiveFlight {
+    id int
+    done chan int
+    dups int
+}
+
+struct OciFlightOutcome {
+    val string
+    err string
+    waiters int
+}
+
+struct OciFlightState {
+    next_id int
+    active map[string]OciActiveFlight
+    outcomes map[int]OciFlightOutcome
+}
+
+pub struct OciFlightGroup {
+    state chan OciFlightState
+}
+
+pub struct OciFlightTicket {
+    pub is_leader bool
+    pub cid int
+    pub key string
+    pub done chan int
+    pub res singleflight.Result
+}
+
+pub fn new_oci_flight_group() OciFlightGroup {
+    ch := chan OciFlightState{cap: 1}
+    ch <- OciFlightState{
+        next_id: 1,
+        active: map[string]OciActiveFlight{},
+        outcomes: map[int]OciFlightOutcome{}
+    }
+    << OciFlightGroup{state: ch}
+}
+
+pub fn oci_flight_begin(g $&OciFlightGroup, key string) OciFlightTicket {
+    $st := <- g.state
+    if st.active.has(key) {
+        act := st.active[key]
+        cid := act.id
+        done := act.done
+        st.active[key] = OciActiveFlight{id: cid, done: done, dups: act.dups + 1}
+        om := $&st.outcomes
+        out := om.take(cid)
+        st.outcomes[cid] = OciFlightOutcome{val: out.val + "", err: out.err + "", waiters: out.waiters + 1}
+        g.state <- st
+
+        _ := <- done
+
+        $st2 := <- g.state
+        om2 := $&st2.outcomes
+        out2 := om2.take(cid)
+        v := out2.val + ""
+        e := out2.err + ""
+        rem := out2.waiters - 1
+        if rem > 0 {
+            st2.outcomes[cid] = OciFlightOutcome{val: v + "", err: e + "", waiters: rem}
+        }
+        g.state <- st2
+        << OciFlightTicket{
+            is_leader: false,
+            cid: cid,
+            key: key + "",
+            done: done,
+            res: singleflight.Result{val: v, err: e, shared: true}
+        }
+    }
+    cid := st.next_id
+    st.next_id = cid + 1
+    done := chan int{cap: 0}
+    st.active[key] = OciActiveFlight{id: cid, done: done, dups: 0}
+    st.outcomes[cid] = OciFlightOutcome{val: "", err: "", waiters: 0}
+    g.state <- st
+    << OciFlightTicket{
+        is_leader: true,
+        cid: cid,
+        key: key + "",
+        done: done,
+        res: singleflight.Result{val: "", err: "", shared: false}
+    }
+}
+
+pub fn oci_flight_end(g $&OciFlightGroup, t &OciFlightTicket, val string, err_msg string) bool {
+    $st2 := <- g.state
+    $shared := false
+    if st2.active.has(t.key) && st2.active[t.key].id == t.cid {
+        shared = st2.active[t.key].dups > 0
+        am := $&st2.active
+        am.delete(t.key)
+    }
+    if st2.outcomes.has(t.cid) {
+        om2 := $&st2.outcomes
+        out2 := om2.take(t.cid)
+        if out2.waiters > 0 {
+            shared = true
+            st2.outcomes[t.cid] = OciFlightOutcome{val: val + "", err: err_msg + "", waiters: out2.waiters}
+        }
+    }
+    g.state <- st2
+    close(t.done)
+    << shared
+}

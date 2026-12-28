@@ -3,7 +3,7 @@
 #strconv
 #strings
 
-pub const XUBOX_VERSION = "0.1.3"
+pub const XUBOX_VERSION = "0.2.0"
 
 pub const XUBOX_DOCKER_API_VERSION = "1.45"
 
@@ -121,6 +121,8 @@ pub struct ResourceLimits {
     pub memory_bytes int
     pub cpus_milli int
     pub pids_limit int
+    pub io_read_bps int
+    pub io_write_bps int
 }
 
 pub struct ContainerSpec {
@@ -167,6 +169,8 @@ pub struct ContainerState {
     pub error string
     pub overlay_active bool
     pub ip_addr string
+    pub restart_count int
+    pub manual_stop bool
 }
 
 pub struct ContainerStats {
@@ -348,7 +352,9 @@ pub fn empty_limits() ResourceLimits {
     << ResourceLimits{
         memory_bytes: 0,
         cpus_milli: 0,
-        pids_limit: 0
+        pids_limit: 0,
+        io_read_bps: 0,
+        io_write_bps: 0
     }
 }
 
@@ -398,7 +404,9 @@ pub fn empty_container_state(id string) ContainerState {
         finished_at: "",
         error: "",
         overlay_active: false,
-        ip_addr: ""
+        ip_addr: "",
+        restart_count: 0,
+        manual_stop: false
     }
 }
 

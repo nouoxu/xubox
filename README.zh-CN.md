@@ -11,10 +11,10 @@ XuBox 是一个兼容 Docker/OCI 标准的容器引擎，基于 [Xu](https://xul
 ## 核心特性
 
 - **单二进制纯 Xu 架构（零 GC、零 QEMU、零第三方子进程）**：Xu 启动阶段严格单线程（`G_MT_ACTIVE == 0`），使 `xubox __shim` 能够在纯 Xu 中直接调用 Linux namespace / `pivot_root` / `ioctl` 系统调用；macOS 与 Windows 运行内置的纯 Xu 硬件加速 micro-VMM（`xubox __vmm`），不依赖外部二进制（无 QEMU、无 `wsl.exe`、无 `nsenter`、无 `ip`）。
-- **编译期资源安全（`@obligation`）**：文件锁（`StoreLock`）与挂载租约（`MountObligation`）必须在每条控制流路径上显式释放、提交或回滚（`XU024`）。
+- **编译期资源安全（`@obligation`）与纯 Xu 原生并发**：文件锁（`StoreLock`）、挂载租约（`MountObligation`）与加权信号量许可（`SemPermit`）必须在每条控制流路径上显式释放、提交或回滚（`XU024`）。深度利用 `xu.scope` + `split_mut`（`$&[$]int`）无锁 4 路并行校验 OCI 层 SHA-256、基于 `#sync/singleflight` 的 `OciFlightGroup` 拉取/解压请求合并、`#rate` 令牌桶认证限流（`HTTP 429`）以及实时 Prometheus/JSON `/metrics`。
 - **路线 A 跨平台执行架构**：
-  - **Linux**：原生内核隔离（`__shim` -> fork PID 1、namespace、OverlayFS 与 CoW 回退、`pivot_root`、cgroups v2、纯 Xu `ioctl` 网桥/回环配置、内置容器 DNS、M:N TCP 端口转发）。
-  - **macOS**：内置纯 Xu ARM64 micro-VMM（`Hypervisor.framework` `hv_vcpu_run` + 硬件 `GICv3`、纯 Xu FDT v17 构建器、16550A UART、VirtIO-MMIO v2 Blk/9P2000.L/Net/RNG、用户态 ARP/ICMP/UDP-DNS/TCP-NAT、HTTP `101` TCP 端口隧道以及纯 Xu `070701` `cpio.gz` initramfs 叠加层）。
+  - **Linux**：原生内核隔离（`__shim` -> fork PID 1、namespace、OverlayFS 与 CoW 回退、`pivot_root`、cgroups v2 含 `io.max` `--io-read-bps`/`--io-write-bps`、纯 Xu `ioctl` 网桥/回环配置、内置容器 DNS、M:N TCP 端口转发）。
+  - **macOS**：内置纯 Xu ARM64 micro-VMM（`Hypervisor.framework` `hv_vcpu_run` + 硬件 `GICv3`、纯 Xu FDT v17 构建器、16550A UART、5 个 VirtIO-MMIO v2 设备含由**纯 Xu 稀疏 `ext2` 格式化器**生成的持久化可读写磁盘 `machine/disk.raw` `/dev/vdb`、9P2000.L、Net、RNG、用户态 ARP/ICMP/UDP-DNS/TCP-NAT、HTTP `101` TCP 端口隧道以及纯 Xu `070701` `cpio.gz` initramfs 叠加层）。
   - **Windows**：内置纯 Xu `WinHvPlatform.dll`（WHPX）VMM 后端架构，直接加载 64 位 `bzImage` 并复用同一套纯 Xu VirtIO-MMIO / 9P / NAT 协议栈。
 - **三层 XUN 配置与宿主机持久化**：
   - 全局引擎与容器默认策略位于 `config.xun`（`registry_mirrors`、`alpine_mirrors`、VM 配置与 `containers:` 默认项）。
@@ -22,9 +22,9 @@ XuBox 是一个兼容 Docker/OCI 标准的容器引擎，基于 [Xu](https://xul
   - 每个容器的 `containers/<id>/config.xun` 与 `state.xun` 直接持久化在宿主机文件系统中（跨 micro-VM 重启保留），可通过 `xubox inspect` 或桌面端检查器查看。
 - **OCI Registry v1.1 + 多阶段构建 + Compose**：
   - 直连 Docker Hub、GHCR 与私有仓库拉取/推送（Bearer 鉴权、跨主机重定向脱敏、多架构 Manifest Index、`xu.scope` 并发 Blob 下载、SHA-256 校验、PAX tar + GZIP/ZSTD + `.wh.*` whiteout 处理）。
-- **混合后量子镜像签名（`Ed25519 + ML-DSA-65`）**：使用 RFC 8032 Ed25519 与 NIST FIPS 204 ML-DSA-65 同时对 OCI Manifest 进行签名与验签（`xubox sign` / `xubox verify`）。
-- **纯 Xu 类 Kubernetes 集群编排**：声明式 `.xun` 集群清单（`configs`、`secrets`、`deployments`、`services`、`probe`），期望状态协调循环支持镜像或 Config/Secret 变更滚动更新、就绪探针（`http`/`tcp`/`exec`）、Pod-IP 别名网络、内置 M:N L4 轮询 TCP Service 负载均衡及多节点调度（`xubox cluster init|join|nodes|status|reconcile|leave`）。
-- **Docker 兼容 REST API（`xubox serve`）**：提供 `/_ping`、`/version`、`/info`、`/images/*`、`/containers/*`、`/networks`、`/volumes`，以及 `/xubox/v1/*` 结构化 RPC（含配置/容器同步、inspect 与集群控制面/节点路由）和 `/xubox/v1/tunnel` 原始 TCP 升级隧道。
+- **混合后量子镜像签名（`Ed25519 + ML-DSA-65`）与 Secret 后量子加密（`ML-KEM-768 + ChaCha20-Poly1305`）**：使用 RFC 8032 Ed25519 与 NIST FIPS 204 ML-DSA-65 对 OCI Manifest 进行签名与验签（`xubox sign` / `xubox verify`）。集群 `Secret` 落盘使用 `ChaCha20-Poly1305 + BLAKE3` 带 AAD 绑定加密（`xubox-enc:v1:`），状态接口自动脱敏，Leader 下发至 Worker 时使用 `ML-KEM-768` 后量子信封加密（`xubox-pq1:`）。
+- **纯 Xu 类 Kubernetes 集群编排与 Raft 高可用**：声明式 `.xun` 集群清单（`configs`、`secrets`、`deployments`、`services`、`probe`），期望状态协调循环支持金丝雀安全滚动更新、就绪探针（`http`/`tcp`/`exec`）、Pod-IP 别名网络、内置 M:N L4 `least-conn`/`round-robin`/`random` Service 负载均衡与 `3s` 被动熔断，以及纯 Xu Raft-lite 控制面多节点共识与自动选主（`xubox cluster init --peers url1,url2`）。
+- **Docker 兼容 REST API（`xubox serve`）**：提供 `/_ping`、`/metrics`（Prometheus）、`/xubox/v1/metrics`（JSON）、`/version`、`/info`、`/images/*`、`/containers/*`、`/networks`、`/volumes`，以及 `/xubox/v1/*` 结构化 RPC（含配置/容器同步、inspect、Raft 共识 RPC 与集群控制面/节点路由）和 `/xubox/v1/tunnel` 原始 TCP 升级隧道。
 - **原生零 WebView 桌面工作台 GUI**：基于 Xu `#ui` + `#ui/draw` + `#ui/widgets`（`--desktop --no-webview`）构建的 Ocean-Slate 左侧边栏工作台，支持实时搜索过滤、矢量图标、可折叠快捷创建、`.xun` 配置启动、多行日志/配置/Exec 控制台、容器默认策略设置，以及实时热切换多语言界面（`auto`、`zh-CN`、`zh-TW`、`en-US`、`ja-JP`）。
 
 ## 项目结构
@@ -180,7 +180,8 @@ XuBox 默认启用 5 层纯 Xu 安全防线（可随时运行 `./xubox security`
 2. **符号链接隔离解压、摘要校验与构建防护（`internal/core/security_policy.xu`、`internal/oci/`、`internal/runtime/builder.xu`）**：`secure_join_rootfs` 将 `..` 钳制在容器 rootfs 内并把绝对符号链接按容器根解析（40 跳 ELOOP 保护）；OCI tar 解压与打包强制 `mode & 0x1ff` 剥离 setuid/setgid 位（`CVE-2023-0386`），拒绝 `TYPE_CHAR`/`TYPE_BLOCK`/`TYPE_FIFO` 设备节点，并限制解压层最大 `512 MiB` / `100000` 项；严格校验 SHA-256 十六进制摘要防 `CVE-2024-3727` 路径穿越；`xubox build` 阻止 `COPY`/`ADD` 越界与符号链接读取宿主机（`CVE-2024-23651/23652`），且 `RUN` 构建容器使用 `bridge` 网络。
 3. **默认拒绝引擎与集群策略（`config.xun` `security:`、`internal/cluster/`）**：默认拦截 `--privileged`、`--network host`、`seccomp=unconfined`、关闭 `no-new-privileges`、高危 `--cap-add`（`SYS_ADMIN`、`SYS_MODULE`、`BPF` 等）、集群清单与 `agent/run` 中的路径穿越标识符，以及敏感宿主机挂载（`/`、`/etc`、`/proc`、`/sys`、`/dev`、`docker.sock`、`.ssh`、`.gnupg`、`.aws`、`.kube`、`.xubox`、`Keychains`）。
 4. **VirtIO-9P 与 SLIRP NAT 隔离（`internal/vmm/virtio_9p.xu`、`internal/vmm/net_nat.xu`）**：强制分隔符边界校验、16 跳符号链接链检查（`P9_EPERM`）与凭据目录 ACL（`P9_EACCES`），并拦截容器/Guest 访问 `127.0.0.0/8`、`169.254.0.0/16` 云 IMDS 及网关 `10.0.2.2` 的特权/API/数据库端口。
-5. **Daemon API 令牌鉴权与隧道加固（`internal/daemon/`）**：自动生成 256 位每 VM `machine/vm.token`（`0600`），通过常量时间 `X-XuBox-Token` 校验鉴权（VM 内守护进程绑定 `10.0.2.15:23750`，防御 `CVE-2025-9074`）；`/xubox/v1/tunnel` 仅允许已注册容器 IP 与发布/服务端口（防 SSRF，未注册目标返回 HTTP `403`）；Unix Socket 权限设为 `0600`；支持 `security.api_token` / `XUBOX_API_TOKEN`；默认拒绝未鉴权的非回环 `xubox serve --listen`（需显式 `--allow-remote`）。
+5. **Daemon API 令牌鉴权与隧道加固（`internal/daemon/`）**：自动生成 256 位每 VM `machine/vm.token`（`0600`），通过常量时间 `X-XuBox-Token` 校验鉴权（VM 内守护进程绑定 `10.0.2.15:23750`，防御 `CVE-2025-9074`）；`/xubox/v1/tunnel` 仅允许已注册容器 IP 与发布/服务端口（防 SSRF，未注册目标返回 HTTP `403`）；Unix Socket 权限设为 `0600`；支持 `security.api_token` / `XUBOX_API_TOKEN`；启用 `15s` 请求超时与 `256` API / `2048` 代理并发信号量；默认拒绝未鉴权的非回环 `xubox serve --listen`（需显式 `--allow-remote`）。
+6. **高可用与高并发加固**：带重试退避的 `@obligation StoreLock`、随机后缀原子写入、`0600` 后量子密钥并校验全部层 Blob 哈希、VirtIO-MMIO `4 MiB` 描述符与 `256` 队列上限、无冲突 `/16` IPAM、`restart_policy` 守护重启与 VM 重启自动恢复、磁盘 `log_max_bytes` 实时轮转、金丝雀安全滚动更新、TCP `SHUT_WR` 半关闭与完整写循环，以及支持 `least-conn`/`round-robin`/`random` 与 `3s` 被动熔断的 L4 负载均衡。
 
 ```sh
 ./xubox security

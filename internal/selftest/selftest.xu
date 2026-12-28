@@ -14,8 +14,11 @@ xrt #internal/runtime
 #net
 #net/http
 #os
+#rate
 #strconv
 #strings
+#sync/semaphore
+#sync/singleflight
 #time
 #ui
 #ui/widgets
@@ -764,8 +767,8 @@ fn test_cluster_orchestrator(tmp_root &string) bool {
     // 2. Multi-node anti-affinity & node_selector scheduler
     now_s := time.now_time().sec
     nodes := [
-        cluster.ClusterNode{id: "n1", name: "leader-1", role: "leader", api_url: "", arch: "arm64", cpus: 2, memory_mb: 2048, running_pods: 0, status: cluster.NODE_READY, last_heartbeat_sec: now_s, labels: [core.KeyVal{key: "tier", val: "edge"}]},
-        cluster.ClusterNode{id: "n2", name: "worker-1", role: "worker", api_url: "http://10.0.0.2:23750", arch: "amd64", cpus: 2, memory_mb: 2048, running_pods: 0, status: cluster.NODE_READY, last_heartbeat_sec: now_s, labels: [core.KeyVal{key: "tier", val: "edge"}]}
+        cluster.ClusterNode{id: "n1", name: "leader-1", role: "leader", api_url: "", arch: "arm64", cpus: 2, memory_mb: 2048, running_pods: 0, status: cluster.NODE_READY, last_heartbeat_sec: now_s, labels: [core.KeyVal{key: "tier", val: "edge"}], pq_ek_hex: ""},
+        cluster.ClusterNode{id: "n2", name: "worker-1", role: "worker", api_url: "http://10.0.0.2:23750", arch: "amd64", cpus: 2, memory_mb: 2048, running_pods: 0, status: cluster.NODE_READY, last_heartbeat_sec: now_s, labels: [core.KeyVal{key: "tier", val: "edge"}], pq_ek_hex: ""}
     ]
     $reps := []cluster.ReplicaInfo{}
     sel1 := cluster.select_node_for_replica(&nodes, &mf.deployments[0], &reps, 0)
@@ -778,7 +781,7 @@ fn test_cluster_orchestrator(tmp_root &string) bool {
         << false
     }
     bad_tok := "wrong-token"
-    w_node := cluster.ClusterNode{id: "w1", name: "worker-1", role: "worker", api_url: "http://10.0.0.9:23750", arch: "amd64", cpus: 4, memory_mb: 4096, running_pods: 0, status: cluster.NODE_READY, last_heartbeat_sec: now_s, labels: []core.KeyVal{}}
+    w_node := cluster.ClusterNode{id: "w1", name: "worker-1", role: "worker", api_url: "http://10.0.0.9:23750", arch: "amd64", cpus: 4, memory_mb: 4096, running_pods: 0, status: cluster.NODE_READY, last_heartbeat_sec: now_s, labels: []core.KeyVal{}, pq_ek_hex: ""}
     bad_ok := !try_reg_worker(&cl_root, &bad_tok, &w_node)
     good_ok := try_reg_worker(&cl_root, &lst_st.join_token, &w_node)
     if !st_ok(bad_ok && good_ok, "Cluster token auth (reject invalid, accept valid worker)") { << false }
@@ -1382,6 +1385,465 @@ fn test_security_hardening(tmp_root &string) bool {
     << st_ok(ok_cmf, "Cluster manifest rejects traversal namespace & sensitive host bind mounts")
 }
 
+fn ipam_worker(root string, idx int, out chan string) {
+    nn := "bridge"
+    al := xrt.try_ipam_alloc(&root, &nn)
+    p := root + "/concurrent_" + strconv.itoa(idx) + ".xun"
+    body := "idx: " + strconv.itoa(idx) + "\nip: " + al.ip + "\n"
+    _ := core.write_text_atomic(p, &body) >>> (e) {
+        _ := e.msg()
+        out <- ""
+        <<
+    }
+    out <- al.ip + ""
+}
+
+fn hc_echo_server(lfd int, stop_ch chan int) {
+    while true {
+        $done := false
+        select {
+            _ := <- stop_ch { done = true }
+            else { }
+        }
+        if done { <- }
+        cfd := core.try_net_accept(lfd)
+        $done2 := false
+        select {
+            _ := <- stop_ch { done2 = true }
+            else { }
+        }
+        if done2 {
+            if cfd >= 0 { core.try_net_close(cfd) }
+            <-
+        }
+        if cfd < 0 {
+            time.sleep(5 * 1000000)
+            ->
+        }
+        xu hc_echo_conn(cfd)
+    }
+}
+
+fn hc_echo_conn(fd int) {
+    core.tune_tcp_fd(fd)
+    $buf := ""
+    while true {
+        chunk := core.try_net_read(fd, 4096)
+        if chunk.len == 0 { <- }
+        buf = buf + chunk
+    }
+    if buf.len > 0 {
+        _ := core.try_net_write_all(fd, &buf)
+    }
+    core.try_net_close(fd)
+}
+
+fn hc_lb_client(addr string, idx int, out chan int) {
+    fd := core.try_net_dial_ns(&addr, 3 * 1000000000)
+    if fd < 0 {
+        out <- 0
+        <<
+    }
+    core.tune_tcp_fd(fd)
+    $payload := "REQ-" + strconv.itoa(idx) + "-"
+    for _ in 0:12 { payload = payload + "0123456789abcdef" }
+    if !core.try_net_write_all(fd, &payload) {
+        core.try_net_close(fd)
+        out <- 0
+        <<
+    }
+    // Half-close write side to verify SHUT_WR propagation end-to-end
+    core.try_net_shutdown_wr(fd)
+    $got := ""
+    while true {
+        ch := core.try_net_read(fd, 4096)
+        if ch.len == 0 { <- }
+        got = got + ch
+    }
+    core.try_net_close(fd)
+    if got == payload { out <- 1 } else { out <- 0 }
+}
+
+fn test_ha_and_concurrency(tmp_root &string) bool {
+    // 1. Contended StoreLock + same-PID atomic writes + collision-free IPAM (16 coroutines)
+    ip_sub := "ha_ipam"
+    ip_root := core.path_join2(tmp_root, &ip_sub)
+    core.try_ensure_default_net_vols(&ip_root)
+    // Pre-occupy 172.20.0.2 to verify IPAM skips active container IPs
+    $occ_sp := core.empty_container_spec()
+    occ_sp.id = "occ_nginx_001"
+    occ_sp.name = "occ-nginx"
+    occ_sp.ip_addr = "172.20.0.2"
+    _ := core.try_mkdir_all(&(ip_root + "/containers/occ_nginx_001"))
+    _ := core.try_save_container_spec(&ip_root, &occ_sp)
+
+    n_workers := 16
+    ip_out := chan string{cap: n_workers}
+    xu.scope {
+        for i in 0:n_workers {
+            xu ipam_worker(ip_root + "", i, ip_out)
+        }
+    }
+    $seen_ips := []string{}
+    $ip_ok := true
+    for _ in 0:n_workers {
+        ip := <- ip_out
+        if ip.len == 0 || ip == "172.20.0.2" {
+            ip_ok = false
+        }
+        for k in 0:seen_ips.len {
+            if seen_ips[k] == ip { ip_ok = false }
+        }
+        seen_ips.push(ip)
+    }
+    if !st_ok(ip_ok && seen_ips.len == n_workers, "Contended StoreLock + atomic writes + 16-way IPAM skip active IP") { << false }
+
+    // 2. /16 IPAM scaling past .255 without collision
+    $wrap_ok := true
+    $nets := core.load_networks_index(&ip_root)
+    if nets.len > 0 {
+        nets[0].next_ip = 254
+        _ := core.save_networks_index(&ip_root, &nets) >>> (e) {
+            _ := e.msg()
+            wrap_ok = false
+            << false
+        }
+        nn := "bridge"
+        a1 := xrt.try_ipam_alloc(&ip_root, &nn)
+        a2 := xrt.try_ipam_alloc(&ip_root, &nn)
+        a3 := xrt.try_ipam_alloc(&ip_root, &nn)
+        wrap_ok = wrap_ok && a1.ip == "172.20.0.254" &&
+                  strings.has_prefix(&a2.ip, "172.20.1.") &&
+                  a2.ip != a3.ip
+    }
+    if !st_ok(wrap_ok, "/16 IPAM scales cleanly past 172.20.0.254 into 172.20.1.x") { << false }
+
+    // 3. PQ signature verifies ALL layer blobs on disk (rejects 1-byte layer tamper)
+    pq_sub := "ha_pq"
+    pq_root := core.path_join2(tmp_root, &pq_sub)
+    _ := core.ensure_store_dirs(&pq_root) >>> (e) { eprintln(e.msg())
+        << false }
+    ks := ["app.txt"]
+    vs := ["trusted-layer"]
+    lgz := make_test_layer_gz(&ks, &vs) >>> (e) { eprintln(e.msg())
+        << false }
+    empty_exp := ""
+    ldig := oci.store_put_blob(&pq_root, &lgz, &empty_exp) >>> (e) { eprintln(e.msg())
+        << false }
+    $pcfg := core.empty_image_config()
+    pcfg.diff_ids = ["sha256:" + sha256.sum256(lgz + "")]
+    pcfg_raw := oci.encode_image_config_json(&pcfg)
+    pcfg_dig := oci.store_put_blob(&pq_root, &pcfg_raw, &empty_exp) >>> (e) { eprintln(e.msg())
+        << false }
+    pld := [strings.clone(&ldig)]
+    pls := [lgz.len]
+    pmf_raw := oci.encode_oci_manifest_json(&pcfg_dig, pcfg_raw.len, &pld, &pls)
+    pmf_dig := oci.store_put_blob(&pq_root, &pmf_raw, &empty_exp) >>> (e) { eprintln(e.msg())
+        << false }
+    $pim := core.empty_local_image()
+    pim.id = core.short_id(&pcfg_dig)
+    pim.repo_tag = "pq-layer:v1"
+    pim.digest = pmf_dig
+    pim.config_digest = pcfg_dig
+    pim.size = lgz.len
+    pim.layers = [strings.clone(&ldig)]
+    pim.chain_ids = [strings.clone(&ldig)]
+    pim.config = pcfg
+    _ := oci.upsert_local_image(&pq_root, &pim) >>> (e) { eprintln(e.msg())
+        << false }
+    _ := oci.xubox_sign_image(&pq_root, &pim.repo_tag) >>> (e) { eprintln(e.msg())
+        << false }
+    ok_pq_clean := try_verify_sig(&pq_root, &pim.repo_tag)
+    lp := oci.blob_path(&pq_root, &ldig)
+    orig_l := core.try_read_str(&lp)
+    bad_l := orig_l + "X"
+    _ := core.try_write_str(&lp, &bad_l)
+    ok_pq_tamper := !try_verify_sig(&pq_root, &pim.repo_tag)
+    _ := core.try_write_str(&lp, &orig_l)
+    if !st_ok(ok_pq_clean && ok_pq_tamper, "Hybrid PQ verify detects tampered layer blob on disk") { << false }
+
+    // 4. VirtIO-MMIO oversized descriptor guard & queue_num clamping
+    $vdev := vmm.new_virtio_blk_dev(48, 4096)
+    _ := vmm.vio_mmio_write($&vdev, 0x038, 65535)
+    bad_segs := [vmm.VqBufSeg{gpa: 0x40000000, len: 1073741824}]
+    $dummy_null := vmm.vio_guest_ptr(vmm.vio_guest_ptr_null(), 0, 0, 0, 0)
+    _ := dummy_null
+    oversized_out := vmm.vio_read_chain_bytes(vmm.vio_guest_ptr_null(), 0x40000000, 4096, &bad_segs)
+    ok_vio := vdev.q0.num == 256 && oversized_out.len == 0
+    if !st_ok(ok_vio, "VirtIO-MMIO clamps QUEUE_NUM <= 256 & rejects 1 GiB descriptor chain") { << false }
+
+    // 5. restart_policy decision matrix
+    p_no := "no"
+    p_al := "always"
+    p_us := "unless-stopped"
+    p_of := "on-failure"
+    p_of3 := "on-failure:3"
+    ok_rp := !xrt.should_restart_container(&p_no, 1, 1, false) &&
+             xrt.should_restart_container(&p_al, 0, 1, false) &&
+             !xrt.should_restart_container(&p_al, 1, 1, true) &&
+             xrt.should_restart_container(&p_us, 1, 1, false) &&
+             !xrt.should_restart_container(&p_us, 1, 1, true) &&
+             !xrt.should_restart_container(&p_of, 0, 1, false) &&
+             xrt.should_restart_container(&p_of, 137, 1, false) &&
+             xrt.should_restart_container(&p_of3, 1, 3, false) &&
+             !xrt.should_restart_container(&p_of3, 1, 4, false)
+    if !st_ok(ok_rp, "Container supervisor restart_policy matrix (always/unless-stopped/on-failure:N/manual_stop)") { << false }
+
+    // 6. High-concurrency L4 LB (least-conn + dead-backend circuit breaker + TCP half-close)
+    $b1 := net.listen_on("tcp", "127.0.0.1:0") >>> (e) { eprintln(e.msg())
+        << false }
+    b1_addr := b1.addr()
+    b1_fd := b1.detach_fd()
+    b1_stop := chan int{cap: 1}
+    xu hc_echo_server(b1_fd, b1_stop)
+
+    $b2 := net.listen_on("tcp", "127.0.0.1:0") >>> (e) { eprintln(e.msg())
+        << false }
+    b2_addr := b2.addr()
+    b2_fd := b2.detach_fd()
+    b2_stop := chan int{cap: 1}
+    xu hc_echo_server(b2_fd, b2_stop)
+
+    // Include an unreachable backend to verify passive outlier circuit-breaking
+    lb_eps := ["127.0.0.1:1", b1_addr + "", b2_addr + ""]
+    lb_upd := chan string{cap: 4}
+    lb_quit := chan int{cap: 1}
+    lb_addr := cluster.start_single_service_lb_with_strategy("127.0.0.1:0", lb_eps, "least-conn", lb_upd, lb_quit)
+    if lb_addr.len == 0 {
+        b1_stop <- 1
+        b2_stop <- 1
+        << false
+    }
+    n_cli := 32
+    cli_out := chan int{cap: n_cli}
+    xu.scope {
+        for i in 0:n_cli {
+            xu hc_lb_client(lb_addr + "", i, cli_out)
+        }
+    }
+    $passed_cli := 0
+    for _ in 0:n_cli { passed_cli += <- cli_out }
+
+    lb_quit <- 1
+    core.wake_tcp_listener(&lb_addr)
+    b1_stop <- 1
+    core.wake_tcp_listener(&b1_addr)
+    core.try_net_close(b1_fd)
+    b2_stop <- 1
+    core.wake_tcp_listener(&b2_addr)
+    core.try_net_close(b2_fd)
+    << st_ok(passed_cli == n_cli, "32-way concurrent L4 LB (least-conn + dead-backend circuit-breaker + SHUT_WR half-close)")
+}
+
+fn sf_extract_worker(fg oci.OciFlightGroup, root string, dig string, cid string, out_ch chan bool) {
+    $fg_m := fg
+    res := oci.ensure_layer_extracted_coalesced($&fg_m, &root, &dig, &cid)
+    out_ch <- res.err.len == 0 && res.val.len > 0
+}
+
+fn try_open_secret_ok(root &string, ns &string, sname &string, key &string, ct &string) bool {
+    _ := cluster.open_secret_value(root, ns, sname, key, ct) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn try_pq_open_ok(root &string, aad &string, env &string) bool {
+    _ := cluster.pq_open_on_worker(root, aad, env) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn try_verify_layers_parallel_n(root &string, ldigs &[]string) int {
+    << oci.verify_layer_blobs_parallel(root, ldigs) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+fn test_v020_xu_native_features(tmp_root &string) bool {
+    sub := "v020_test"
+    vr := core.path_join2(tmp_root, &sub)
+    _ := core.try_remove_all(&vr)
+    _ := core.try_mkdir_all(&vr)
+    _ := core.ensure_store_dirs(&vr) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+
+    // 1. @obligation SemPermit acquire/saturation/release
+    sem := semaphore.new_weighted(2)
+    p1 := core.try_acquire_sem_permit(sem)
+    p2 := core.try_acquire_sem_permit(sem)
+    p3 := core.try_acquire_sem_permit(sem)
+    $sem_ok := p1.active && p2.active && !p3.active
+    p3.release()
+    p2.release()
+    p4 := core.try_acquire_sem_permit(sem)
+    sem_ok = sem_ok && p4.active
+    p4.release()
+    p1.release()
+    if !st_ok(sem_ok, "@obligation SemPermit acquire, saturation & release") { << false }
+
+    // 2. #sync/singleflight 16-coroutine concurrent layer extraction coalescing
+    $tw := tar.new_writer()
+    $hdr := tar.new_header()
+    hdr.name = "hello.txt"
+    hdr.typeflag = tar.TYPE_REG
+    hdr.mode = 420
+    body := "singleflight-pure-xu"
+    hdr.size = body.len
+    _ := tw.write_header(&hdr, &body) >>> (e) { eprintln(e.msg())
+        << false }
+    _ := tw.close() >>> (e) { eprintln(e.msg())
+        << false }
+    tar_b := tw.bytes()
+    gz_b := gzip.compress(&tar_b) >>> (e) { eprintln(e.msg())
+        << false }
+    exp_d := ""
+    ldig := oci.store_put_blob(&vr, &gz_b, &exp_d) >>> (e) { eprintln(e.msg())
+        << false }
+    cid := "sha256:" + sha256.sum256("sf-chain")
+    fg := oci.new_oci_flight_group()
+    n_sf := 16
+    sf_out := chan bool{cap: n_sf}
+    xu.scope {
+        for _ in 0:n_sf {
+            xu sf_extract_worker(fg, vr + "", ldig + "", cid + "", sf_out)
+        }
+    }
+    $sf_ok_n := 0
+    for _ in 0:n_sf {
+        if <- sf_out { sf_ok_n += 1 }
+    }
+    ddir := oci.layer_diff_dir(&vr, &cid)
+    hf := ddir + "/hello.txt"
+    if !st_ok(sf_ok_n == n_sf && core.try_read_str(&hf) == body, "#sync/singleflight 16-way concurrent layer extraction coalescing") { << false }
+
+    // 3. xu.scope + split_mut 4-way parallel layer SHA-256 verification + tamper rejection
+    $ldigs := []string{}
+    for i in 0:5 {
+        payload := "layer-payload-" + strconv.itoa(i)
+        dg := oci.store_put_blob(&vr, &payload, &exp_d) >>> (e) { eprintln(e.msg())
+            << false }
+        ldigs.push(dg)
+    }
+    par_n := try_verify_layers_parallel_n(&vr, &ldigs)
+    // Tamper layer 3 blob on disk and verify parallel check catches it
+    bp3 := oci.blob_path(&vr, &ldigs[3])
+    tampered := "CORRUPTED-BLOB-DATA"
+    _ := core.try_write_str(&bp3, &tampered)
+    tamper_caught := try_verify_layers_parallel_n(&vr, &ldigs) < 0
+    if !st_ok(par_n == 5 && tamper_caught, "xu.scope + split_mut 4-way parallel layer SHA-256 verify & tamper detect") { << false }
+
+    // 4. #rate token-bucket burst & throttling
+    $lim := rate.new(1, 3)
+    r_ok := lim.allow() && lim.allow() && lim.allow() && !lim.allow()
+    if !st_ok(r_ok, "#rate token-bucket burst & auth throttling") { << false }
+
+    // 5. ChaCha20-Poly1305 + BLAKE3 cluster Secret at-rest encryption + AAD tamper rejection + redaction
+    $cst := cluster.empty_cluster_state()
+    cst.cluster_enabled = true
+    cst.configs.push(cluster.ConfigItem{
+        namespace: "prod",
+        name: "db-creds",
+        is_secret: true,
+        data: [core.KeyVal{key: "password", val: "super-secret-p@ss!"}],
+        updated_at: "2026-12-27T00:00:00Z"
+    })
+    _ := cluster.save_cluster_state(&vr, &cst) >>> (e) { eprintln(e.msg())
+        << false }
+    raw_disk := core.try_read_str(&cluster.cluster_state_path(&vr))
+    loaded := cluster.load_cluster_state(&vr)
+    ns_s := "prod"
+    sn_s := "db-creds"
+    kn_s := "password"
+    wrong_k := "other-key"
+    pt_s := "super-secret-p@ss!"
+    sealed_val := cluster.seal_secret_value(&vr, &ns_s, &sn_s, &kn_s, &pt_s) >>> (e) { eprintln(e.msg())
+        << false }
+    aad_rejected := !try_open_secret_ok(&vr, &ns_s, &sn_s, &wrong_k, &sealed_val)
+    status_j := cluster.encode_cluster_status_json(&loaded)
+    sec_ok := strings.contains(&raw_disk, cluster.SECRET_ENC_PREFIX) &&
+              !strings.contains(&raw_disk, "super-secret-p@ss!") &&
+              loaded.configs.len == 1 && loaded.configs[0].data[0].val == "super-secret-p@ss!" &&
+              aad_rejected &&
+              !strings.contains(&status_j, "super-secret-p@ss!") &&
+              strings.contains(&status_j, "<encrypted:chacha20poly1305>")
+    if !st_ok(sec_ok, "ChaCha20-Poly1305 + BLAKE3 Secret at-rest encryption, AAD check & status redaction") { << false }
+
+    // 6. ML-KEM-768 + BLAKE3 + ChaCha20-Poly1305 post-quantum worker dispatch wire envelope
+    ek_hex := cluster.ensure_node_mlkem768_ek_hex(&vr) >>> (e) { eprintln(e.msg())
+        << false }
+    aad_pod := "xb-prod-api-0"
+    wrong_pod := "xb-prod-api-1"
+    wire_pt := "{\"env\":[\"API_KEY=pq-protected\"]}"
+    env_pq := cluster.pq_seal_for_worker(&ek_hex, &aad_pod, &wire_pt) >>> (e) { eprintln(e.msg())
+        << false }
+    env_dec := cluster.pq_open_on_worker(&vr, &aad_pod, &env_pq) >>> (e) { eprintln(e.msg())
+        << false }
+    pq_ok := strings.has_prefix(&env_pq, cluster.PQ_WIRE_PREFIX) &&
+             env_dec == wire_pt &&
+             !try_pq_open_ok(&vr, &wrong_pod, &env_pq)
+    if !st_ok(pq_ok, "ML-KEM-768 + ChaCha20-Poly1305 post-quantum worker dispatch envelope") { << false }
+
+    // 7. Pure-Xu 3-node Raft election, term monotonicity, AppendEntries replication & failover
+    rn1 := vr + "/raft1"
+    rn2 := vr + "/raft2"
+    rn3 := vr + "/raft3"
+    _ := core.try_mkdir_all(&rn1)
+    _ := core.try_mkdir_all(&rn2)
+    _ := core.try_mkdir_all(&rn3)
+    id1 := "node-1"
+    id2 := "node-2"
+    id3 := "node-3"
+    u1 := "http://127.0.0.1:24001"
+    u2 := "http://127.0.0.1:24002"
+    u3 := "http://127.0.0.1:24003"
+    all_peers := [u1 + "", u2 + "", u3 + ""]
+    _ := cluster.raft_init_cluster(&rn1, &id1, &u1, &all_peers, true) >>> (e) { eprintln(e.msg())
+        << false }
+    _ := cluster.raft_init_cluster(&rn2, &id2, &u2, &all_peers, false) >>> (e) { eprintln(e.msg())
+        << false }
+    _ := cluster.raft_init_cluster(&rn3, &id3, &u3, &all_peers, false) >>> (e) { eprintln(e.msg())
+        << false }
+    // Replicate a desired-state entry from leader (term 1) to node-2
+    rep_xun := cluster.encode_cluster_state_xun(&cst)
+    areq := cluster.AppendReq{
+        term: 1, leader_id: "node-1", leader_url: u1 + "",
+        prev_log_index: 0, prev_log_term: 0,
+        entries: [cluster.RaftLogEntry{index: 1, term: 1, op: "state", state_xun: rep_xun}],
+        leader_commit: 1
+    }
+    ar2 := cluster.raft_handle_append(&rn2, &areq)
+    st_n2 := cluster.load_cluster_state(&rn2)
+    // Simulate stale term vote rejection + term-2 failover election (node-2 wins node-3 vote)
+    stale_v := cluster.raft_handle_vote(&rn2, &cluster.VoteReq{term: 0, candidate_id: "node-3", candidate_url: u3 + "", last_log_index: 0, last_log_term: 0})
+    win_v1 := cluster.raft_handle_vote(&rn3, &cluster.VoteReq{term: 2, candidate_id: "node-2", candidate_url: u2 + "", last_log_index: 1, last_log_term: 1})
+    dup_v := cluster.raft_handle_vote(&rn3, &cluster.VoteReq{term: 2, candidate_id: "node-1", candidate_url: u1 + "", last_log_index: 1, last_log_term: 1})
+    raft_ok := ar2.success && st_n2.configs.len == 1 && st_n2.configs[0].data[0].val == "super-secret-p@ss!" &&
+               !stale_v.vote_granted && win_v1.vote_granted && !dup_v.vote_granted
+    if !st_ok(raft_ok, "Pure-Xu 3-node Raft AppendEntries replication, term monotonicity & split-vote guard") { << false }
+
+    // 8. Pure-Xu sparse ext2 formatter (0xEF53) + VirtIO-Blk RW dev + io.max spec parsing
+    disk_p := vr + "/test_disk.raw"
+    _ := vmm.ensure_ext2_sparse_disk(&disk_p, 64) >>> (e) { eprintln(e.msg())
+        << false }
+    ext2_ok := vmm.is_valid_ext2_image(&disk_p)
+    $rw_dev := vmm.new_virtio_blk_rw_dev(vmm.VMM_VIRTIO_DISK_IRQ, 64 * 1024 * 1024)
+    _ := vmm.vio_mmio_write($&rw_dev, 0x014, 0)
+    // Verify VIRTIO_BLK_F_FLUSH (512) advertised and capacity == 64 MiB / 512 = 131072 sectors
+    cap_lo := vmm.vio_mmio_read($&rw_dev, 0x100, 4)
+    io_xun := "name: io-box\nimage: alpine:latest\nlimits:\n  memory: !sz 64MiB\n  io_read_bps: !sz 10MiB\n  io_write_bps: !sz 5MiB\n"
+    sp_io := core.parse_container_run_file(&io_xun, &vr) >>> (e) { eprintln(e.msg())
+        << false }
+    io_ok := sp_io.limits.io_read_bps == 10485760 && sp_io.limits.io_write_bps == 5242880
+    << st_ok(ext2_ok && vmm.vio_mmio_read($&rw_dev, 0x010, 4) == 512 && cap_lo == 131072 && io_ok, "Pure-Xu sparse ext2 formatter, RW VirtIO-Blk (FLUSH) & cgroups v2 io.max parser")
+}
+
 pub fn run_selftest(with_vm bool, dump_ui_dir string) int {
     $base_tmp := os.temp_dir()
     if base_tmp.len == 0 { base_tmp = "/tmp" }
@@ -1398,6 +1860,8 @@ pub fn run_selftest(with_vm bool, dump_ui_dir string) int {
     if !test_vmm_fdt_and_virtio() { ok = false }
     if !test_cluster_orchestrator(&tmp_root) { ok = false }
     if !test_security_hardening(&tmp_root) { ok = false }
+    if !test_ha_and_concurrency(&tmp_root) { ok = false }
+    if !test_v020_xu_native_features(&tmp_root) { ok = false }
     if !test_hostless_desktop_ui(&tmp_root, &dump_ui_dir) { ok = false }
 
     _ := core.try_remove_all(&tmp_root)

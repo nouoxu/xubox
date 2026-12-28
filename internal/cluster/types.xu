@@ -118,6 +118,7 @@ pub struct ClusterNode {
     pub status string
     pub last_heartbeat_sec int
     pub labels []core.KeyVal
+    pub pq_ek_hex string
 }
 
 pub struct ClusterState {
@@ -241,7 +242,9 @@ pub fn clone_deployment_spec(d &DeploymentSpec) DeploymentSpec {
         limits: core.ResourceLimits{
             memory_bytes: d.limits.memory_bytes,
             cpus_milli: d.limits.cpus_milli,
-            pids_limit: d.limits.pids_limit
+            pids_limit: d.limits.pids_limit,
+            io_read_bps: d.limits.io_read_bps,
+            io_write_bps: d.limits.io_write_bps
         },
         probe: clone_probe_spec(&d.probe),
         template_hash: d.template_hash + "",
@@ -295,7 +298,8 @@ pub fn clone_cluster_node(n &ClusterNode) ClusterNode {
         running_pods: n.running_pods,
         status: n.status + "",
         last_heartbeat_sec: n.last_heartbeat_sec,
-        labels: core.clone_kvs(&n.labels)
+        labels: core.clone_kvs(&n.labels),
+        pq_ek_hex: n.pq_ek_hex + ""
     }
 }
 

@@ -141,7 +141,15 @@ pub fn setup_linux_ip_alias(ip_s &string) {
     }
 }
 
-// Allocate next IPv4 address from network subnet under StoreLock.
+fn ipam_ip_in_use(used &[]string, cand &string) bool {
+    for i in 0:used.len {
+        if used[i] == *cand { << true }
+    }
+    << false
+}
+
+// Allocate next free IPv4 address from /16 network subnet under StoreLock,
+// skipping all active container IPs (never collides across restarts or wrap-around).
 pub fn ipam_alloc(root &string, net_name &string) core.IpAlloc {
     core.ensure_default_network_and_volumes(root) >>>
     lk_sub := "networks/ipam.lock"
@@ -158,20 +166,45 @@ pub fn ipam_alloc(root &string, net_name &string) core.IpAlloc {
         lk.release()
         >> errors.new("network not found: " + *net_name)
     }
-    $n := nets[idx].next_ip
-    if n < 2 || n > 250 { n = 2 }
-    nets[idx].next_ip = n + 1
+    $used := []string{}
+    cids := core.list_container_ids(root)
+    for i in 0:cids.len {
+        cid := cids[i] + ""
+        sp := core.try_load_container_spec(root, &cid)
+        if sp.ip_addr.len > 0 { used.push(sp.ip_addr + "") }
+        st := core.load_container_state(root, &cid)
+        if st.ip_addr.len > 0 { used.push(st.ip_addr + "") }
+    }
     gw := nets[idx].gateway + ""
-    dot := strings.last_index_byte(&gw, 46)
-    $prefix := "172.20.0"
-    if dot > 0 { prefix = gw[0:dot] }
-    ip := prefix + "." + strconv.itoa(n)
+    oct := parse_ipv4_octets(&gw)
+    base16 := strconv.itoa(oct[0]) + "." + strconv.itoa(oct[1])
+    $cursor := nets[idx].next_ip
+    if cursor < 2 || cursor > 16380 { cursor = 2 }
+    $chosen := ""
+    $next_cur := cursor
+    for step in 0:16380 {
+        off := 2 + ((cursor - 2 + step) % 16379)
+        hi := off / 256
+        lo := off % 256
+        if lo == 0 || lo == 255 { -> }
+        if hi == 0 && lo == 1 { -> }
+        cand := base16 + "." + strconv.itoa(hi) + "." + strconv.itoa(lo)
+        if cand == gw || ipam_ip_in_use(&used, &cand) { -> }
+        chosen = cand
+        next_cur = 2 + ((off - 2 + 1) % 16379)
+        <-
+    }
+    if chosen.len == 0 {
+        lk.release()
+        >> errors.new("IPAM subnet exhausted for network: " + *net_name)
+    }
+    nets[idx].next_ip = next_cur
     _ := core.save_networks_index(root, &nets) >>> (e) {
         lk.release()
         >> e
     }
     lk.release()
-    << core.IpAlloc{ip: ip, gateway: gw}
+    << core.IpAlloc{ip: chosen, gateway: gw}
 }
 
 pub fn create_user_network(root &string, name &string, subnet_in &string) core.NetworkInfo {

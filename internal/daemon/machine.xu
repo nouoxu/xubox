@@ -2,6 +2,7 @@
 
 #errors
 #internal/core
+#internal/vmm
 #net
 #net/http
 #os
@@ -235,7 +236,10 @@ pub fn machine_init(cfg &core.EngineConfig) int {
     if const @target_os != "windows" {
         _ := core.try_chmod(&out_p, 384) // 0600 (contains per-VM auth token)
     }
-    println("[xubox machine] ready: " + out_p + " (" + core.format_bytes_human(combined_len) + ")")
+    disk_sub := "machine/disk.raw"
+    disk_p := core.path_join2(&cfg.root_dir, &disk_sub)
+    _ := vmm.ensure_ext2_sparse_disk(&disk_p, 8192) >>>
+    println("[xubox machine] ready: " + out_p + " (" + core.format_bytes_human(combined_len) + ") + persistent ext2 disk (8 GiB sparse)")
     << 0
 }
 
@@ -282,6 +286,7 @@ pub fn machine_start(cfg &core.EngineConfig) core.MachineStatus {
         if machine_ping(cfg) {
             sync_config_to_vm(cfg)
             import_host_containers_to_vm(cfg)
+            reconcile_all_port_proxies(cfg)
             $ms := machine_status(cfg)
             ms.accel = accel_name
             << ms
@@ -314,13 +319,16 @@ pub fn machine_stop(cfg &core.EngineConfig) int {
 }
 
 // Host-side HTTP 101 TCP tunnel proxy (used by `xubox __proxy` for `-p host:ctr` on macOS/Windows)
-fn proxy_tunnel_client(client_fd int, root_dir string, api_host string, api_port int, target_ip_port string) {
+fn proxy_tunnel_client(client_fd int, root_dir string, api_host string, api_port int, target_ip_port string, sem chan int) {
+    core.tune_tcp_fd(client_fd)
     vm_addr := api_host + ":" + strconv.itoa(api_port)
     vm_fd := core.try_net_dial_ns(&vm_addr, 5 * 1000000000)
     if vm_fd < 0 {
         core.try_net_close(client_fd)
+        _ := <- sem
         <<
     }
+    core.tune_tcp_fd(vm_fd)
     cfg := core.load_engine_config(root_dir + "")
     tok := resolve_vm_auth_token(&cfg)
     $tok_hdr := ""
@@ -331,19 +339,21 @@ fn proxy_tunnel_client(client_fd int, root_dir string, api_host string, api_port
                "Host: " + api_host + "\r\n" +
                tok_hdr +
                "Upgrade: tcp-tunnel\r\nConnection: Upgrade\r\n\r\n"
-    _ := core.try_net_write(vm_fd, &req_txt)
+    _ := core.try_net_write_all(vm_fd, &req_txt)
     hdr := core.try_net_read(vm_fd, 4096)
     if !strings.contains(&hdr, "101") {
         core.try_net_close(vm_fd)
         core.try_net_close(client_fd)
+        _ := <- sem
         <<
     }
     eoh := strings.index_of(&hdr, "\r\n\r\n")
     if eoh >= 0 && eoh + 4 < hdr.len {
         extra := hdr[(eoh + 4):hdr.len]
-        _ := core.try_net_write(client_fd, &extra)
+        _ := core.try_net_write_all(client_fd, &extra)
     }
     core.tcp_bidirectional_relay(client_fd, vm_fd)
+    _ := <- sem
 }
 
 pub fn run_host_tunnel_proxy(root_dir string, host_ip string, host_port int, api_port int, target_ip_port string, pid_file string) int {
@@ -359,13 +369,23 @@ pub fn run_host_tunnel_proxy(root_dir string, host_ip string, host_port int, api
         p_str := strconv.itoa(os.getpid())
         _ := core.try_write_str(&pid_file, &p_str)
     }
+    sem := chan int{cap: 2048}
     while true {
         cfd := net.accept(lfd)
         if cfd < 0 {
             time.sleep(20 * 1000000)
             ->
         }
-        xu proxy_tunnel_client(cfd, root_dir + "", "127.0.0.1", api_port, target_ip_port + "")
+        $acquired := false
+        select {
+            sem <- 1 { acquired = true }
+            else { }
+        }
+        if !acquired {
+            core.try_net_close(cfd)
+            ->
+        }
+        xu proxy_tunnel_client(cfd, root_dir + "", "127.0.0.1", api_port, target_ip_port + "", sem)
     }
     << 0
 }

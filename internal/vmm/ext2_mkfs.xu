@@ -1,0 +1,315 @@
+@internal/vmm
+
+#crypto/rand
+#errors
+#internal/core
+#os
+#strings
+#time
+
+// Pure-Xu Sparse ext2 Filesystem Formatter (Zero host/guest mkfs tools required)
+// Compatible with Linux ext4.ko driver and overlayfs (d_type + extended attributes).
+
+const EXT2_MAGIC = 0xef53
+
+const EXT2_BLOCK_SIZE = 4096
+
+const EXT2_LOG_BLOCK_SIZE = 2
+
+const EXT2_BLOCKS_PER_GROUP = 32768
+
+const EXT2_INODES_PER_GROUP = 2048
+
+const EXT2_INODE_SIZE = 256
+
+const EXT2_INODE_TABLE_BLOCKS = 128 // (2048 * 256) / 4096
+
+const EXT2_FIRST_INO = 11
+
+const EXT2_ROOT_INO = 2
+
+const EXT2_FEATURE_COMPAT_EXT_ATTR = 0x0008
+
+const EXT2_FEATURE_INCOMPAT_FILETYPE = 0x0002
+
+const EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER = 0x0001
+
+fn ext2_set_u16_le(buf $&string, off int, v int) {
+    $b := *buf + ""
+    b[off] = v & 255
+    b[off + 1] = (v >> 8) & 255
+    *buf = b
+}
+
+fn ext2_set_u32_le(buf $&string, off int, v int) {
+    $b := *buf + ""
+    b[off] = v & 255
+    b[off + 1] = (v >> 8) & 255
+    b[off + 2] = (v >> 16) & 255
+    b[off + 3] = (v >> 24) & 255
+    *buf = b
+}
+
+fn ext2_set_bit(buf $&string, bit int) {
+    bi := bit >> 3
+    if bi >= 0 && bi < buf.len {
+        $b := *buf + ""
+        b[bi] = (b[bi] & 255) | (1 << (bit & 7))
+        *buf = b
+    }
+}
+
+fn is_pow_of(n int, base int) bool {
+    if n <= 1 || base <= 1 { << false }
+    $x := n
+    while (x % base) == 0 {
+        x = x / base
+    }
+    << x == 1
+}
+
+fn group_has_super(g int) bool {
+    if g == 0 || g == 1 { << true }
+    << is_pow_of(g, 3) || is_pow_of(g, 5) || is_pow_of(g, 7)
+}
+
+fn build_ext2_superblock(
+    total_inodes int,
+    total_blocks int,
+    free_blocks int,
+    free_inodes int,
+    now_sec int,
+    group_nr int,
+    uuid &string
+) string {
+    $sb := make_string(1024)
+    ext2_set_u32_le($&sb, 0x00, total_inodes)
+    ext2_set_u32_le($&sb, 0x04, total_blocks)
+    ext2_set_u32_le($&sb, 0x08, 0) // s_r_blocks_count
+    ext2_set_u32_le($&sb, 0x0c, free_blocks)
+    ext2_set_u32_le($&sb, 0x10, free_inodes)
+    ext2_set_u32_le($&sb, 0x14, 0) // s_first_data_block = 0 (4 KiB blocks)
+    ext2_set_u32_le($&sb, 0x18, EXT2_LOG_BLOCK_SIZE)
+    ext2_set_u32_le($&sb, 0x1c, EXT2_LOG_BLOCK_SIZE)
+    ext2_set_u32_le($&sb, 0x20, EXT2_BLOCKS_PER_GROUP)
+    ext2_set_u32_le($&sb, 0x24, EXT2_BLOCKS_PER_GROUP)
+    ext2_set_u32_le($&sb, 0x28, EXT2_INODES_PER_GROUP)
+    ext2_set_u32_le($&sb, 0x2c, 0) // s_mtime
+    ext2_set_u32_le($&sb, 0x30, now_sec) // s_wtime
+    ext2_set_u16_le($&sb, 0x34, 0) // s_mnt_count
+    ext2_set_u16_le($&sb, 0x36, 0xffff) // s_max_mnt_count = unlimited
+    ext2_set_u16_le($&sb, 0x38, EXT2_MAGIC)
+    ext2_set_u16_le($&sb, 0x3a, 1) // EXT2_VALID_FS
+    ext2_set_u16_le($&sb, 0x3c, 1) // EXT2_ERRORS_CONTINUE
+    ext2_set_u16_le($&sb, 0x3e, 0) // s_minor_rev_level
+    ext2_set_u32_le($&sb, 0x40, now_sec) // s_lastcheck
+    ext2_set_u32_le($&sb, 0x44, 0) // s_checkinterval
+    ext2_set_u32_le($&sb, 0x48, 0) // EXT2_OS_LINUX
+    ext2_set_u32_le($&sb, 0x4c, 1) // EXT2_DYNAMIC_REV
+    ext2_set_u16_le($&sb, 0x50, 0) // s_def_resuid
+    ext2_set_u16_le($&sb, 0x52, 0) // s_def_resgid
+    ext2_set_u32_le($&sb, 0x54, EXT2_FIRST_INO)
+    ext2_set_u16_le($&sb, 0x58, EXT2_INODE_SIZE)
+    ext2_set_u16_le($&sb, 0x5a, group_nr)
+    ext2_set_u32_le($&sb, 0x5c, EXT2_FEATURE_COMPAT_EXT_ATTR)
+    ext2_set_u32_le($&sb, 0x60, EXT2_FEATURE_INCOMPAT_FILETYPE)
+    ext2_set_u32_le($&sb, 0x64, EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER)
+    for i in 0:16 {
+        if i < uuid.len { sb[0x68 + i] = (*uuid)[i] & 255 }
+    }
+    lbl := "xubox-data"
+    for i in 0:lbl.len {
+        sb[0x78 + i] = lbl[i] & 255
+    }
+    << sb
+}
+
+fn try_file_sync_only(f &os.File) int {
+    _ := f.sync() >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+    << 0
+}
+
+fn try_file_close_only(f $&os.File) int {
+    _ := f.close() >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+    << 0
+}
+
+pub fn try_sync_and_close_file(f $&os.File) {
+    _ := try_file_sync_only(f)
+    _ := try_file_close_only(f)
+}
+
+pub fn is_valid_ext2_image(disk_path &string) bool {
+    st := core.try_stat_ex(disk_path)
+    if st.is_dir || st.size < 16 * 1024 * 1024 { << false }
+    $f := os.open(disk_path + "") >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    sb := f.read_at(1024, 1024) >>> (e) {
+        _ := e.msg()
+        _ := try_file_close_only($&f)
+        << false
+    }
+    _ := try_file_close_only($&f)
+    if sb.len < 64 { << false }
+    << vmm_u16_le(&sb, 0x38) == EXT2_MAGIC && vmm_u32_le(&sb, 0x18) == EXT2_LOG_BLOCK_SIZE
+}
+
+fn try_rand_uuid16() string {
+    << rand.read(16) >>> (e) {
+        _ := e.msg()
+        << make_string(16)
+    }
+}
+
+pub fn format_ext2_sparse_disk(disk_path &string, size_mb int) int {
+    $eff_mb := size_mb
+    if eff_mb < 32 { eff_mb = 32 }
+    total_bytes := eff_mb * 1024 * 1024
+    total_blocks := total_bytes / EXT2_BLOCK_SIZE
+    num_groups := (total_blocks + EXT2_BLOCKS_PER_GROUP - 1) / EXT2_BLOCKS_PER_GROUP
+    gdt_blocks := (num_groups * 32 + EXT2_BLOCK_SIZE - 1) / EXT2_BLOCK_SIZE
+    total_inodes := num_groups * EXT2_INODES_PER_GROUP
+    now_sec := time.now_time().sec
+    $uuid := try_rand_uuid16()
+    // Set UUIDv4 variant/version bits
+    uuid[6] = ((uuid[6] & 0x0f) | 0x40)
+    uuid[8] = ((uuid[8] & 0x3f) | 0x80)
+
+    $f := os.open_file(disk_path + "", os.O_RDWR | os.O_CREAT | os.O_TRUNC, 384) >>>
+    _ := f.truncate(total_bytes) >>> (e) {
+        _ := f.close() >>> (e2) { _ := e2.msg()
+        << 0 }
+        >> e
+    }
+
+    $gdt := make_string(gdt_blocks * EXT2_BLOCK_SIZE)
+    $total_free_blocks := 0
+    $total_free_inodes := 0
+    $bg0_inode_table := 0
+    $bg0_root_dir_blk := 0
+
+    for g in 0:num_groups {
+        g_start := g * EXT2_BLOCKS_PER_GROUP
+        $g_blocks := total_blocks - g_start
+        if g_blocks > EXT2_BLOCKS_PER_GROUP { g_blocks = EXT2_BLOCKS_PER_GROUP }
+        has_sb := group_has_super(g)
+        $meta_off := 0
+        if has_sb { meta_off = 1 + gdt_blocks }
+        blk_bmp_blk := g_start + meta_off
+        ino_bmp_blk := blk_bmp_blk + 1
+        ino_tbl_blk := ino_bmp_blk + 1
+        $used_local := meta_off + 2 + EXT2_INODE_TABLE_BLOCKS
+        $used_inos := 0
+        $used_dirs := 0
+        if g == 0 {
+            bg0_inode_table = ino_tbl_blk
+            bg0_root_dir_blk = g_start + used_local
+            used_local += 1 // root directory data block
+            used_inos = EXT2_FIRST_INO - 1 // reserved inodes 1..10
+            used_dirs = 1
+        }
+        $free_b := g_blocks - used_local
+        if free_b < 0 { free_b = 0 }
+        free_i := EXT2_INODES_PER_GROUP - used_inos
+        total_free_blocks += free_b
+        total_free_inodes += free_i
+
+        // Populate block group descriptor (32 bytes)
+        goff := g * 32
+        ext2_set_u32_le($&gdt, goff + 0x00, blk_bmp_blk)
+        ext2_set_u32_le($&gdt, goff + 0x04, ino_bmp_blk)
+        ext2_set_u32_le($&gdt, goff + 0x08, ino_tbl_blk)
+        ext2_set_u16_le($&gdt, goff + 0x0c, free_b)
+        ext2_set_u16_le($&gdt, goff + 0x0e, free_i)
+        ext2_set_u16_le($&gdt, goff + 0x10, used_dirs)
+
+        // Write block bitmap
+        $bbmp := make_string(EXT2_BLOCK_SIZE)
+        for b in 0:used_local {
+            ext2_set_bit($&bbmp, b)
+        }
+        // Mark trailing bits past group end as allocated for strict ext4 bitmap checks
+        if g_blocks < EXT2_BLOCKS_PER_GROUP {
+            for b in g_blocks:EXT2_BLOCKS_PER_GROUP {
+                ext2_set_bit($&bbmp, b)
+            }
+        }
+        _ := f.write_at(blk_bmp_blk * EXT2_BLOCK_SIZE, &bbmp) >>>
+
+        // Write inode bitmap
+        $ibmp := make_string(EXT2_BLOCK_SIZE)
+        for ino in 0:used_inos {
+            ext2_set_bit($&ibmp, ino)
+        }
+        // Mark padding bits beyond INODES_PER_GROUP as used
+        pad_start_byte := EXT2_INODES_PER_GROUP >> 3
+        for bi in pad_start_byte:EXT2_BLOCK_SIZE {
+            ibmp[bi] = 255
+        }
+        _ := f.write_at(ino_bmp_blk * EXT2_BLOCK_SIZE, &ibmp) >>>
+    }
+
+    // Write superblock + GDT in primary (group 0) and sparse backup groups
+    for g in 0:num_groups {
+        if !group_has_super(g) { -> }
+        g_start := g * EXT2_BLOCKS_PER_GROUP
+        sb := build_ext2_superblock(total_inodes, total_blocks, total_free_blocks, total_free_inodes, now_sec, g, &uuid)
+        if g == 0 {
+            _ := f.write_at(1024, &sb) >>>
+        } else {
+            _ := f.write_at(g_start * EXT2_BLOCK_SIZE, &sb) >>>
+        }
+        _ := f.write_at((g_start + 1) * EXT2_BLOCK_SIZE, &gdt) >>>
+    }
+
+    // Write root directory inode (#2) inside Group 0 inode table
+    $root_ino := make_string(EXT2_INODE_SIZE)
+    ext2_set_u16_le($&root_ino, 0x00, 0x41ed) // S_IFDIR | 0755
+    ext2_set_u16_le($&root_ino, 0x02, 0)      // uid = 0
+    ext2_set_u32_le($&root_ino, 0x04, EXT2_BLOCK_SIZE) // i_size
+    ext2_set_u32_le($&root_ino, 0x08, now_sec)
+    ext2_set_u32_le($&root_ino, 0x0c, now_sec)
+    ext2_set_u32_le($&root_ino, 0x10, now_sec)
+    ext2_set_u32_le($&root_ino, 0x14, 0)      // dtime
+    ext2_set_u16_le($&root_ino, 0x18, 0)      // gid = 0
+    ext2_set_u16_le($&root_ino, 0x1a, 2)      // nlink = 2 (. and ..)
+    ext2_set_u32_le($&root_ino, 0x1c, EXT2_BLOCK_SIZE / 512) // i_blocks (512B units)
+    ext2_set_u32_le($&root_ino, 0x28, bg0_root_dir_blk)      // i_block[0]
+    ino2_off := bg0_inode_table * EXT2_BLOCK_SIZE + (EXT2_ROOT_INO - 1) * EXT2_INODE_SIZE
+    _ := f.write_at(ino2_off, &root_ino) >>>
+
+    // Write root directory data block ("." and "..")
+    $rdir := make_string(EXT2_BLOCK_SIZE)
+    // Entry 1: "."
+    ext2_set_u32_le($&rdir, 0, EXT2_ROOT_INO)
+    ext2_set_u16_le($&rdir, 4, 12)
+    rdir[6] = 1
+    rdir[7] = 2 // EXT2_FT_DIR
+    rdir[8] = 46 // '.'
+    // Entry 2: ".."
+    ext2_set_u32_le($&rdir, 12, EXT2_ROOT_INO)
+    ext2_set_u16_le($&rdir, 16, EXT2_BLOCK_SIZE - 12)
+    rdir[18] = 2
+    rdir[19] = 2 // EXT2_FT_DIR
+    rdir[20] = 46 // '.'
+    rdir[21] = 46 // '.'
+    _ := f.write_at(bg0_root_dir_blk * EXT2_BLOCK_SIZE, &rdir) >>>
+
+    try_sync_and_close_file($&f)
+    << 0
+}
+
+pub fn ensure_ext2_sparse_disk(disk_path &string, size_mb int) int {
+    if is_valid_ext2_image(disk_path) {
+        << 0
+    }
+    << format_ext2_sparse_disk(disk_path, size_mb) >>>
+}

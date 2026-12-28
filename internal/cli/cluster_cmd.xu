@@ -381,16 +381,25 @@ pub fn cmd_cluster(args &[]string, cfg &core.EngineConfig) int {
     if sub == "init" {
         $cname := "xubox-cluster"
         $aurl := "http://127.0.0.1:" + strconv.itoa(cfg.api_port)
+        $peers := []string{}
         $i := 3
         while i < args.len {
             if args[i] == "--name" { cname = cli_next(args, $&i) }
             else if args[i] == "--advertise" { aurl = cli_next(args, $&i) }
+            else if args[i] == "--peers" {
+                pcsv := cli_next(args, $&i)
+                parts := strings.split(&pcsv, ",")
+                for pi in 0:parts.len {
+                    pu := strings.trim_space(&parts[pi])
+                    if pu.len > 0 { peers.push(pu) }
+                }
+            }
             i += 1
         }
         _ := ensure_engine_daemon_ready(cfg) >>> (e) { eprintln(e.msg())
         << 1
     }
-        body := "{\"cluster_name\":" + json.quote(&cname) + ",\"advertise_url\":" + json.quote(&aurl) + "}"
+        body := "{\"cluster_name\":" + json.quote(&cname) + ",\"advertise_url\":" + json.quote(&aurl) + ",\"peers\":" + core.json_str_arr(&peers) + "}"
         resp := daemon.vm_http_post_json(cfg, "/xubox/v1/cluster/init", &body) >>> (e) {
             eprintln(e.msg())
             << 1
@@ -400,6 +409,9 @@ pub fn cmd_cluster(args &[]string, cfg &core.EngineConfig) int {
         if d.ok() && resp.status_code() == 200 {
             tok := core.json_get_str(&d, d.root(), "JoinToken", "")
             println("Cluster initialized: " + cname + " (role=leader)")
+            if peers.len > 0 {
+                println("Raft HA enabled with " + strconv.itoa(peers.len) + " peer(s) (quorum=" + strconv.itoa(((1 + peers.len) / 2) + 1) + ")")
+            }
             println("Join token: " + tok)
             println("Worker join command:")
             println("  xubox cluster join " + aurl + " --token " + tok + " --advertise http://<WORKER_IP>:" + strconv.itoa(cfg.api_port))

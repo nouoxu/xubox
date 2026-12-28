@@ -4,6 +4,8 @@
 
 // ===== 16550A UART Console Emulation (ttyS0) =====
 
+const MAX_VM_LOG_BYTES = 16777216 // 16 MiB cap
+
 pub struct Uart16550 {
     pub ier int
     pub lcr int
@@ -16,6 +18,8 @@ pub struct Uart16550 {
     pub log_file os.File
     pub has_log bool
     pub line_buf string
+    pub bytes_written int
+    pub log_path string
 }
 
 pub fn new_uart16550(log_path &string) Uart16550 {
@@ -27,7 +31,7 @@ pub fn new_uart16550(log_path &string) Uart16550 {
             << Uart16550{
                 ier: 0, lcr: 0, mcr: 0, scr: 0, dll: 1, dlm: 0,
                 tx_irq_pending: false, log_fd: -1, log_file: os.closed_file(),
-                has_log: false, line_buf: ""
+                has_log: false, line_buf: "", bytes_written: 0, log_path: ""
             }
         }
         lf = f
@@ -36,7 +40,7 @@ pub fn new_uart16550(log_path &string) Uart16550 {
     << Uart16550{
         ier: 0, lcr: 0, mcr: 0, scr: 0, dll: 1, dlm: 0,
         tx_irq_pending: false, log_fd: -1, log_file: lf,
-        has_log: has, line_buf: ""
+        has_log: has, line_buf: "", bytes_written: 0, log_path: *log_path + ""
     }
 }
 
@@ -44,10 +48,23 @@ pub fn uart_flush(u $&Uart16550) {
     if u.has_log && u.line_buf.len > 0 {
         chunk := u.line_buf + ""
         u.line_buf = ""
+        if u.bytes_written >= MAX_VM_LOG_BYTES && u.log_path.len > 0 {
+            _ := u.log_file.seek(0, 0) >>> (e) {
+                _ := e.msg()
+                <<
+            }
+            _ := os.truncate_file(u.log_path + "", 0) >>> (e) {
+                _ := e.msg()
+                <<
+            }
+            u.bytes_written = 0
+        }
+        clen := chunk.len
         _ := u.log_file.write(chunk) >>> (e) {
             _ := e.msg()
             <<
         }
+        u.bytes_written += clen
     }
 }
 

@@ -57,11 +57,17 @@ fn ensure_pq_keys(root &string) int {
     h2 := hex.encode_to_string(ed_pub)
     h3 := hex.encode_to_string(ml_seed)
     h4 := hex.encode_to_string(ml_pub_b)
-    _ := core.write_text_atomic(p_ed_sk, &h1) >>>
-    _ := core.write_text_atomic(core.path_join2(root, &s_ed_pk), &h2) >>>
-    _ := core.write_text_atomic(p_ml_sd, &h3) >>>
-    _ := core.write_text_atomic(core.path_join2(root, &s_ml_pk), &h4) >>>
-        << 0
+    p_ed_pk := core.path_join2(root, &s_ed_pk)
+    p_ml_pk := core.path_join2(root, &s_ml_pk)
+    _ := core.write_text_atomic(p_ed_sk + "", &h1) >>>
+    _ := core.write_text_atomic(p_ed_pk, &h2) >>>
+    _ := core.write_text_atomic(p_ml_sd + "", &h3) >>>
+    _ := core.write_text_atomic(p_ml_pk, &h4) >>>
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&p_ed_sk, 384) // 0600 owner-only private key
+        _ := core.try_chmod(&p_ml_sd, 384) // 0600 owner-only ML-DSA seed
+    }
+    << 0
 }
 
 pub fn sig_file_for_digest(root &string, manifest_digest &string) string {
@@ -69,10 +75,77 @@ pub fn sig_file_for_digest(root &string, manifest_digest &string) string {
     << core.path_join2(root, &sub)
 }
 
+fn try_store_get_blob_ok(root &string, digest &string, ok_out $&bool) string {
+    data := store_get_blob(root, digest) >>> (e) {
+        _ := e.msg()
+        *ok_out = false
+        << ""
+    }
+    *ok_out = true
+    << data
+}
+
+fn verify_layer_shard(root &string, layers &[]string, base_idx int, out $&[$]int) {
+    for i in 0:out.len {
+        idx := base_idx + i
+        dg := &layers[idx]
+        $ok := false
+        raw := try_store_get_blob_ok(root, dg, $&ok)
+        if !ok || "sha256:" + sha256.sum256(raw) != *dg {
+            out[i] = -1
+        } else {
+            out[i] = 1
+        }
+    }
+}
+
+// Verifies all layer blobs in parallel using xu.scope structured concurrency
+// and zero-copy disjoint split_mut ([$]int) slices (zero GC, zero mutexes).
+pub fn verify_layer_blobs_parallel(root &string, layers &[]string) int {
+    n := layers.len
+    if n == 0 { << 0 }
+    if n == 1 {
+        l_raw := store_get_blob(root, &layers[0]) >>>
+        if "sha256:" + sha256.sum256(l_raw) != layers[0] {
+            >> errors.new("layer blob hash mismatch or tampered on disk: " + layers[0])
+        }
+        << 1
+    }
+    $status := []int{}
+    for _ in 0:n { status.push(0) }
+    if n >= 4 {
+        mid := n / 2
+        q1 := mid / 2
+        q3_rel := (n - mid) / 2
+        xu.scope {
+            $sp := status.split_mut(mid)
+            $sp_l := sp.left.split_mut(q1)
+            $sp_r := sp.right.split_mut(q3_rel)
+            xu verify_layer_shard(root, layers, 0, $&sp_l.left)
+            xu verify_layer_shard(root, layers, q1, $&sp_l.right)
+            xu verify_layer_shard(root, layers, mid, $&sp_r.left)
+            xu verify_layer_shard(root, layers, mid + q3_rel, $&sp_r.right)
+        }
+    } else {
+        mid := n / 2
+        xu.scope {
+            $sp := status.split_mut(mid)
+            xu verify_layer_shard(root, layers, 0, $&sp.left)
+            xu verify_layer_shard(root, layers, mid, $&sp.right)
+        }
+    }
+    for i in 0:n {
+        if status[i] != 1 {
+            >> errors.new("layer blob hash mismatch or tampered on disk: " + layers[i])
+        }
+    }
+    << n
+}
+
 pub fn xubox_sign_image(root &string, repo_tag &string) SignatureRecord {
     ensure_pq_keys(root) >>>
     $im := find_local_image(root, repo_tag) >>>
-    // Verify blobs intact before signing
+    // Verify blobs intact before signing (parallelized via xu.scope + split_mut)
     mf_raw := store_get_blob(root, &im.digest) >>>
     if "sha256:" + sha256.sum256(mf_raw + "") != im.digest {
         >> errors.new("refusing to sign: manifest blob hash mismatch")
@@ -81,6 +154,7 @@ pub fn xubox_sign_image(root &string, repo_tag &string) SignatureRecord {
     if "sha256:" + sha256.sum256(cfg_raw + "") != im.config_digest {
         >> errors.new("refusing to sign: config blob hash mismatch")
     }
+    _ := verify_layer_blobs_parallel(root, &im.layers) >>>
     payload := pq_canonical_payload(&im)
     s_ed_sk := "keys/ed25519.sk"
     s_ml_sd := "keys/mldsa65.seed"
@@ -132,7 +206,7 @@ pub fn xubox_verify_image(root &string, repo_tag &string) bool {
     rt := d.root()
     if rt < 0 || !d.is_dict(rt) { >> errors.new("invalid signature record") }
 
-    // 1. Re-hash stored manifest and config blobs to detect disk tampering
+    // 1. Re-hash stored manifest, config, and ALL layer blobs (parallelized via xu.scope + split_mut)
     mf_raw := store_get_blob(root, &im.digest) >>>
     if "sha256:" + sha256.sum256(mf_raw + "") != im.digest {
         >> errors.new("verification failed: manifest blob tampered on disk")
@@ -140,6 +214,13 @@ pub fn xubox_verify_image(root &string, repo_tag &string) bool {
     cfg_raw := store_get_blob(root, &im.config_digest) >>>
     if "sha256:" + sha256.sum256(cfg_raw + "") != im.config_digest {
         >> errors.new("verification failed: config blob tampered on disk")
+    }
+    _ := verify_layer_blobs_parallel(root, &im.layers) >>> (e) {
+        >> errors.new("verification failed: " + e.msg())
+    }
+    if core.xun_get_str(&d, rt, "manifest_digest", "") != im.digest ||
+       core.xun_get_str(&d, rt, "config_digest", "") != im.config_digest {
+        >> errors.new("verification failed: signature record digest mismatch")
     }
 
     // 2. Verify Ed25519 (RFC 8032) + ML-DSA-65 (NIST FIPS 204) hybrid signatures

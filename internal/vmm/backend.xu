@@ -234,6 +234,13 @@ fn run_vmm_macos_arm64(root &string, api_port int, mem_mb int) int {
         ffi.memcpy(modloop_ptr, ffi.str_ptr(&modloop), modloop_len)
     }
 
+    // Ensure & open persistent sparse ext2 disk (disk.raw -> /dev/vdb)
+    disk_sub := "machine/disk.raw"
+    disk_p := core.path_join2(root, &disk_sub)
+    _ := ensure_ext2_sparse_disk(&disk_p, 8192) >>>
+    $disk_file := os.open_file(disk_p + "", os.O_RDWR, 384) >>>
+    disk_len := disk_file.stat_ex().size
+
     // Initialize pure-Xu virtual devices
     $uart := new_uart16550(&log_p)
     $blk_dev := new_virtio_blk_dev(VMM_VIRTIO_BLK_IRQ, modloop_len)
@@ -241,6 +248,7 @@ fn run_vmm_macos_arm64(root &string, api_port int, mem_mb int) int {
     $p9_st := new_p9_state("/Users")
     $net_dev := new_virtio_net_dev(VMM_VIRTIO_NET_IRQ)
     $rng_dev := new_virtio_rng_dev(VMM_VIRTIO_RNG_IRQ)
+    $disk_dev := new_virtio_blk_rw_dev(VMM_VIRTIO_DISK_IRQ, disk_len)
 
     // Channels between pinned vCPU OS thread and M:N NAT worker
     tx_ch := chan string{cap: 1024}
@@ -381,6 +389,17 @@ fn run_vmm_macos_arm64(root &string, api_port int, mem_mb int) int {
                 } else {
                     rval = vio_mmio_read($&rng_dev, off, acc_size)
                 }
+            } else if ipa >= VMM_VIRTIO_DISK_BASE && ipa < VMM_VIRTIO_DISK_BASE + VMM_VIRTIO_SIZE {
+                off := ipa - VMM_VIRTIO_DISK_BASE
+                if is_write {
+                    q := vio_mmio_write($&disk_dev, off, wval)
+                    if q >= 0 {
+                        vio_blk_rw_process($&disk_dev, ram_hva, VMM_RAM_BASE, ram_size, &disk_file, disk_len)
+                    }
+                    vmm_sync_vio_irq(f_gic_spi, &disk_dev)
+                } else {
+                    rval = vio_mmio_read($&disk_dev, off, acc_size)
+                }
             }
             if !is_write && srt < 31 {
                 unsafe { _ := hv_vcpu_set_reg_fn(f_set_reg, u64(vcpu_id), u32(srt), u64(rval)) }
@@ -438,6 +457,7 @@ fn run_vmm_macos_arm64(root &string, api_port int, mem_mb int) int {
     }
 
     uart_flush($&uart)
+    try_sync_and_close_file($&disk_file)
     select { nat_stop <- 1 { } else { } }
     select { wake_stop <- 1 { } else { } }
     unsafe {
