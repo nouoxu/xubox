@@ -42,6 +42,7 @@ pub fn print_help() {
     println("  xubox network ls|create|rm          Manage bridge networks")
     println("  xubox volume ls|create              Manage named volumes")
     println("  xubox sign|verify <image>           Hybrid Ed25519 + ML-DSA-65 PQ image signing")
+    println("  xubox security                      Show active anti-privilege-escalation posture")
     println("  xubox config [show|path|set <k> <v>|set-mirrors|add-mirror|clear-mirrors|init] Manage config.xun")
     println("  xubox machine init|start|stop|status Manage built-in pure-Xu Linux micro-VM")
     println("  xubox serve [--listen addr] [--unix sock] Start Docker-compatible daemon API")
@@ -161,6 +162,13 @@ fn cmd_run(args &[]string, cfg &core.EngineConfig) int {
     $detached := false
     $auto_rm := false
     $publish_all := false
+    $privileged := false
+    $read_only_rootfs := false
+    $no_new_privs := cfg.default_no_new_privs
+    $seccomp_profile := cfg.default_seccomp + ""
+    if seccomp_profile.len == 0 { seccomp_profile = "default" }
+    $cap_drop := []string{}
+    $cap_add := []string{}
     $cfg_file := ""
     $name := ""
     $hostname := ""
@@ -182,11 +190,20 @@ fn cmd_run(args &[]string, cfg &core.EngineConfig) int {
     $cmds := []string{}
     $cli_img_set := false
 
-    // Pre-scan for -c/--config so CLI flags cleanly override file defaults
+    // Pre-scan for -c/--config BEFORE the image positional arg (never consume container `sh -c`)
     $pi := 2
     while pi < args.len {
-        if args[pi] == "-c" || args[pi] == "--config" {
+        pa := args[pi] + ""
+        if pa == "-c" || pa == "--config" {
             cfg_file = cli_next(args, $&pi)
+        } else if pa == "--name" || pa == "--hostname" || pa == "-h" || pa == "-w" || pa == "--workdir" ||
+                  pa == "-u" || pa == "--user" || pa == "--network" || pa == "--net" || pa == "--restart" ||
+                  pa == "--dns" || pa == "-p" || pa == "--publish" || pa == "-v" || pa == "--volume" ||
+                  pa == "-e" || pa == "--env" || pa == "-m" || pa == "--memory" || pa == "--cpus" ||
+                  pa == "--pids-limit" || pa == "--cap-drop" || pa == "--cap-add" || pa == "--security-opt" {
+            _ := cli_next(args, $&pi)
+        } else if !strings.has_prefix(&pa, "-") {
+            <-
         }
         pi += 1
     }
@@ -210,6 +227,12 @@ fn cmd_run(args &[]string, cfg &core.EngineConfig) int {
         restart_pol = sp_f.restart_policy + ""
         log_max_b = sp_f.log_max_bytes
         auto_rm = sp_f.auto_remove
+        privileged = sp_f.privileged
+        read_only_rootfs = sp_f.read_only_rootfs
+        no_new_privs = sp_f.no_new_privs
+        if sp_f.seccomp_profile.len > 0 { seccomp_profile = sp_f.seccomp_profile + "" }
+        cap_drop = core.clone_strings(&sp_f.cap_drop)
+        cap_add = core.clone_strings(&sp_f.cap_add)
         mem_b = sp_f.limits.memory_bytes
         cpus_m = sp_f.limits.cpus_milli
         pids_lim = sp_f.limits.pids_limit
@@ -237,6 +260,25 @@ fn cmd_run(args &[]string, cfg &core.EngineConfig) int {
         }
         if a == "-d" || a == "--detach" { detached = true }
         else if a == "--rm" { auto_rm = true }
+        else if a == "--privileged" { privileged = true }
+        else if a == "--read-only" { read_only_rootfs = true }
+        else if a == "--cap-drop" { cap_drop.push(cli_next(args, $&i)) }
+        else if a == "--cap-add" { cap_add.push(cli_next(args, $&i)) }
+        else if a == "--security-opt" {
+            so := strings.to_lower(&strings.trim_space(&cli_next(args, $&i)))
+            if so == "no-new-privileges" || so == "no-new-privileges=true" || so == "no-new-privileges:true" {
+                no_new_privs = true
+            } else if so == "no-new-privileges=false" || so == "no-new-privileges:false" {
+                no_new_privs = false
+            } else if so == "seccomp=unconfined" || so == "seccomp:unconfined" {
+                seccomp_profile = "unconfined"
+            } else if so == "seccomp=default" || so == "seccomp:default" {
+                seccomp_profile = "default"
+            } else {
+                eprintln("unsupported --security-opt: " + so)
+                << 1
+            }
+        }
         else if a == "-P" || a == "--publish-all" { publish_all = true }
         else if a == "-c" || a == "--config" { _ := cli_next(args, $&i) }
         else if a == "-i" || a == "-t" || a == "-it" || a == "-ti" { }
@@ -275,6 +317,28 @@ fn cmd_run(args &[]string, cfg &core.EngineConfig) int {
         << 1
     }
 
+    // Fail-fast security policy check on host before auto-pull or VM launch
+    $sp_check := core.empty_container_spec()
+    sp_check.name = name + ""
+    sp_check.network = net_name + ""
+    sp_check.privileged = privileged
+    sp_check.read_only_rootfs = read_only_rootfs
+    sp_check.no_new_privs = no_new_privs
+    sp_check.seccomp_profile = seccomp_profile + ""
+    sp_check.cap_drop = core.clone_strings(&cap_drop)
+    sp_check.cap_add = core.clone_strings(&cap_add)
+    for k in 0:vols.len {
+        vm_c := core.parse_volume_spec(&vols[k]) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        sp_check.volumes.push(vm_c)
+    }
+    _ := core.validate_container_security_policy(cfg, &sp_check) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+
     if const @target_os == "linux" {
         $sp := core.empty_container_spec()
         sp.image = img + ""
@@ -291,6 +355,12 @@ fn cmd_run(args &[]string, cfg &core.EngineConfig) int {
         sp.env = core.clone_strings(&envs)
         sp.labels = core.clone_kvs(&labels_kv)
         sp.auto_remove = auto_rm
+        sp.privileged = privileged
+        sp.read_only_rootfs = read_only_rootfs
+        sp.no_new_privs = no_new_privs
+        sp.seccomp_profile = seccomp_profile + ""
+        sp.cap_drop = core.clone_strings(&cap_drop)
+        sp.cap_add = core.clone_strings(&cap_add)
         sp.limits = core.ResourceLimits{memory_bytes: mem_b, cpus_milli: cpus_m, pids_limit: pids_lim}
         for k in 0:ports.len {
             pm := core.try_parse_port_spec(&ports[k])
@@ -356,6 +426,12 @@ fn cmd_run(args &[]string, cfg &core.EngineConfig) int {
             ",\"labels\":" + core.json_str_arr(&lbl_strs) +
             ",\"detached\":" + core.bool_to_str(detached) +
             ",\"auto_remove\":" + core.bool_to_str(auto_rm) +
+            ",\"privileged\":" + core.bool_to_str(privileged) +
+            ",\"read_only_rootfs\":" + core.bool_to_str(read_only_rootfs) +
+            ",\"no_new_privs\":" + core.bool_to_str(no_new_privs) +
+            ",\"seccomp_profile\":" + json.quote(&seccomp_profile) +
+            ",\"cap_drop\":" + core.json_str_arr(&cap_drop) +
+            ",\"cap_add\":" + core.json_str_arr(&cap_add) +
             ",\"publish_all\":" + core.bool_to_str(publish_all) +
             ",\"memory_bytes\":" + strconv.itoa(mem_b) +
             ",\"cpus_milli\":" + strconv.itoa(cpus_m) +
@@ -704,6 +780,19 @@ fn cmd_config(args &[]string, cfg_in &core.EngineConfig) int {
             if ap > 0 && ap <= 65535 { cfg.api_port = ap }
         } else if key == "proxy" {
             cfg.proxy = val
+        } else if key == "security.allow_privileged" {
+            cfg.allow_privileged = strings.to_lower(&val) == "true" || val == "1"
+        } else if key == "security.allow_host_network" {
+            cfg.allow_host_network = strings.to_lower(&val) == "true" || val == "1"
+        } else if key == "security.allow_host_root_mounts" {
+            cfg.allow_host_root_mounts = strings.to_lower(&val) == "true" || val == "1"
+        } else if key == "security.no_new_privileges" {
+            cfg.default_no_new_privs = !(strings.to_lower(&val) == "false" || val == "0")
+        } else if key == "security.seccomp_profile" {
+            if strings.to_lower(&val) == "unconfined" { cfg.default_seccomp = "unconfined" }
+            else { cfg.default_seccomp = "default" }
+        } else if key == "security.api_token" {
+            cfg.api_token = val
         } else {
             eprintln("unknown config key: " + key)
             << 1
@@ -783,10 +872,44 @@ fn cmd_config(args &[]string, cfg_in &core.EngineConfig) int {
     << 0
 }
 
+fn cmd_security(cfg &core.EngineConfig) int {
+    blocked := xrt.seccomp_blocked_syscalls()
+    $tok_state := "disabled (loopback-only default)"
+    if cfg.api_token.len > 0 {
+        tok_state = "configured (config.xun / XUBOX_API_TOKEN)"
+    } else if daemon.resolve_vm_auth_token(cfg).len >= 32 {
+        tok_state = "auto-enabled (256-bit machine/vm.token, 0600)"
+    }
+    println("XuBox Security & Anti-Privilege-Escalation Posture (v" + core.XUBOX_VERSION + ")")
+    println("  config.xun:                " + core.config_path_for(&cfg.root_dir))
+    println("  allow_privileged:          " + core.bool_to_str(cfg.allow_privileged))
+    println("  allow_host_network:        " + core.bool_to_str(cfg.allow_host_network))
+    println("  allow_host_root_mounts:    " + core.bool_to_str(cfg.allow_host_root_mounts))
+    println("  default_no_new_privileges: " + core.bool_to_str(cfg.default_no_new_privs))
+    println("  default_seccomp_profile:   " + cfg.default_seccomp)
+    println("  api_token:                 " + tok_state)
+    println("  default_cap_mask:          0x" + core.try_format_hex32(core.DEFAULT_CAP_MASK) + " (14 non-escalation caps; Bounding/Eff/Prm/Inh/Amb dropped)")
+    println("  seccomp_blocked_syscalls:  " + strconv.itoa(blocked.len) + " (mount, pivot_root, module, kexec, bpf, ptrace, io_uring, personality, ...)")
+    println("  process_fd_hardening:      setsid() (TIOCSTI) + PR_SET_DUMPABLE=0 (CVE-2019-5736) + close_extra_fds before chdir (CVE-2024-21626)")
+    println("  workdir_sanitization:      rejects /proc* and /sys* WORKDIR (resets to /)")
+    println("  proc_sys_masking:          ro(/proc/bus,/fs,/irq,/sys,/sysrq-trigger,/asound) + S_IFCHR(/dev/null) + mask(kcore,kmsg,powercap,bpf,debug)")
+    println("  mount_hardening:           symlink-clean mountpoints + nosuid,nodev on overlay/binds; nosuid,noexec on /dev; nosuid,nodev,noexec on /dev/shm")
+    println("  rootfs_tar_confinement:    secure_join_rootfs (40-hop ELOOP) + mode&0x1ff setuid strip + device/FIFO block + 512MiB bomb guard")
+    println("  oci_digest_validation:     strict ASCII hex validation (prevents CVE-2024-3727 blob path traversal)")
+    println("  build_context_confinement: COPY/ADD source & symlink escape blocked + RUN uses bridge network (CVE-2024-23651/23652)")
+    println("  virtio_9p_confinement:     boundary prefix + 16-hop symlink chain check + credential dir ACL (.ssh,.gnupg,.aws,.kube,.xubox)")
+    println("  slirp_nat_isolation:       blocks 127.0.0.0/8, 169.254.0.0/16 IMDS, and gateway 10.0.2.2 privileged/API/DB ports")
+    println("  daemon_tunnel_ssrf_lock:   registered container IPs & published/service ports only (HTTP 403 otherwise)")
+    println("  default_pids_ceiling:      4096 (when limits.pids_limit <= 0; config.xun default=" + strconv.itoa(cfg.default_pids_limit) + ")")
+    << 0
+}
+
 fn cmd_serve(args &[]string, cfg &core.EngineConfig) int {
     $listen := "127.0.0.1:" + strconv.itoa(cfg.api_port)
     $unix_p := ""
     $root := cfg.root_dir + ""
+    $in_vm := false
+    $allow_remote := false
     $i := 2
     while i < args.len {
         a := args[i] + ""
@@ -794,8 +917,17 @@ fn cmd_serve(args &[]string, cfg &core.EngineConfig) int {
         else if a == "--unix" { unix_p = cli_next(args, $&i) }
         else if a == "--root" { root = cli_next(args, $&i) }
         else if a == "--detach" { core.detach_process_session() }
-        else if a == "--in-vm" { }
+        else if a == "--allow-remote" { allow_remote = true }
+        else if a == "--in-vm" { in_vm = true }
         i += 1
+    }
+    is_loopback := strings.has_prefix(&listen, "127.0.0.1:") ||
+                   strings.has_prefix(&listen, "localhost:") ||
+                   strings.has_prefix(&listen, "[::1]:")
+    if !in_vm && !allow_remote && !is_loopback && cfg.api_token.len == 0 && unix_p.len == 0 {
+        eprintln("security policy denied: refusing unauthenticated non-loopback serve on " + listen)
+        eprintln("  bind 127.0.0.1:<port>, set security.api_token in config.xun, or pass --allow-remote")
+        << 1
     }
     ready_ch := chan string{cap: 1}
     stop_ch := chan int{cap: 1}
@@ -822,6 +954,7 @@ pub fn run_cli(args &[]string) int {
     cfg := core.load_engine_config(root)
 
     if sub == "config" { << cmd_config(args, &cfg) }
+    if sub == "security" { << cmd_security(&cfg) }
     if sub == "apply" { << cmd_apply(args, &cfg) }
     if sub == "get" { << cmd_get(args, &cfg) }
     if sub == "scale" { << cmd_scale(args, &cfg) }

@@ -39,11 +39,11 @@ pub fn cgroup_apply(id &string, limits &core.ResourceLimits, pid int) int {
         v_c := strconv.itoa(quota) + " 100000"
         _ := core.try_write_str(&p_c, &v_c)
     }
-    if limits.pids_limit > 0 {
-        p_p := cg + "/pids.max"
-        v_p := strconv.itoa(limits.pids_limit)
-        _ := core.try_write_str(&p_p, &v_p)
-    }
+    $eff_pids := limits.pids_limit
+    if eff_pids <= 0 { eff_pids = 4096 } // default fork-bomb safety ceiling
+    p_p := cg + "/pids.max"
+    v_p := strconv.itoa(eff_pids)
+    _ := core.try_write_str(&p_p, &v_p)
     if pid > 0 {
         p_pr := cg + "/cgroup.procs"
         v_pr := strconv.itoa(pid)

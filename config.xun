@@ -19,6 +19,13 @@ containers:
   dns: []
   default_memory:
   default_cpus:
-  default_pids_limit: !i 0
+  default_pids_limit: !i 512
   default_restart: "no"
   log_max_size: !sz 10MiB
+security:
+  allow_privileged: !b false
+  allow_host_network: !b false
+  allow_host_root_mounts: !b false
+  no_new_privileges: !b true
+  seccomp_profile: default
+  api_token:

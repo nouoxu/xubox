@@ -129,6 +129,7 @@ pub fn ensure_host_port_proxies(root_dir &string, cid &string, cname &string, ap
         $cmd := exec.command(
             self_bin,
             "__proxy",
+            "--root", *root_dir + "",
             "--host-ip", bind_ip + "",
             "--host-port", port_s + "",
             "--api-port", api_s + "",

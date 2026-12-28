@@ -166,6 +166,15 @@ pub fn encode_container_spec_xun(spec &ContainerSpec) string {
     _ := d.add_bool(rt, "stdin_open", spec.stdin_open)
     _ := d.add_bool(rt, "auto_remove", spec.auto_remove)
     _ := d.add_bool(rt, "privileged", spec.privileged)
+    _ := d.add_bool(rt, "read_only_rootfs", spec.read_only_rootfs)
+    _ := d.add_bool(rt, "no_new_privs", spec.no_new_privs)
+    $sec_p := spec.seccomp_profile + ""
+    if sec_p.len == 0 { sec_p = "default" }
+    _ := d.add_str(rt, "seccomp_profile", sec_p)
+    cd_n := d.add_list(rt, "cap_drop")
+    for i in 0:spec.cap_drop.len { _ := d.push_str(cd_n, spec.cap_drop[i] + "") }
+    ca_n := d.add_list(rt, "cap_add")
+    for i in 0:spec.cap_add.len { _ := d.push_str(ca_n, spec.cap_add[i] + "") }
     _ := d.add_str(rt, "created", spec.created + "")
     dns_n := d.add_list(rt, "dns")
     for i in 0:spec.dns.len { _ := d.push_str(dns_n, spec.dns[i] + "") }
@@ -229,6 +238,13 @@ pub fn parse_container_spec_xun(raw &string, fallback_id &string) ContainerSpec 
     sp.stdin_open = xun_get_bool(&d, rt, "stdin_open", false)
     sp.auto_remove = xun_get_bool(&d, rt, "auto_remove", false)
     sp.privileged = xun_get_bool(&d, rt, "privileged", false)
+    sp.read_only_rootfs = xun_get_bool(&d, rt, "read_only_rootfs", false)
+    sp.no_new_privs = xun_get_bool(&d, rt, "no_new_privs", true)
+    sp_sec := strings.to_lower(&strings.trim_space(&xun_get_str(&d, rt, "seccomp_profile", "default")))
+    if sp_sec == "unconfined" { sp.seccomp_profile = "unconfined" }
+    else { sp.seccomp_profile = "default" }
+    sp.cap_drop = xun_get_str_list(&d, rt, "cap_drop")
+    sp.cap_add = xun_get_str_list(&d, rt, "cap_add")
     sp.created = xun_get_str(&d, rt, "created", "")
     sp.dns = xun_get_str_list(&d, rt, "dns")
     sp.entrypoint = xun_get_str_list(&d, rt, "entrypoint")
@@ -453,6 +469,7 @@ pub fn list_container_ids(root &string) []string {
 }
 
 pub fn find_container_id(root &string, query &string) string {
+    _ := validate_safe_identifier("container", query) >>>
     ids := list_container_ids(root)
     for i in 0:ids.len {
         id := ids[i] + ""
@@ -497,6 +514,7 @@ pub fn ensure_default_network_and_volumes(root &string) int {
 }
 
 pub fn create_named_volume(root &string, name &string) VolumeInfo {
+    _ := validate_safe_identifier("volume", name) >>>
     ensure_store_dirs(root) >>>
     sub_lock := "volumes/index.lock"
     lk := acquire_store_lock(path_join2(root, &sub_lock)) >>>

@@ -669,6 +669,52 @@ pub fn parse_container_run_file(content &string, base_dir &string) ContainerSpec
         sp.auto_remove = xun_get_bool(&d, rt, "rm", false)
     }
     sp.privileged = xun_get_bool(&d, rt, "privileged", false)
+    sp.read_only_rootfs = xun_get_bool(&d, rt, "read_only_rootfs", false)
+    if !sp.read_only_rootfs {
+        sp.read_only_rootfs = xun_get_bool(&d, rt, "read_only", false)
+    }
+    sp.no_new_privs = xun_get_bool(&d, rt, "no_new_privs", true)
+    if d.get(rt, "no_new_privileges") >= 0 {
+        sp.no_new_privs = xun_get_bool(&d, rt, "no_new_privileges", true)
+    }
+    $sec_raw := xun_get_str(&d, rt, "seccomp_profile", "")
+    if sec_raw.len == 0 {
+        sec_raw = xun_get_str(&d, rt, "seccomp", "default")
+    }
+    sec_norm := strings.to_lower(&strings.trim_space(&sec_raw))
+    if sec_norm == "unconfined" { sp.seccomp_profile = "unconfined" }
+    else { sp.seccomp_profile = "default" }
+    sp.cap_drop = xun_get_str_list(&d, rt, "cap_drop")
+    sp.cap_add = xun_get_str_list(&d, rt, "cap_add")
+    sec_sub := d.get(rt, "security")
+    if sec_sub >= 0 && d.is_dict(sec_sub) {
+        if d.get(sec_sub, "privileged") >= 0 {
+            sp.privileged = xun_get_bool(&d, sec_sub, "privileged", sp.privileged)
+        }
+        if d.get(sec_sub, "read_only_rootfs") >= 0 {
+            sp.read_only_rootfs = xun_get_bool(&d, sec_sub, "read_only_rootfs", sp.read_only_rootfs)
+        } else if d.get(sec_sub, "read_only") >= 0 {
+            sp.read_only_rootfs = xun_get_bool(&d, sec_sub, "read_only", sp.read_only_rootfs)
+        }
+        if d.get(sec_sub, "no_new_privileges") >= 0 {
+            sp.no_new_privs = xun_get_bool(&d, sec_sub, "no_new_privileges", sp.no_new_privs)
+        } else if d.get(sec_sub, "no_new_privs") >= 0 {
+            sp.no_new_privs = xun_get_bool(&d, sec_sub, "no_new_privs", sp.no_new_privs)
+        }
+        if d.get(sec_sub, "seccomp_profile") >= 0 || d.get(sec_sub, "seccomp") >= 0 {
+            $sr2 := xun_get_str(&d, sec_sub, "seccomp_profile", "")
+            if sr2.len == 0 { sr2 = xun_get_str(&d, sec_sub, "seccomp", "default") }
+            sn2 := strings.to_lower(&strings.trim_space(&sr2))
+            if sn2 == "unconfined" { sp.seccomp_profile = "unconfined" }
+            else { sp.seccomp_profile = "default" }
+        }
+        if d.get(sec_sub, "cap_drop") >= 0 {
+            sp.cap_drop = xun_get_str_list(&d, sec_sub, "cap_drop")
+        }
+        if d.get(sec_sub, "cap_add") >= 0 {
+            sp.cap_add = xun_get_str_list(&d, sec_sub, "cap_add")
+        }
+    }
 
     ep_n := d.get(rt, "entrypoint")
     if ep_n >= 0 {

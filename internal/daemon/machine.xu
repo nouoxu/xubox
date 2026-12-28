@@ -87,6 +87,37 @@ pub fn download_from_mirrors(cfg &core.EngineConfig, rel_path &string, dst &stri
     >> errors.new("failed downloading " + *rel_path + ": " + last_err)
 }
 
+pub fn vm_token_path(root_dir &string) string {
+    sub := "machine/vm.token"
+    << core.path_join2(root_dir, &sub)
+}
+
+pub fn ensure_vm_token(root_dir &string) string {
+    tp := vm_token_path(root_dir)
+    existing := strings.trim_space(&core.try_read_str(&tp))
+    if existing.len >= 32 {
+        if const @target_os != "windows" {
+            _ := core.try_chmod(&tp, 384) // 0600
+        }
+        << existing
+    }
+    tok := core.random_hex_id(32)
+    msub := "machine"
+    mdir := core.path_join2(root_dir, &msub)
+    _ := core.try_mkdir_all(&mdir)
+    _ := core.write_text_atomic(tp + "", &tok) >>>
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&tp, 384) // 0600
+    }
+    << tok
+}
+
+pub fn resolve_vm_auth_token(cfg &core.EngineConfig) string {
+    if cfg.api_token.len > 0 { << cfg.api_token + "" }
+    tp := vm_token_path(&cfg.root_dir)
+    << strings.trim_space(&core.try_read_str(&tp))
+}
+
 pub fn machine_api_url(cfg &core.EngineConfig) string {
     << "http://127.0.0.1:" + strconv.itoa(cfg.api_port)
 }
@@ -95,21 +126,37 @@ pub fn vm_http_get(cfg &core.EngineConfig, path string) http.Response {
     $c := http.new_client()
     c.set_timeout(120 * 1000000000)
     c.set_dial_timeout(3 * 1000000000)
-    << c.get(machine_api_url(cfg) + path) >>>
+    tok := resolve_vm_auth_token(cfg)
+    $hdrs := ""
+    if tok.len > 0 {
+        hdrs = "X-XuBox-Token: " + tok + "\r\n"
+    }
+    empty := ""
+    << c.do_extra("GET", machine_api_url(cfg) + path, hdrs, &empty) >>>
 }
 
 pub fn vm_http_post_json(cfg &core.EngineConfig, path string, body &string) http.Response {
     $c := http.new_client()
     c.set_timeout(300 * 1000000000)
     c.set_dial_timeout(3 * 1000000000)
-    << c.do_extra("POST", machine_api_url(cfg) + path, "Content-Type: application/json\r\n", body) >>>
+    tok := resolve_vm_auth_token(cfg)
+    $hdrs := "Content-Type: application/json\r\n"
+    if tok.len > 0 {
+        hdrs = hdrs + "X-XuBox-Token: " + tok + "\r\n"
+    }
+    << c.do_extra("POST", machine_api_url(cfg) + path, hdrs, body) >>>
 }
 
 pub fn vm_http_delete(cfg &core.EngineConfig, path string) http.Response {
     $c := http.new_client()
     c.set_timeout(30 * 1000000000)
+    tok := resolve_vm_auth_token(cfg)
+    $hdrs := ""
+    if tok.len > 0 {
+        hdrs = "X-XuBox-Token: " + tok + "\r\n"
+    }
     empty := ""
-    << c.do_extra("DELETE", machine_api_url(cfg) + path, "", &empty) >>>
+    << c.do_extra("DELETE", machine_api_url(cfg) + path, hdrs, &empty) >>>
 }
 
 pub fn machine_ping(cfg &core.EngineConfig) bool {
@@ -174,16 +221,20 @@ pub fn machine_init(cfg &core.EngineConfig) int {
     _ := download_from_mirrors(cfg, &rel_ini, &ini) >>>
     _ := download_from_mirrors(cfg, &rel_mdl, &mdl) >>>
 
-    println("[xubox machine] building pure-Xu 070701 cpio.gz initrd overlay...")
+    println("[xubox machine] building pure-Xu 070701 cpio.gz initrd overlay (with 256-bit VM token)...")
+    vm_tok := ensure_vm_token(&cfg.root_dir) >>>
     base_initrd := os.read(ini) >>>
     guest_bytes := os.read(guest_bin) >>>
     init_sh := microvm_init_script()
-    overlay_gz := build_xubox_cpio_gz(&init_sh, &guest_bytes) >>>
+    overlay_gz := build_xubox_cpio_gz_auth(&init_sh, &guest_bytes, &cfg.root_dir, &vm_tok) >>>
     combined := base_initrd + overlay_gz
     combined_len := combined.len
     out_sub := "machine/xubox-initrd.img"
     out_p := core.path_join2(&cfg.root_dir, &out_sub)
     _ := os.write(strings.clone(&out_p), combined) >>>
+    if const @target_os != "windows" {
+        _ := core.try_chmod(&out_p, 384) // 0600 (contains per-VM auth token)
+    }
     println("[xubox machine] ready: " + out_p + " (" + core.format_bytes_human(combined_len) + ")")
     << 0
 }
@@ -195,7 +246,9 @@ pub fn machine_start(cfg &core.EngineConfig) core.MachineStatus {
     initrd_sub := "machine/xubox-initrd.img"
     initrd_p := core.path_join2(&cfg.root_dir, &initrd_sub)
     ir_st := core.try_stat_ex(&initrd_p)
-    if ir_st.size < 1000000 {
+    vt_p := vm_token_path(&cfg.root_dir)
+    vt_st := core.try_stat_ex(&vt_p)
+    if ir_st.size < 1000000 || vt_st.size < 32 {
         _ := machine_init(cfg) >>>
     }
 
@@ -261,15 +314,22 @@ pub fn machine_stop(cfg &core.EngineConfig) int {
 }
 
 // Host-side HTTP 101 TCP tunnel proxy (used by `xubox __proxy` for `-p host:ctr` on macOS/Windows)
-fn proxy_tunnel_client(client_fd int, api_host string, api_port int, target_ip_port string) {
+fn proxy_tunnel_client(client_fd int, root_dir string, api_host string, api_port int, target_ip_port string) {
     vm_addr := api_host + ":" + strconv.itoa(api_port)
     vm_fd := core.try_net_dial_ns(&vm_addr, 5 * 1000000000)
     if vm_fd < 0 {
         core.try_net_close(client_fd)
         <<
     }
+    cfg := core.load_engine_config(root_dir + "")
+    tok := resolve_vm_auth_token(&cfg)
+    $tok_hdr := ""
+    if tok.len > 0 {
+        tok_hdr = "X-XuBox-Token: " + tok + "\r\n"
+    }
     req_txt := "GET /xubox/v1/tunnel?target=" + target_ip_port + " HTTP/1.1\r\n" +
                "Host: " + api_host + "\r\n" +
+               tok_hdr +
                "Upgrade: tcp-tunnel\r\nConnection: Upgrade\r\n\r\n"
     _ := core.try_net_write(vm_fd, &req_txt)
     hdr := core.try_net_read(vm_fd, 4096)
@@ -286,7 +346,7 @@ fn proxy_tunnel_client(client_fd int, api_host string, api_port int, target_ip_p
     core.tcp_bidirectional_relay(client_fd, vm_fd)
 }
 
-pub fn run_host_tunnel_proxy(host_ip string, host_port int, api_port int, target_ip_port string, pid_file string) int {
+pub fn run_host_tunnel_proxy(root_dir string, host_ip string, host_port int, api_port int, target_ip_port string, pid_file string) int {
     $hip := strings.trim_space(&host_ip)
     if hip.len == 0 { hip = "0.0.0.0" }
     listen_addr := hip + ":" + strconv.itoa(host_port)
@@ -305,7 +365,7 @@ pub fn run_host_tunnel_proxy(host_ip string, host_port int, api_port int, target
             time.sleep(20 * 1000000)
             ->
         }
-        xu proxy_tunnel_client(cfd, "127.0.0.1", api_port, target_ip_port + "")
+        xu proxy_tunnel_client(cfd, root_dir + "", "127.0.0.1", api_port, target_ip_port + "")
     }
     << 0
 }

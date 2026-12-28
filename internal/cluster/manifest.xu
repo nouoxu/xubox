@@ -161,6 +161,7 @@ pub fn parse_cluster_manifest(raw &string, base_dir &string) ClusterManifest {
         >> errors.new("cluster.xun root must be a dict")
     }
     ns := normalize_ns(&core.xun_get_str(&d, rt, "namespace", "default"))
+    _ := core.validate_safe_identifier("namespace", &ns) >>>
     $mf := ClusterManifest{
         namespace: ns + "",
         configs: []ConfigItem{},
@@ -169,6 +170,9 @@ pub fn parse_cluster_manifest(raw &string, base_dir &string) ClusterManifest {
     }
     parse_config_section(&d, d.get(rt, "configs"), &ns, false, $&mf.configs)
     parse_config_section(&d, d.get(rt, "secrets"), &ns, true, $&mf.configs)
+    for ci in 0:mf.configs.len {
+        _ := core.validate_safe_identifier("config/secret", &mf.configs[ci].name) >>>
+    }
 
     now_s := time.now_time().format_rfc3339()
     deps_n := d.get(rt, "deployments")
@@ -177,6 +181,7 @@ pub fn parse_cluster_manifest(raw &string, base_dir &string) ClusterManifest {
             dn := d.at(deps_n, i)
             if !d.is_dict(dn) { -> }
             dname := d.key(dn)
+            _ := core.validate_safe_identifier("deployment", &dname) >>>
             img := core.xun_get_str(&d, dn, "image", "")
             if img.len == 0 {
                 >> errors.new("deployment '" + dname + "' missing image field")
@@ -306,6 +311,7 @@ pub fn parse_cluster_manifest(raw &string, base_dir &string) ClusterManifest {
             sn := d.at(svcs_n, i)
             if !d.is_dict(sn) { -> }
             sname := d.key(sn)
+            _ := core.validate_safe_identifier("service", &sname) >>>
             port := core.xun_get_int(&d, sn, "port", 0)
             $tport := core.xun_get_int(&d, sn, "target_port", port)
             if port <= 0 || tport <= 0 {

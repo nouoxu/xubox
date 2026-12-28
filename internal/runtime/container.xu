@@ -45,7 +45,9 @@ pub fn prepare_container_rootfs(root &string, spec &core.ContainerSpec, img &cor
                 $lower_str := strings.join(core.clone_strings(&lowers), ":")
                 s := load_linux_syms()
                 opts := "lowerdir=" + lower_str + ",upperdir=" + upper + ",workdir=" + work
-                rc := lx_do_mount(&s, "overlay", merged + "", "overlay", 0, opts)
+                $ov_flags := 0
+                if !spec.privileged { ov_flags = MS_NOSUID | MS_NODEV }
+                rc := lx_do_mount(&s, "overlay", merged + "", "overlay", ov_flags, opts)
                 if rc == 0 {
                     << MountObligation{target: strings.clone(&merged), mounted: true}
                 }
@@ -145,18 +147,32 @@ fn parse_uid_gid(user_spec &string, rootfs &string) core.UidGid {
 }
 
 fn write_container_etc_files(merged &string, spec &core.ContainerSpec) {
-    etc := *merged + "/etc"
+    etc_rel := "etc"
+    etc := core.secure_join_rootfs(merged, &etc_rel, true) >>> (e) {
+        _ := e.msg()
+        <<
+    }
     _ := core.try_mkdir_all(&etc)
     $hn := spec.hostname + ""
     if hn.len == 0 { hn = core.short_id(&spec.id) }
-    p_hn := etc + "/hostname"
+    hn_rel := "etc/hostname"
+    p_hn := core.secure_join_rootfs(merged, &hn_rel, false) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    _ := core.try_remove(&p_hn)
     v_hn := hn + "\n"
     _ := core.try_write_str(&p_hn, &v_hn)
     $hosts := "127.0.0.1\tlocalhost\n::1\tlocalhost\n"
     if spec.ip_addr.len > 0 {
         hosts = hosts + spec.ip_addr + "\t" + hn + "\n"
     }
-    p_hs := etc + "/hosts"
+    hs_rel := "etc/hosts"
+    p_hs := core.secure_join_rootfs(merged, &hs_rel, false) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    _ := core.try_remove(&p_hs)
     _ := core.try_write_str(&p_hs, &hosts)
     // Explicit container DNS overrides host/VM resolv.conf
     $resolv := "nameserver 223.5.5.5\nnameserver 1.1.1.1\n"
@@ -180,8 +196,36 @@ fn write_container_etc_files(merged &string, spec &core.ContainerSpec) {
             resolv = "nameserver 10.0.2.3\nnameserver 223.5.5.5\n"
         }
     }
-    p_rv := etc + "/resolv.conf"
+    rv_rel := "etc/resolv.conf"
+    p_rv := core.secure_join_rootfs(merged, &rv_rel, false) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    _ := core.try_remove(&p_rv)
     _ := core.try_write_str(&p_rv, &resolv)
+}
+
+// Unlink any attacker-planted symlink or non-directory at a critical container mountpoint
+// before mkdir + mount (prevents CVE-2023-27561 / CVE-2025-52565 symlink following).
+fn ensure_clean_mountpoint_dir(s &LinuxSyms, rootfs &string, rel string) {
+    p := *rootfs + "/" + rel
+    st := os.lstat(p + "") >>> (e) {
+        _ := e.msg()
+        lx_mkdir_p_raw(s, p)
+        <<
+    }
+    $bad := !st.is_dir
+    if const @target_os != "windows" {
+        if (st.mode & 0xf000) == 0xa000 { bad = true }
+    }
+    if bad {
+        unsafe {
+            cp := ffi.cstring(&p)
+            _ := lx_unlink(s.unlink_fn, cp)
+            ffi.free(cp)
+        }
+        lx_mkdir_p_raw(s, p)
+    }
 }
 
 // Execute container PID 1 setup inside newly created namespaces.
@@ -197,13 +241,21 @@ fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, mer
         }
     }
 
+    // Detach controlling TTY (TIOCSTI), set PR_SET_DUMPABLE=0 (CVE-2019-5736),
+    // and close leaked FDs BEFORE any mounts, pivot_root, or chdir (CVE-2024-21626).
+    apply_early_process_hardening(s)
+    close_extra_fds(s)
+
     // 1. Prevent mount propagation back to host
     _ := lx_do_mount(s, "", "/", "", MS_SLAVE | MS_REC, "")
 
-    // 2. Self-bind merged rootfs (required by pivot_root)
+    // 2. Self-bind merged rootfs (required by pivot_root) with nosuid/nodev hardening
     _ := lx_do_mount(s, merged + "", merged + "", "", MS_BIND | MS_REC, "")
+    if !spec.privileged {
+        _ := lx_do_mount(s, "", merged + "", "", MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV, "")
+    }
 
-    // 3. Bind-mount user volumes before pivot_root
+    // 3. Bind-mount user volumes before pivot_root (symlink-confined target)
     for i in 0:spec.volumes.len {
         vm := &spec.volumes[i]
         $src := vm.source + ""
@@ -212,7 +264,11 @@ fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, mer
             src = vinfo.mountpoint + ""
         }
         if src.len == 0 { -> }
-        dst := *merged + "/" + strings.trim_left(&vm.target, "/")
+        dst := core.secure_join_rootfs(merged, &vm.target, true) >>> (e) {
+            _ := e.msg()
+            unsafe { lx_exit(s.exit_fn, i32(126)) }
+            <<
+        }
         if os.is_dir(strings.clone(&src)) {
             _ := core.try_mkdir_all(&dst)
         } else {
@@ -224,8 +280,11 @@ fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, mer
             }
         }
         _ := lx_do_mount(s, strings.clone(&src), dst + "", "", MS_BIND | MS_REC, "")
-        if vm.read_only {
-            _ := lx_do_mount(s, "", dst + "", "", MS_BIND | MS_REMOUNT | MS_RDONLY, "")
+        $remount_flags := MS_BIND | MS_REMOUNT
+        if !spec.privileged { remount_flags = remount_flags | MS_NOSUID | MS_NODEV }
+        if vm.read_only { remount_flags = remount_flags | MS_RDONLY }
+        if remount_flags != (MS_BIND | MS_REMOUNT) {
+            _ := lx_do_mount(s, "", dst + "", "", remount_flags, "")
         }
     }
 
@@ -233,16 +292,16 @@ fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, mer
     write_container_etc_files(merged, spec)
 
     // 5. Mount /proc, /sys, /dev, /dev/pts, /dev/shm inside container rootfs
-    lx_mkdir_p_raw(s, *merged + "/proc")
-    lx_mkdir_p_raw(s, *merged + "/sys")
-    lx_mkdir_p_raw(s, *merged + "/dev")
+    ensure_clean_mountpoint_dir(s, merged, "proc")
+    ensure_clean_mountpoint_dir(s, merged, "sys")
+    ensure_clean_mountpoint_dir(s, merged, "dev")
     _ := lx_do_mount(s, "proc", *merged + "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, "")
     _ := lx_do_mount(s, "sysfs", *merged + "/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV, "")
-    _ := lx_do_mount(s, "tmpfs", *merged + "/dev", "tmpfs", MS_NOSUID, "mode=755,size=65536k")
-    lx_mkdir_p_raw(s, *merged + "/dev/pts")
-    lx_mkdir_p_raw(s, *merged + "/dev/shm")
+    _ := lx_do_mount(s, "tmpfs", *merged + "/dev", "tmpfs", MS_NOSUID | MS_NOEXEC, "mode=755,size=65536k")
+    ensure_clean_mountpoint_dir(s, merged, "dev/pts")
+    ensure_clean_mountpoint_dir(s, merged, "dev/shm")
     _ := lx_do_mount(s, "devpts", *merged + "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620")
-    _ := lx_do_mount(s, "tmpfs", *merged + "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777,size=65536k")
+    _ := lx_do_mount(s, "tmpfs", *merged + "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=1777,size=65536k")
     // Standard device nodes (S_IFCHR = 0x2000 = 8192)
     lx_make_devnode(s, *merged + "/dev/null", 0x21b6, 1, 3)
     lx_make_devnode(s, *merged + "/dev/zero", 0x21b6, 1, 5)
@@ -262,8 +321,8 @@ fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, mer
     gid := ug.gid
 
     // 6. pivot_root with clean chroot fallback (for initramfs rootfs)
+    ensure_clean_mountpoint_dir(s, merged, ".xubox_old")
     old_root := *merged + "/.xubox_old"
-    lx_mkdir_p_raw(s, strings.clone(&old_root))
     $sys_pivot := 155
     if const @target_arch == "arm64" { sys_pivot = 41 }
     if const @target_arch == "riscv64" { sys_pivot = 41 }
@@ -320,8 +379,7 @@ fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, mer
         _ := lx_sethostname(s.sethostname_fn, chn, u64(hn.len))
         ffi.free(chn)
     }
-    $wd := spec.workdir + ""
-    if wd.len == 0 { wd = "/" }
+    $wd := core.sanitize_container_workdir(&spec.workdir)
     unsafe {
         cwd := ffi.cstring(&wd)
         if int(lx_chdir(s.chdir_fn, cwd)) != 0 {
@@ -333,20 +391,15 @@ fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, mer
         ffi.free(cwd)
     }
 
-    // 8. Privilege hardening (NO_NEW_PRIVS + uid/gid drop)
+    // 8. Kernel attack-surface masking, optional read-only rootfs, caps, uid/gid & Seccomp-BPF
     if !spec.privileged {
-        unsafe {
-            _ := lx_prctl(s.prctl_fn, i32(PR_SET_NO_NEW_PRIVS), u64(1), u64(0), u64(0), u64(0))
-        }
+        apply_proc_sys_masking(s)
     }
-    if gid > 0 {
-        unsafe { _ := lx_setgid(s.setgid_fn, u32(gid)) }
-    }
-    if uid > 0 {
-        unsafe { _ := lx_setuid(s.setuid_fn, u32(uid)) }
+    if spec.read_only_rootfs {
+        _ := lx_do_mount(s, "", "/", "", MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, "")
     }
 
-    // 9. Build final argv and execve
+    // 9. Build final argv and resolve exec_path BEFORE dropping capabilities
     $argv := []string{}
     for i in 0:spec.entrypoint.len { argv.push(spec.entrypoint[i] + "") }
     for i in 0:spec.cmd.len { argv.push(spec.cmd[i] + "") }
@@ -361,6 +414,9 @@ fn container_pid1_exec(s &LinuxSyms, root &string, spec &core.ContainerSpec, mer
     }
     slash := "/"
     exec_path := resolve_container_exec_path(&slash, &argv[0], &env)
+    close_extra_fds(s)
+    apply_capability_and_user_drop(s, spec, uid, gid)
+    apply_seccomp_and_no_new_privs(s, spec)
     exec_with_argv_env(s, &exec_path, &argv, &env)
 }
 
@@ -389,6 +445,11 @@ pub fn create_container_record(root &string, spec_in &core.ContainerSpec) core.C
         stdin_open: spec_in.stdin_open,
         auto_remove: spec_in.auto_remove,
         privileged: spec_in.privileged,
+        read_only_rootfs: spec_in.read_only_rootfs,
+        no_new_privs: spec_in.no_new_privs,
+        seccomp_profile: spec_in.seccomp_profile + "",
+        cap_drop: core.clone_strings(&spec_in.cap_drop),
+        cap_add: core.clone_strings(&spec_in.cap_add),
         limits: core.ResourceLimits{
             memory_bytes: spec_in.limits.memory_bytes,
             cpus_milli: spec_in.limits.cpus_milli,
@@ -410,6 +471,11 @@ pub fn create_container_record(root &string, spec_in &core.ContainerSpec) core.C
         spec.created = time.now_time().format_rfc3339()
     }
     ecfg := core.load_engine_config(*root + "")
+    if spec.seccomp_profile.len == 0 {
+        if ecfg.default_seccomp.len > 0 { spec.seccomp_profile = ecfg.default_seccomp + "" }
+        else { spec.seccomp_profile = "default" }
+    }
+    _ := core.validate_container_security_policy(&ecfg, &spec) >>>
     if spec.network.len == 0 {
         if ecfg.default_network.len > 0 { spec.network = ecfg.default_network + "" }
         else { spec.network = "bridge" }
@@ -607,7 +673,7 @@ pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int 
                 }
             }
         }
-        $ns_flags := CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID
+        $ns_flags := CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWCGROUP
         if os.geteuid() != 0 {
             ns_flags = ns_flags | CLONE_NEWUSER
         }
@@ -615,7 +681,7 @@ pub fn linux_run_container_sync(root &string, id &string, capture_log bool) int 
         unsafe { rc = int(lx_unshare(s.unshare_fn, i32(ns_flags))) }
         if rc != 0 {
             // Fallback without NEWUSER if unprivileged or already root
-            $ns2 := CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID
+            $ns2 := CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWCGROUP
             unsafe { rc = int(lx_unshare(s.unshare_fn, i32(ns2))) }
         }
         // Unshare isolated loopback-only netns only when network == "none"
@@ -792,6 +858,7 @@ pub fn linux_exec_in_container(root &string, query &string, argv &[]string) core
         >> errors.new("native exec requires Linux")
     }
     id := core.find_container_id(root, query) >>>
+    spec := core.load_container_spec(root, &id) >>>
     st := core.load_container_state(root, &id)
     if st.status != core.CTR_RUNNING || st.pid <= 0 {
         >> errors.new("container is not running: " + query)
@@ -823,7 +890,9 @@ pub fn linux_exec_in_container(root &string, query &string, argv &[]string) core
             _ := lx_dup2(s.dup2_fn, i32(w_fd), i32(2))
             _ := lx_close(s.close_fn, i32(w_fd))
         }
-        ns_names := ["ipc", "uts", "pid", "mnt"]
+        apply_early_process_hardening(&s)
+        $ns_names := ["ipc", "uts", "pid", "cgroup", "mnt"]
+        if spec.network == "none" { ns_names.push("net") }
         for i in 0:ns_names.len {
             np := "/proc/" + strconv.itoa(target_pid) + "/ns/" + ns_names[i]
             unsafe {
@@ -836,6 +905,26 @@ pub fn linux_exec_in_container(root &string, query &string, argv &[]string) core
                 }
             }
         }
+        // Fork once after setns(pid) so the exec process actually enters the container PID namespace
+        $ep_pid := -1
+        unsafe { ep_pid = int(lx_fork(s.fork_fn)) }
+        if ep_pid < 0 {
+            unsafe { lx_exit(s.exit_fn, i32(126)) }
+        }
+        if ep_pid > 0 {
+            $ews := 0
+            unsafe {
+                esb := ffi.calloc(8)
+                _ := lx_waitpid(s.waitpid_fn, i32(ep_pid), esb, i32(0))
+                ews = int(ffi.read_i32(esb, 0))
+                ffi.free(esb)
+                $eec := (ews >> 8) & 255
+                if (ews & 127) != 0 { eec = 128 + (ews & 127) }
+                lx_exit(s.exit_fn, i32(eec))
+            }
+        }
+        // Close all inherited FDs BEFORE chroot/chdir (CVE-2024-21626 defense)
+        close_extra_fds(&s)
         // Fallback chroot if container used chroot (initramfs) instead of pivot_root
         if os.is_dir(strings.clone(&merged)) {
             unsafe {
@@ -844,18 +933,35 @@ pub fn linux_exec_in_container(root &string, query &string, argv &[]string) core
                 ffi.free(cm)
             }
         }
+        $wd := core.sanitize_container_workdir(&spec.workdir)
         unsafe {
-            sl_s := "/"
-            csl := ffi.cstring(&sl_s)
-            _ := lx_chdir(s.chdir_fn, csl)
-            ffi.free(csl)
+            cwd := ffi.cstring(&wd)
+            if int(lx_chdir(s.chdir_fn, cwd)) != 0 {
+                sl_s := "/"
+                csl := ffi.cstring(&sl_s)
+                _ := lx_chdir(s.chdir_fn, csl)
+                ffi.free(csl)
+            }
+            ffi.free(cwd)
         }
-        $env := ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+        $env := core.clone_strings(&spec.env)
+        $has_path := false
+        for i in 0:env.len {
+            if strings.has_prefix(&env[i], "PATH=") { has_path = true <- }
+        }
+        if !has_path {
+            env.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        }
         slash := "/"
         ep := resolve_container_exec_path(&slash, &argv[0], &env)
+        ug := parse_uid_gid(&spec.user, &slash)
+        close_extra_fds(&s)
+        apply_capability_and_user_drop(&s, &spec, ug.uid, ug.gid)
+        apply_seccomp_and_no_new_privs(&s, &spec)
         exec_with_argv_env(&s, &ep, argv, &env)
         unsafe { lx_exit(s.exit_fn, i32(127)) }
     }
+    _ := cgroup_apply(&id, &spec.limits, pid)
     unsafe { _ := lx_close(s.close_fn, i32(w_fd)) }
     $output := ""
     while true {

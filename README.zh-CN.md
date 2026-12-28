@@ -172,6 +172,21 @@ containers:
 ./xubox build -f examples/Boxfile.xun -t myweb:dev .
 ```
 
+## 安全与防容器提权
+
+XuBox 默认启用 5 层纯 Xu 安全防线（可随时运行 `./xubox security` 查看）：
+
+1. **Linux 内核权限收敛（`internal/runtime/security.xu`、`internal/runtime/container.xu`）**：清空 Ambient 并从 Bounding/Effective/Permitted/Inheritable 移除高危能力，仅保留 14 项 OCI 标准非提权能力（`0xa80425fb`，非 root UID 清零为 `0x0`）；强制 `PR_SET_NO_NEW_PRIVS`；安装纯 Xu Seccomp-BPF 过滤器校验 `AUDIT_ARCH_*` 并拒绝 46（x64）/ 43（arm64）个提权系统调用（`mount`、`pivot_root`、`init_module`、`kexec_load`、`bpf`、`ptrace`、`io_uring_*`、`personality`、`kcmp`、`fanotify_init` 等）；执行 `setsid()`（防 `TIOCSTI`）与无条件 `PR_SET_DUMPABLE=0`（防 `CVE-2019-5736`）；在 `chroot`/`chdir` 前关闭泄漏 FD 并重置 `/proc*`/`/sys*` `WORKDIR`（防 `CVE-2024-21626`）；校验非符号链接挂载点与 `/dev/null` 的 `S_IFCHR` 类型（防 `CVE-2025-31133`/`CVE-2025-52565`）；遮蔽敏感 `/proc` 与 `/sys` 路径；为 overlay 与绑定挂载附加 `nosuid,nodev`；设置默认 `pids.max` 上限（`4096`），并在 `xubox exec` 中同步执行全部约束。
+2. **符号链接隔离解压、摘要校验与构建防护（`internal/core/security_policy.xu`、`internal/oci/`、`internal/runtime/builder.xu`）**：`secure_join_rootfs` 将 `..` 钳制在容器 rootfs 内并把绝对符号链接按容器根解析（40 跳 ELOOP 保护）；OCI tar 解压与打包强制 `mode & 0x1ff` 剥离 setuid/setgid 位（`CVE-2023-0386`），拒绝 `TYPE_CHAR`/`TYPE_BLOCK`/`TYPE_FIFO` 设备节点，并限制解压层最大 `512 MiB` / `100000` 项；严格校验 SHA-256 十六进制摘要防 `CVE-2024-3727` 路径穿越；`xubox build` 阻止 `COPY`/`ADD` 越界与符号链接读取宿主机（`CVE-2024-23651/23652`），且 `RUN` 构建容器使用 `bridge` 网络。
+3. **默认拒绝引擎与集群策略（`config.xun` `security:`、`internal/cluster/`）**：默认拦截 `--privileged`、`--network host`、`seccomp=unconfined`、关闭 `no-new-privileges`、高危 `--cap-add`（`SYS_ADMIN`、`SYS_MODULE`、`BPF` 等）、集群清单与 `agent/run` 中的路径穿越标识符，以及敏感宿主机挂载（`/`、`/etc`、`/proc`、`/sys`、`/dev`、`docker.sock`、`.ssh`、`.gnupg`、`.aws`、`.kube`、`.xubox`、`Keychains`）。
+4. **VirtIO-9P 与 SLIRP NAT 隔离（`internal/vmm/virtio_9p.xu`、`internal/vmm/net_nat.xu`）**：强制分隔符边界校验、16 跳符号链接链检查（`P9_EPERM`）与凭据目录 ACL（`P9_EACCES`），并拦截容器/Guest 访问 `127.0.0.0/8`、`169.254.0.0/16` 云 IMDS 及网关 `10.0.2.2` 的特权/API/数据库端口。
+5. **Daemon API 令牌鉴权与隧道加固（`internal/daemon/`）**：自动生成 256 位每 VM `machine/vm.token`（`0600`），通过常量时间 `X-XuBox-Token` 校验鉴权（VM 内守护进程绑定 `10.0.2.15:23750`，防御 `CVE-2025-9074`）；`/xubox/v1/tunnel` 仅允许已注册容器 IP 与发布/服务端口（防 SSRF，未注册目标返回 HTTP `403`）；Unix Socket 权限设为 `0600`；支持 `security.api_token` / `XUBOX_API_TOKEN`；默认拒绝未鉴权的非回环 `xubox serve --listen`（需显式 `--allow-remote`）。
+
+```sh
+./xubox security
+./xubox run --rm --read-only --cap-drop ALL -u 65534:65534 alpine:latest id
+```
+
 ## 许可证
 
 MIT License — 详见 [LICENSE](LICENSE)。

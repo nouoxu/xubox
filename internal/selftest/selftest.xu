@@ -9,6 +9,7 @@
 #internal/daemon
 #internal/desktop
 #internal/oci
+xrt #internal/runtime
 #internal/vmm
 #net
 #net/http
@@ -1000,11 +1001,385 @@ fn test_live_microvm() bool {
         << false
     }
 
+    // Security check inside live container: NoNewPrivs=1, Seccomp=2, CapBnd=00000000a80425fb
+    // + CVE-2024-21626 WORKDIR /proc/self/fd/3 neutralized to /
+    // + CVE-2025-9074 in-VM Engine API (10.0.2.15:23750) returns HTTP 401 without token
+    sec_body := "{\"image\":" + json.quote(&img_norm) + ",\"workdir\":\"/proc/self/fd/3\",\"auto_remove\":true,\"cmd\":[\"sh\",\"-c\",\"pwd && grep -E '^(CapBnd|NoNewPrivs|Seccomp):' /proc/self/status && (wget -S -O- http://10.0.2.15:23750/containers/json 2>&1 || true)\"]}"
+    secr := daemon.try_vm_post(&cfg, "/xubox/v1/run", &sec_body)
+    secb := secr.body()
+    ok_sec := secr.status_code() == 200 &&
+              strings.contains(&secb, "NoNewPrivs:\\t1") &&
+              strings.contains(&secb, "Seccomp:\\t2") &&
+              strings.contains(&secb, "00000000a80425fb") &&
+              strings.contains(&secb, "401")
+    if !st_ok(ok_sec, "Pure-Xu VMM anti-escalation (NoNewPrivs=1, Seccomp=2, CapBnd=a80425fb, API 401)") {
+        eprintln("sec resp: " + secb)
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
     reg_stop <- 1
     core.wake_tcp_listener(&wake_addr)
     core.try_net_close(lfd)
     _ := daemon.try_machine_stop(&cfg)
     << st_ok(!daemon.machine_ping(&cfg), "Pure-Xu micro-VMM stopped cleanly")
+}
+
+fn try_policy_ok(cfg &core.EngineConfig, sp &core.ContainerSpec) bool {
+    _ := core.validate_container_security_policy(cfg, sp) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn try_ident_ok(kind string, val &string) bool {
+    _ := core.validate_safe_identifier(kind, val) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn p9_build_msg(mtype int, tag int, payload &string) string {
+    $out := ""
+    vmm.vmm_push_u32_le($&out, 7 + payload.len)
+    out.push_byte(mtype & 255)
+    vmm.vmm_push_u16_le($&out, tag)
+    << out + *payload
+}
+
+fn p9_enc_str(out $&string, s &string) {
+    vmm.vmm_push_u16_le(out, s.len)
+    for i in 0:s.len { out.push_byte((*s)[i] & 255) }
+}
+
+fn try_build_fails(root &string, ctx &string, bf &string, tag &string) bool {
+    empty_p := ""
+    _ := xrt.build_image_from_dir(root, ctx, bf, tag, &empty_p) >>> (e) {
+        _ := e.msg()
+        << true
+    }
+    << false
+}
+
+fn try_blob_get_fails(root &string, dig &string) bool {
+    _ := oci.store_get_blob(root, dig) >>> (e) {
+        _ := e.msg()
+        << true
+    }
+    << false
+}
+
+fn try_cluster_apply_fails(root &string, raw &string, bdir &string) bool {
+    empty_p := ""
+    _ := cluster.apply_manifest_raw(root, raw, bdir, &empty_p) >>> (e) {
+        _ := e.msg()
+        << true
+    }
+    << false
+}
+
+fn test_security_hardening(tmp_root &string) bool {
+    $cfg := core.default_engine_config(*tmp_root + "")
+    // 1. Default policy rejects escalation vectors
+    $sp_priv := core.empty_container_spec()
+    sp_priv.privileged = true
+    $sp_host := core.empty_container_spec()
+    sp_host.network = "host"
+    $sp_sec := core.empty_container_spec()
+    sp_sec.seccomp_profile = "unconfined"
+    $sp_nnp := core.empty_container_spec()
+    sp_nnp.no_new_privs = false
+    $sp_cap := core.empty_container_spec()
+    sp_cap.cap_add = ["SYS_ADMIN"]
+    $sp_cap2 := core.empty_container_spec()
+    sp_cap2.cap_add = ["BPF"]
+    ok_pol := !try_policy_ok(&cfg, &sp_priv) &&
+              !try_policy_ok(&cfg, &sp_host) &&
+              !try_policy_ok(&cfg, &sp_sec) &&
+              !try_policy_ok(&cfg, &sp_nnp) &&
+              !try_policy_ok(&cfg, &sp_cap) &&
+              !try_policy_ok(&cfg, &sp_cap2)
+    if !st_ok(ok_pol, "Security policy denies privileged/hostnet/unconfined/no_new_privs=false/SYS_ADMIN/BPF") { << false }
+
+    // 2. Sensitive host bind mounts denied
+    bad_mounts := ["/", "/etc", "/var/run/docker.sock", "/Users/demo/.ssh", "/Users/demo/.xubox"]
+    $mounts_blocked := true
+    for i in 0:bad_mounts.len {
+        $sp_m := core.empty_container_spec()
+        sp_m.volumes.push(core.VolumeMount{source: bad_mounts[i] + "", target: "/mnt", read_only: true, is_named: false})
+        if try_policy_ok(&cfg, &sp_m) { mounts_blocked = false }
+    }
+    if !st_ok(mounts_blocked, "Security policy blocks sensitive host bind mounts (/, /etc, docker.sock, .ssh, .xubox)") { << false }
+
+    // 3. Safe identifier validation blocks traversal
+    bad_id := "../../etc"
+    bad_vol := "../vol"
+    ok_id := !try_ident_ok("container", &bad_id) && !try_ident_ok("volume", &bad_vol)
+    if !st_ok(ok_id, "Safe identifier validation blocks ../ traversal") { << false }
+
+    // 4. Capability bitmask computation
+    sp_def := core.empty_container_spec()
+    $sp_min := core.empty_container_spec()
+    sp_min.cap_drop = ["ALL"]
+    sp_min.cap_add = ["NET_BIND_SERVICE"]
+    ok_caps := core.compute_effective_cap_mask(&sp_def) == 0xa80425fb &&
+               core.compute_effective_cap_mask(&sp_min) == 1024
+    if !st_ok(ok_caps, "Capability mask defaults to 0xa80425fb & supports ALL/NET_BIND_SERVICE") { << false }
+
+    // 5. OCI tar symlink escape confinement
+    if const @target_os != "windows" {
+        sec_sub := "tar_escape_test"
+        dest := core.path_join2(tmp_root, &sec_sub)
+        _ := core.try_mkdir_all(&dest)
+        $tw := tar.new_writer()
+        $h1 := tar.new_header()
+        h1.name = "abs_link"
+        h1.typeflag = tar.TYPE_SYMLINK
+        h1.linkname = "/etc"
+        h1.mode = 511
+        empty := ""
+        _ := tw.write_header(&h1, &empty) >>> (e) { eprintln(e.msg())
+            << false }
+        $h2 := tar.new_header()
+        h2.name = "rel_link"
+        h2.typeflag = tar.TYPE_SYMLINK
+        h2.linkname = "../../../../tmp"
+        h2.mode = 511
+        _ := tw.write_header(&h2, &empty) >>> (e) { eprintln(e.msg())
+            << false }
+        k_p1 := "abs_link/xubox_pwned.txt"
+        v_p1 := "confined1"
+        k_p2 := "rel_link/xubox_pwned2.txt"
+        v_p2 := "confined2"
+        _ := tw.write_file(&k_p1, &v_p1, 420) >>> (e) { eprintln(e.msg())
+            << false }
+        _ := tw.write_file(&k_p2, &v_p2, 420) >>> (e) { eprintln(e.msg())
+            << false }
+        _ := tw.close() >>> (e) { eprintln(e.msg())
+            << false }
+        tb := tw.bytes()
+        gz := gzip.compress(&tb) >>> (e) { eprintln(e.msg())
+            << false }
+        $whs := []string{}
+        _ := oci.unpack_oci_layer_tar(&gz, &dest, true, $&whs) >>> (e) { eprintln(e.msg())
+            << false }
+        c1_rel := "etc/xubox_pwned.txt"
+        c2_rel := "tmp/xubox_pwned2.txt"
+        c1_p := core.path_join2(&dest, &c1_rel)
+        c2_p := core.path_join2(&dest, &c2_rel)
+        esc_p := "/tmp/xubox_pwned2.txt"
+        ok_tar := core.try_read_str(&c1_p) == "confined1" &&
+                  core.try_read_str(&c2_p) == "confined2" &&
+                  core.try_read_str(&esc_p).len == 0
+        if !st_ok(ok_tar, "OCI tar symlink escape clamped strictly inside rootfs") { << false }
+    }
+
+    // 6. VirtIO-9P symlink & credential directory confinement
+    p9_sub := "p9_share"
+    p9_dir := core.path_join2(tmp_root, &p9_sub)
+    ssh_sub := ".ssh"
+    ssh_dir := core.path_join2(&p9_dir, &ssh_sub)
+    _ := core.try_mkdir_all(&ssh_dir)
+    $p9st := vmm.new_p9_state(p9_dir + "")
+    $att_p := ""
+    vmm.vmm_push_u32_le($&att_p, 1) // fid = 1
+    att_req := p9_build_msg(104, 1, &att_p) // P9_TATTACH
+    _ := vmm.p9_test_dispatch($&p9st, &att_req)
+    // Try symlink to /etc/passwd
+    $sym1_p := ""
+    vmm.vmm_push_u32_le($&sym1_p, 1)
+    s_bad1 := "link_abs"
+    s_tgt1 := "/etc/passwd"
+    p9_enc_str($&sym1_p, &s_bad1)
+    p9_enc_str($&sym1_p, &s_tgt1)
+    r_sym1 := vmm.p9_test_dispatch($&p9st, &p9_build_msg(16, 2, &sym1_p))
+    // Try symlink escaping with ../../../outside
+    $sym2_p := ""
+    vmm.vmm_push_u32_le($&sym2_p, 1)
+    s_bad2 := "link_rel"
+    s_tgt2 := "../../../outside"
+    p9_enc_str($&sym2_p, &s_bad2)
+    p9_enc_str($&sym2_p, &s_tgt2)
+    r_sym2 := vmm.p9_test_dispatch($&p9st, &p9_build_msg(16, 3, &sym2_p))
+    // Try walk into .ssh
+    $wk_p := ""
+    vmm.vmm_push_u32_le($&wk_p, 1)
+    vmm.vmm_push_u32_le($&wk_p, 2)
+    vmm.vmm_push_u16_le($&wk_p, 1)
+    s_ssh := ".ssh"
+    p9_enc_str($&wk_p, &s_ssh)
+    r_wk := vmm.p9_test_dispatch($&p9st, &p9_build_msg(110, 4, &wk_p))
+    ok_9p := r_sym1.len >= 5 && (r_sym1[4] & 255) == 7 &&
+             r_sym2.len >= 5 && (r_sym2[4] & 255) == 7 &&
+             r_wk.len >= 5 && (r_wk[4] & 255) == 7
+    if !st_ok(ok_9p, "VirtIO-9P blocks absolute/escape symlinks and .ssh traversal") { << false }
+
+    // 7. Daemon /xubox/v1/tunnel SSRF lock (HTTP 403 for unregistered endpoint)
+    ready_ch := chan string{cap: 1}
+    stop_ch := chan int{cap: 1}
+    d_sub := "sec_daemon"
+    xu daemon_bg_helper(core.path_join2(tmp_root, &d_sub), "127.0.0.1:0", ready_ch, stop_ch)
+    bound := <- ready_ch
+    $hc := http.new_client()
+    ssrf_r := hc.get("http://" + bound + "/xubox/v1/tunnel?target=169.254.169.254:80") >>> (e) {
+        eprintln(e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&bound)
+        << false
+    }
+    stop_ch <- 1
+    core.wake_tcp_listener(&bound)
+    if !st_ok(ssrf_r.status_code() == 403, "Daemon /xubox/v1/tunnel SSRF lock rejects unregistered targets (HTTP 403)") { << false }
+
+    // 8. Setuid/Setgid bit stripping (04755 -> 0755) & device-node rejection in OCI tar (CVE-2023-0386)
+    if const @target_os != "windows" {
+        suid_sub := "tar_suid_test"
+        suid_dest := core.path_join2(tmp_root, &suid_sub)
+        _ := core.try_mkdir_all(&suid_dest)
+        $tw2 := tar.new_writer()
+        $hs := tar.new_header()
+        hs.name = "suid_bin"
+        hs.typeflag = tar.TYPE_REG
+        hs.mode = 2541 // 04755 octal (S_ISUID | 0755)
+        sbody := "#!/bin/sh\necho hi\n"
+        hs.size = sbody.len
+        _ := tw2.write_header(&hs, &sbody) >>> (e) { eprintln(e.msg())
+            << false }
+        $hd := tar.new_header()
+        hd.name = "evil_dev"
+        hd.typeflag = tar.TYPE_CHAR
+        hd.mode = 438 // 0666
+        empty2 := ""
+        _ := tw2.write_header(&hd, &empty2) >>> (e) { eprintln(e.msg())
+            << false }
+        _ := tw2.close() >>> (e) { eprintln(e.msg())
+            << false }
+        tb2 := tw2.bytes()
+        gz2 := gzip.compress(&tb2) >>> (e) { eprintln(e.msg())
+            << false }
+        $whs2 := []string{}
+        _ := oci.unpack_oci_layer_tar(&gz2, &suid_dest, true, $&whs2) >>> (e) { eprintln(e.msg())
+            << false }
+        sb_rel := "suid_bin"
+        ed_rel := "evil_dev"
+        sb_p := core.path_join2(&suid_dest, &sb_rel)
+        ed_p := core.path_join2(&suid_dest, &ed_rel)
+        st_sb := core.try_lstat(&sb_p)
+        st_ed := core.try_lstat(&ed_p)
+        ok_suid := st_sb.size > 0 && (st_sb.mode & 0xe00) == 0 && st_ed.mode == 0
+        if !st_ok(ok_suid, "OCI tar strips setuid/setgid bits (04755 -> 0755) & blocks TYPE_CHAR devices") { << false }
+    }
+
+    // 9. OCI Digest Path Traversal Lockdown (CVE-2024-3727) & WORKDIR /proc neutralization (CVE-2024-21626)
+    bad_dig1 := "../../../../etc/passwd"
+    bad_dig2 := "sha256:../../etc/passwd"
+    wd_proc := "/proc/self/fd/7"
+    wd_sys := "/sys/kernel/debug"
+    wd_ok := "/app/work"
+    ok_dw := !core.is_valid_hex_digest(&bad_dig1) &&
+             core.strip_sha256_prefix(&bad_dig2) == "invalid_non_hex_digest" &&
+             try_blob_get_fails(tmp_root, &bad_dig2) &&
+             core.sanitize_container_workdir(&wd_proc) == "/" &&
+             core.sanitize_container_workdir(&wd_sys) == "/" &&
+             core.sanitize_container_workdir(&wd_ok) == "/app/work"
+    if !st_ok(ok_dw, "OCI digest hex lockdown (CVE-2024-3727) & WORKDIR /proc reset (CVE-2024-21626)") { << false }
+
+    // 10. Build context escape rejection (CVE-2024-23651 / CVE-2024-23652)
+    bld_sub := "bld_escape_ctx"
+    bld_dir := core.path_join2(tmp_root, &bld_sub)
+    _ := core.try_mkdir_all(&bld_dir)
+    bf_esc := bld_dir + "/Boxfile.xun"
+    bf_esc_txt := "base: scratch\ncopy:\n  - src: ../../../etc/passwd\n    dst: /leak\n"
+    _ := core.try_write_str(&bf_esc, &bf_esc_txt)
+    tag_esc := "xubox-esc:test"
+    $bld_ok := try_build_fails(tmp_root, &bld_dir, &bf_esc, &tag_esc)
+    if const @target_os != "windows" {
+        sym_esc := bld_dir + "/evil_link"
+        _ := core.try_symlink("/etc/passwd", sym_esc)
+        bf_sym := bld_dir + "/Boxfile_sym.xun"
+        bf_sym_txt := "base: scratch\ncopy:\n  - src: evil_link\n    dst: /leak\n"
+        _ := core.try_write_str(&bf_sym, &bf_sym_txt)
+        if !try_build_fails(tmp_root, &bld_dir, &bf_sym, &tag_esc) {
+            bld_ok = false
+        }
+    }
+    if !st_ok(bld_ok, "BuildKit-class COPY ../ and escaping symlink blocked in xubox build") { << false }
+
+    // 11. SLIRP NAT host loopback & Cloud IMDS blocking (CVE-2025-9074 / CVE-2020-7039)
+    ok_nat := vmm.nat_is_blocked_outbound(0x7f000001, 8080, 23750) &&
+              vmm.nat_is_blocked_outbound(0xa9fea9fe, 80, 23750) &&
+              vmm.nat_is_blocked_outbound(vmm.VMM_NET_GW_IP, 23750, 23750) &&
+              vmm.nat_is_blocked_outbound(vmm.VMM_NET_GW_IP, 22, 23750) &&
+              vmm.nat_is_blocked_outbound(vmm.VMM_NET_GW_IP, 5432, 23750) &&
+              !vmm.nat_is_blocked_outbound(vmm.VMM_NET_GW_IP, 45123, 23750)
+    if !st_ok(ok_nat, "SLIRP NAT blocks 127.0.0.0/8, 169.254.169.254 IMDS & 10.0.2.2 privileged/API/DB ports") { << false }
+
+    // 12. Per-VM 256-bit token authentication (CVE-2025-9074)
+    tok_dsub := "tok_daemon"
+    tok_droot := core.path_join2(tmp_root, &tok_dsub)
+    _ := core.try_mkdir_all(&tok_droot)
+    vm_tok := core.random_hex_id(32)
+    mt_sub := "machine_vm.token"
+    mt_p := core.path_join2(&tok_droot, &mt_sub)
+    _ := core.try_write_str(&mt_p, &vm_tok)
+    t_ready := chan string{cap: 1}
+    t_stop := chan int{cap: 1}
+    xu daemon_bg_helper(tok_droot + "", "127.0.0.1:0", t_ready, t_stop)
+    t_bound := <- t_ready
+    $thc := http.new_client()
+    unauth_r := thc.get("http://" + t_bound + "/containers/json") >>> (e) {
+        eprintln(e.msg())
+        t_stop <- 1
+        core.wake_tcp_listener(&t_bound)
+        << false
+    }
+    empty_b := ""
+    auth_r := thc.do_extra("GET", "http://" + t_bound + "/containers/json", "X-XuBox-Token: " + vm_tok + "\r\n", &empty_b) >>> (e) {
+        eprintln(e.msg())
+        t_stop <- 1
+        core.wake_tcp_listener(&t_bound)
+        << false
+    }
+    t_stop <- 1
+    core.wake_tcp_listener(&t_bound)
+    if !st_ok(unauth_r.status_code() == 401 && auth_r.status_code() == 200, "Per-VM token enforces HTTP 401 without token & 200 with X-XuBox-Token") { << false }
+
+    // 13. Multi-hop VirtIO-9P symlink chain escape rejection
+    if const @target_os != "windows" {
+        h2_p := p9_dir + "/hop2"
+        h1_p := p9_dir + "/hop1"
+        _ := core.try_symlink("../../../etc/passwd", h2_p)
+        _ := core.try_symlink("hop2", h1_p)
+        $wk2_p := ""
+        vmm.vmm_push_u32_le($&wk2_p, 1)
+        vmm.vmm_push_u32_le($&wk2_p, 3)
+        vmm.vmm_push_u16_le($&wk2_p, 1)
+        s_h1 := "hop1"
+        p9_enc_str($&wk2_p, &s_h1)
+        r_wk2 := vmm.p9_test_dispatch($&p9st, &p9_build_msg(110, 5, &wk2_p))
+        // If TWALK returned a fid for the symlink itself, TLOPEN MUST reject the multi-hop escape with RLERROR (7)
+        $open_blocked := r_wk2.len >= 5 && (r_wk2[4] & 255) == 7
+        if !open_blocked {
+            $op_p := ""
+            vmm.vmm_push_u32_le($&op_p, 3) // fid = 3 (hop1)
+            vmm.vmm_push_u32_le($&op_p, 0) // O_RDONLY
+            r_op2 := vmm.p9_test_dispatch($&p9st, &p9_build_msg(12, 6, &op_p))
+            open_blocked = r_op2.len >= 5 && (r_op2[4] & 255) == 7
+        }
+        if !st_ok(open_blocked, "VirtIO-9P blocks multi-hop symlink chain escape (hop1 -> hop2 -> ../../../etc/passwd)") { << false }
+    }
+
+    // 14. Cluster manifest identifier & volume security validation
+    bad_ns_mf := "namespace: \"../../evil\"\ndeployments:\n  web:\n    image: alpine:latest\n"
+    bad_vol_mf := "namespace: default\ndeployments:\n  web:\n    image: alpine:latest\n    volumes:\n      - /etc:/mnt\n"
+    ok_cmf := try_cluster_apply_fails(tmp_root, &bad_ns_mf, tmp_root) &&
+              try_cluster_apply_fails(tmp_root, &bad_vol_mf, tmp_root)
+    << st_ok(ok_cmf, "Cluster manifest rejects traversal namespace & sensitive host bind mounts")
 }
 
 pub fn run_selftest(with_vm bool, dump_ui_dir string) int {
@@ -1022,6 +1397,7 @@ pub fn run_selftest(with_vm bool, dump_ui_dir string) int {
     if !test_cpio_and_daemon(&tmp_root) { ok = false }
     if !test_vmm_fdt_and_virtio() { ok = false }
     if !test_cluster_orchestrator(&tmp_root) { ok = false }
+    if !test_security_hardening(&tmp_root) { ok = false }
     if !test_hostless_desktop_ui(&tmp_root, &dump_ui_dir) { ok = false }
 
     _ := core.try_remove_all(&tmp_root)

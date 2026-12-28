@@ -99,11 +99,15 @@ const P9_QTSYMLINK = 0x02
 
 const P9_QTFILE = 0x00
 
+const P9_EPERM = 1
+
 const P9_ENOENT = 2
 
 const P9_EIO = 5
 
 const P9_EBADF = 9
+
+const P9_EACCES = 13
 
 const P9_EEXIST = 17
 
@@ -186,20 +190,134 @@ fn p9_fid_path(st &P9State, fid int) string {
     << st.fids[idx].path + ""
 }
 
+fn p9_is_within_root(root &string, cand &string) bool {
+    rn := strings.trim_right(&strings.replace_all(root, "\\", "/"), "/")
+    cn := strings.replace_all(cand, "\\", "/")
+    if rn.len == 0 {
+        << strings.has_prefix(&cn, "/")
+    }
+    if cn == rn { << true }
+    << strings.has_prefix(&cn, rn + "/")
+}
+
+fn p9_has_protected_segment(root &string, path &string) bool {
+    rn := strings.trim_right(&strings.replace_all(root, "\\", "/"), "/")
+    cn := strings.replace_all(path, "\\", "/")
+    if cn == rn { << false }
+    if !strings.has_prefix(&cn, rn + "/") { << true }
+    rel := cn[(rn.len + 1):cn.len]
+    segs := strings.split(&rel, "/")
+    for i in 0:segs.len {
+        if core.is_protected_path_segment(&segs[i]) { << true }
+    }
+    << false
+}
+
+fn p9_verify_host_confined(root &string, target_path &string, follow_final bool) bool {
+    if !p9_is_within_root(root, target_path) { << false }
+    if p9_has_protected_segment(root, target_path) { << false }
+    if const @target_os == "windows" { << true }
+    rn := strings.trim_right(&strings.replace_all(root, "\\", "/"), "/")
+    cn := strings.replace_all(target_path, "\\", "/")
+    if cn == rn { << true }
+    rel := cn[(rn.len + 1):cn.len]
+    raw_q := strings.split(&rel, "/")
+    $queue := []string{}
+    for i in 0:raw_q.len {
+        if raw_q[i].len > 0 && raw_q[i] != "." { queue.push(raw_q[i] + "") }
+    }
+    $stack := []string{}
+    $qi := 0
+    $hops := 0
+    while qi < queue.len {
+        seg := queue[qi] + ""
+        qi += 1
+        if seg.len == 0 || seg == "." { -> }
+        if seg == ".." {
+            if stack.len == 0 { << false }
+            $next_st := []string{}
+            for k in 0:(stack.len - 1) { next_st.push(stack[k] + "") }
+            stack = next_st
+            ->
+        }
+        if core.is_protected_path_segment(&seg) { << false }
+        $cur := rn + ""
+        for k in 0:stack.len { cur = core.path_join2(&cur, &stack[k]) }
+        cur = core.path_join2(&cur, &seg)
+        is_last := qi >= queue.len
+        si := p9_try_stat(&cur)
+        if (si.mode & 61440) == P9_S_IFLNK && (!is_last || follow_final) {
+            hops += 1
+            if hops > 16 { << false }
+            tgt := core.try_readlink(&cur)
+            if tgt.len == 0 { << false }
+            tn := strings.replace_all(&tgt, "\\", "/")
+            if strings.has_prefix(&tn, "/") || strings.contains(&tn, ":") { << false }
+            lparts := strings.split(&tn, "/")
+            $new_q := []string{}
+            for k in 0:lparts.len {
+                if lparts[k].len > 0 && lparts[k] != "." { new_q.push(lparts[k] + "") }
+            }
+            for k in qi:queue.len { new_q.push(queue[k] + "") }
+            queue = new_q
+            qi = 0
+            ->
+        }
+        stack.push(seg)
+    }
+    $final_p := rn + ""
+    for k in 0:stack.len { final_p = core.path_join2(&final_p, &stack[k]) }
+    << p9_is_within_root(root, &final_p) && !p9_has_protected_segment(root, &final_p)
+}
+
+fn p9_validate_symlink_target(root &string, dir_p &string, symtgt &string) bool {
+    if symtgt.len == 0 { << false }
+    tn := strings.replace_all(symtgt, "\\", "/")
+    if strings.has_prefix(&tn, "/") || strings.contains(&tn, ":") { << false }
+    rn := strings.trim_right(&strings.replace_all(root, "\\", "/"), "/")
+    dn := strings.replace_all(dir_p, "\\", "/")
+    if !p9_is_within_root(root, dir_p) { << false }
+    $depth := 0
+    if dn != rn {
+        rel_d := dn[(rn.len + 1):dn.len]
+        dsegs := strings.split(&rel_d, "/")
+        for i in 0:dsegs.len {
+            if dsegs[i].len > 0 && dsegs[i] != "." { depth += 1 }
+        }
+    }
+    tsegs := strings.split(&tn, "/")
+    for i in 0:tsegs.len {
+        s := tsegs[i] + ""
+        if s.len == 0 || s == "." { -> }
+        if s == ".." {
+            if depth <= 0 { << false }
+            depth -= 1
+        } else {
+            if core.is_protected_path_segment(&s) { << false }
+            depth += 1
+        }
+    }
+    << true
+}
+
 fn p9_join_safe(root &string, base &string, name &string) string {
-    if *name == "." || name.len == 0 { << *base + "" }
+    if *name == "." || name.len == 0 {
+        if !p9_verify_host_confined(root, base, false) { << "" }
+        << *base + ""
+    }
     if *name == ".." {
         if *base == *root { << *root + "" }
         parent := filepath.dir(base)
-        if !strings.has_prefix(&parent, *root) { << *root + "" }
+        if !p9_is_within_root(root, &parent) { << *root + "" }
+        if !p9_verify_host_confined(root, &parent, false) { << "" }
         << parent
     }
-    if strings.contains(name, "/") || strings.contains(name, "\\") {
+    if strings.contains(name, "/") || strings.contains(name, "\\") || core.is_protected_path_segment(name) {
         << ""
     }
     sub := *name + ""
     joined := core.path_join2(base, &sub)
-    if !strings.has_prefix(&joined, *root) {
+    if !p9_verify_host_confined(root, &joined, false) {
         << ""
     }
     << joined
@@ -344,6 +462,9 @@ fn p9_handle_request(st $&P9State, req &string) string {
         $nwqid := 0
         for _ in 0:nwname {
             name := p9_read_str(req, $&off)
+            if core.is_protected_path_segment(&name) {
+                << p9_err(tag, P9_EACCES)
+            }
             nxt := p9_join_safe(&st.root_dir, &cur, &name)
             if nxt.len == 0 || !p9_exists(&nxt) {
                 <-
@@ -368,6 +489,7 @@ fn p9_handle_request(st $&P9State, req &string) string {
         fid := vmm_u32_le(req, off)
         path := p9_fid_path(&*st, fid)
         if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_verify_host_confined(&st.root_dir, &path, false) { << p9_err(tag, P9_EACCES) }
         if !p9_exists(&path) { << p9_err(tag, P9_ENOENT) }
         si := p9_try_stat(&path)
         qid := p9_qid_from_stat(&si, &path)
@@ -409,8 +531,9 @@ fn p9_handle_request(st $&P9State, req &string) string {
         size := vmm_u64_le(req, off)
         path := p9_fid_path(&*st, fid)
         if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_verify_host_confined(&st.root_dir, &path, true) { << p9_err(tag, P9_EACCES) }
         if (valid & 1) != 0 {
-            _ := core.try_chmod(&path, mode & 4095)
+            _ := core.try_chmod(&path, mode & 511)
         }
         if (valid & 8) != 0 {
             _ := os.truncate_file(path + "", size) >>> (e) {
@@ -427,6 +550,7 @@ fn p9_handle_request(st $&P9State, req &string) string {
         flags := vmm_u32_le(req, off)
         path := p9_fid_path(&*st, fid)
         if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_verify_host_confined(&st.root_dir, &path, true) { << p9_err(tag, P9_EACCES) }
         if !p9_exists(&path) { << p9_err(tag, P9_ENOENT) }
         if (flags & 512) != 0 { // O_TRUNC
             si0 := p9_try_stat(&path)
@@ -522,6 +646,7 @@ fn p9_handle_request(st $&P9State, req &string) string {
         $count := vmm_u32_le(req, off)
         path := p9_fid_path(&*st, fid)
         if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_verify_host_confined(&st.root_dir, &path, true) { << p9_err(tag, P9_EACCES) }
         if !p9_exists(&path) { << p9_err(tag, P9_ENOENT) }
         if count > st.msize - 24 { count = st.msize - 24 }
         $f := os.open_file(path + "", os.O_RDONLY, 0) >>> (e) {
@@ -549,6 +674,7 @@ fn p9_handle_request(st $&P9State, req &string) string {
         off += 4
         path := p9_fid_path(&*st, fid)
         if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_verify_host_confined(&st.root_dir, &path, true) { << p9_err(tag, P9_EACCES) }
         if off + count > req.len { << p9_err(tag, P9_EINVAL) }
         data := (*req)[off:(off + count)]
         $f := os.open_file(path + "", os.O_WRONLY | os.O_CREAT, 420) >>> (e) {
@@ -587,6 +713,7 @@ fn p9_handle_request(st $&P9State, req &string) string {
         path := p9_fid_path(&*st, fid)
         p9_del_fid(st, fid)
         if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_verify_host_confined(&st.root_dir, &path, false) { << p9_err(tag, P9_EACCES) }
         _ := core.try_remove_all(&path)
         empty := ""
         << p9_wrap_msg(P9_RREMOVE, tag, &empty)
@@ -632,6 +759,7 @@ fn p9_handle_request(st $&P9State, req &string) string {
         fid := vmm_u32_le(req, off)
         path := p9_fid_path(&*st, fid)
         if path.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_verify_host_confined(&st.root_dir, &path, false) { << p9_err(tag, P9_EACCES) }
         tgt := core.try_readlink(&path)
         $p := ""
         p9_push_str($&p, &tgt)
@@ -643,6 +771,10 @@ fn p9_handle_request(st $&P9State, req &string) string {
         name := p9_read_str(req, $&off)
         symtgt := p9_read_str(req, $&off)
         dir_p := p9_fid_path(&*st, dfid)
+        if dir_p.len == 0 { << p9_err(tag, P9_EBADF) }
+        if !p9_validate_symlink_target(&st.root_dir, &dir_p, &symtgt) {
+            << p9_err(tag, P9_EPERM)
+        }
         full := p9_join_safe(&st.root_dir, &dir_p, &name)
         if full.len == 0 { << p9_err(tag, P9_EINVAL) }
         _ := core.try_symlink(symtgt, full + "")
@@ -664,6 +796,10 @@ fn p9_handle_request(st $&P9State, req &string) string {
         << p9_wrap_msg(P9_RSTATFS, tag, &p)
     }
     << p9_err(tag, P9_EOPNOTSUPP)
+}
+
+pub fn p9_test_dispatch(st $&P9State, req &string) string {
+    << p9_handle_request(st, req)
 }
 
 pub fn vio_9p_process(d $&VirtioMmioDev, st $&P9State, ram_hva c_ptr, ram_base int, ram_size int) {

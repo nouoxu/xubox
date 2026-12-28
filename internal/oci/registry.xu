@@ -296,6 +296,10 @@ fn registry_pull_from_base(root &string, iref &ImageRef, base_url &string, targe
         if chosen.len == 0 {
             >> errors.new("no matching linux/" + *target_arch + " manifest in index for " + iref.normalized)
         }
+        chosen_hx := core.strip_sha256_prefix(&chosen)
+        if !core.is_valid_hex_digest(&chosen_hx) {
+            >> errors.new("invalid manifest digest in index: " + chosen)
+        }
         mf_url2 := *base_url + "/v2/" + iref.repo + "/manifests/" + chosen
         accept_single := "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
         resp2 := reg_get_authed(mf_url2, accept_single, scope + "", $&token, proxy) >>>
@@ -314,6 +318,10 @@ fn registry_pull_from_base(root &string, iref &ImageRef, base_url &string, targe
     cfg_n := doc.get(rt, "config")
     if cfg_n < 0 || !doc.is_dict(cfg_n) { >> errors.new("manifest missing config object") }
     cfg_digest := doc.as_string(doc.get(cfg_n, "digest"))
+    cfg_hx := core.strip_sha256_prefix(&cfg_digest)
+    if !core.is_valid_hex_digest(&cfg_hx) {
+        >> errors.new("invalid config digest in manifest: " + cfg_digest)
+    }
     layers_n := doc.get(rt, "layers")
     if layers_n < 0 || !doc.is_list(layers_n) { >> errors.new("manifest missing layers list") }
 
@@ -322,7 +330,12 @@ fn registry_pull_from_base(root &string, iref &ImageRef, base_url &string, targe
         it := doc.at(layers_n, i)
         dn := doc.get(it, "digest")
         if dn >= 0 && doc.is_string(dn) {
-            layer_digests.push(doc.as_string(dn))
+            ldg := doc.as_string(dn)
+            lhx := core.strip_sha256_prefix(&ldg)
+            if !core.is_valid_hex_digest(&lhx) {
+                >> errors.new("invalid layer digest in manifest: " + ldg)
+            }
+            layer_digests.push(ldg)
         }
     }
 

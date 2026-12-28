@@ -531,6 +531,15 @@ pub fn reconcile_once(root &string, proxy &string) ClusterState {
 
 pub fn apply_manifest_raw(root &string, raw_xun &string, base_dir &string, proxy &string) ClusterState {
     mf := parse_cluster_manifest(raw_xun, base_dir) >>>
+    ecfg := core.load_engine_config(*root + "")
+    for i in 0:mf.deployments.len {
+        dp := &mf.deployments[i]
+        $chk := core.empty_container_spec()
+        chk.name = dp.name + ""
+        chk.network = dp.network + ""
+        chk.volumes = core.clone_volumes(&dp.volumes)
+        _ := core.validate_container_security_policy(&ecfg, &chk) >>>
+    }
     $st := load_cluster_state(root)
     $has_ns := false
     for i in 0:st.namespaces.len { if st.namespaces[i] == mf.namespace { has_ns = true <- } }

@@ -12,6 +12,8 @@ limits:
   cpus: !f 1.0
   pids: !i 128
 log_max_size: !sz 10MiB
+read_only: !b false
+cap_drop: []
 labels:
   app: web
   managed_by: xubox

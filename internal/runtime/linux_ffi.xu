@@ -40,9 +40,21 @@ const CLONE_NEWPID = 0x20000000
 
 const CLONE_NEWNET = 0x40000000
 
+const PR_SET_DUMPABLE = 4
+
+const PR_SET_SECCOMP = 22
+
+const PR_CAPBSET_DROP = 24
+
 const PR_SET_CHILD_SUBREAPER = 36
 
 const PR_SET_NO_NEW_PRIVS = 38
+
+const PR_CAP_AMBIENT = 47
+
+const PR_CAP_AMBIENT_CLEAR_ALL = 4
+
+const SECCOMP_MODE_FILTER = 2
 
 // Dynamic C-ABI signatures resolved BEFORE pivot_root so container execution
 // works even inside `FROM scratch` images with no libc.
@@ -98,6 +110,16 @@ extern "C" fn lx_lchown(fp c_ptr, path c_ptr, uid u32, gid u32) c_int = dynamic
 
 extern "C" fn lx_symlink(fp c_ptr, target c_ptr, linkpath c_ptr) c_int = dynamic
 
+extern "C" fn lx_capset(fp c_ptr, hdrp c_ptr, datap c_ptr) c_int = dynamic
+
+extern "C" fn lx_setgroups(fp c_ptr, size u64, list c_ptr) c_int = dynamic
+
+extern "C" fn lx_setresuid(fp c_ptr, ruid u32, euid u32, suid u32) c_int = dynamic
+
+extern "C" fn lx_setresgid(fp c_ptr, rgid u32, egid u32, sgid u32) c_int = dynamic
+
+extern "C" fn lx_umask(fp c_ptr, mask u32) u32 = dynamic
+
 struct LinuxSyms {
     mount_fn c_ptr
     umount2_fn c_ptr
@@ -125,6 +147,11 @@ struct LinuxSyms {
     unlink_fn c_ptr
     lchown_fn c_ptr
     symlink_fn c_ptr
+    capset_fn c_ptr
+    setgroups_fn c_ptr
+    setresuid_fn c_ptr
+    setresgid_fn c_ptr
+    umask_fn c_ptr
 }
 
 fn sym_resolve(name string) c_ptr {
@@ -158,7 +185,12 @@ fn load_linux_syms() LinuxSyms {
         mkdir_fn: sym_resolve("mkdir"),
         unlink_fn: sym_resolve("unlink"),
         lchown_fn: sym_resolve("lchown"),
-        symlink_fn: sym_resolve("symlink")
+        symlink_fn: sym_resolve("symlink"),
+        capset_fn: sym_resolve("capset"),
+        setgroups_fn: sym_resolve("setgroups"),
+        setresuid_fn: sym_resolve("setresuid"),
+        setresgid_fn: sym_resolve("setresgid"),
+        umask_fn: sym_resolve("umask")
     }
 }
 

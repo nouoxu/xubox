@@ -77,7 +77,13 @@ pub fn default_engine_config(root string) EngineConfig {
         default_pids_limit: 0,
         default_restart: "no",
         log_max_bytes: 10485760,
-        language: "auto"
+        language: "auto",
+        allow_privileged: false,
+        allow_host_network: false,
+        allow_host_root_mounts: false,
+        default_no_new_privs: true,
+        default_seccomp: "default",
+        api_token: os.getenv("XUBOX_API_TOKEN")
     }
 }
 
@@ -358,6 +364,20 @@ pub fn parse_engine_config_doc(raw &string, base &EngineConfig) EngineConfig {
         if ls.len == 0 || ls == "0" { cfg.log_max_bytes = 0 }
         else { cfg.log_max_bytes = try_parse_bytes(&ls, 10485760) }
     }
+    sec_n := doc.get(rt, "security")
+    if sec_n >= 0 && doc.is_dict(sec_n) {
+        cfg.allow_privileged = xun_get_bool(&doc, sec_n, "allow_privileged", false)
+        cfg.allow_host_network = xun_get_bool(&doc, sec_n, "allow_host_network", false)
+        cfg.allow_host_root_mounts = xun_get_bool(&doc, sec_n, "allow_host_root_mounts", false)
+        cfg.default_no_new_privs = xun_get_bool(&doc, sec_n, "no_new_privileges", true)
+        sp_s := strings.to_lower(&strings.trim_space(&xun_get_str(&doc, sec_n, "seccomp_profile", "default")))
+        if sp_s == "unconfined" { cfg.default_seccomp = "unconfined" }
+        else { cfg.default_seccomp = "default" }
+        tok_s := strings.trim_space(&xun_get_str(&doc, sec_n, "api_token", ""))
+        if tok_s.len > 0 { cfg.api_token = tok_s }
+    }
+    env_tok := strings.trim_space(&os.getenv("XUBOX_API_TOKEN"))
+    if env_tok.len > 0 { cfg.api_token = env_tok }
     << cfg
 }
 
@@ -440,6 +460,15 @@ pub fn save_engine_config(root &string, cfg &EngineConfig) int {
     if def_rs.len == 0 { def_rs = "no" }
     _ := d.add_str(cn, "default_restart", def_rs)
     _ := d.add_str(cn, "log_max_size", format_bytes_config(cfg.log_max_bytes))
+    sc := d.add_dict(rt, "security")
+    _ := d.add_bool(sc, "allow_privileged", cfg.allow_privileged)
+    _ := d.add_bool(sc, "allow_host_network", cfg.allow_host_network)
+    _ := d.add_bool(sc, "allow_host_root_mounts", cfg.allow_host_root_mounts)
+    _ := d.add_bool(sc, "no_new_privileges", cfg.default_no_new_privs)
+    $sec_prof := cfg.default_seccomp + ""
+    if sec_prof.len == 0 { sec_prof = "default" }
+    _ := d.add_str(sc, "seccomp_profile", sec_prof)
+    _ := d.add_str(sc, "api_token", cfg.api_token + "")
     p := config_path_for(root)
     txt := d.to_xun()
     << write_text_atomic(p, &txt) >>>

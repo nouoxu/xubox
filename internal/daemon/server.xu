@@ -110,6 +110,62 @@ fn check_cluster_token(root &string, req &http.Request) bool {
     << tok == st.join_token
 }
 
+fn is_authorized_api_request(root &string, req &http.Request) bool {
+    cfg := core.load_engine_config(*root + "")
+    vt_sub := "machine_vm.token"
+    vt_p := core.path_join2(root, &vt_sub)
+    vm_tok := strings.trim_space(&core.try_read_str(&vt_p))
+    if cfg.api_token.len == 0 && vm_tok.len == 0 { << true }
+    $got := strings.trim_space(&req.header("X-XuBox-Token"))
+    if got.len == 0 {
+        auth := strings.trim_space(&req.header("Authorization"))
+        if strings.has_prefix(&auth, "Bearer ") {
+            got = strings.trim_space(&auth[7:auth.len])
+        }
+    }
+    if got.len == 0 { << false }
+    if cfg.api_token.len > 0 && core.constant_time_token_eq(&got, &cfg.api_token) { << true }
+    if vm_tok.len > 0 && core.constant_time_token_eq(&got, &vm_tok) { << true }
+    << false
+}
+
+fn is_allowed_tunnel_target(root &string, target &string) bool {
+    cl := strings.last_index_byte(target, 58)
+    if cl <= 0 || cl + 1 >= target.len { << false }
+    host := strings.to_lower(&strings.trim_space(&(*target)[0:cl]))
+    port_s := (*target)[(cl + 1):target.len]
+    port := core.try_atoi(&port_s, 0)
+    if port <= 0 || port > 65535 { << false }
+    is_local := host == "127.0.0.1" || host == "localhost"
+    is_pod_net := strings.has_prefix(&host, "172.20.")
+    if !is_local && !is_pod_net { << false }
+
+    cids := core.list_container_ids(root)
+    for i in 0:cids.len {
+        id := cids[i] + ""
+        sp := core.try_load_container_spec(root, &id)
+        if sp.id.len == 0 { -> }
+        st := core.load_container_state(root, &id)
+        $cip := st.ip_addr + ""
+        if cip.len == 0 { cip = sp.ip_addr + "" }
+        for j in 0:sp.ports.len {
+            pm := &sp.ports[j]
+            if is_local && (pm.host_port == port || pm.container_port == port) { << true }
+            if is_pod_net && cip == host && (pm.container_port == port || pm.host_port == port) { << true }
+        }
+        if is_pod_net && cip == host {
+            // Allow probing/tunneling registered container IP on active port
+            << true
+        }
+    }
+    cst := cluster.load_cluster_state(root)
+    for i in 0:cst.services.len {
+        sv := &cst.services[i]
+        if is_local && (sv.port == port || sv.target_port == port) { << true }
+    }
+    << false
+}
+
 fn run_lb_actor_bg(root string, lb_notify_ch chan int, stop_ch chan int) {
     cluster.run_service_lb_actor(root, lb_notify_ch, stop_ch)
 }
@@ -162,13 +218,31 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
     }
     path := strip_docker_api_version(&raw_path)
 
-    // 1. HTTP 101 raw TCP tunnel for host <-> micro-VM port forwarding
+    // 1. Health check (always unauthenticated) & API token enforcement
+    if path == "/_ping" || path == "/xubox/v1/ping" {
+        ok_txt := "OK"
+        _ := core.try_http_write(fd, 200, "text/plain; charset=utf-8", &ok_txt)
+        core.try_net_close(fd)
+        <<
+    }
+    if !is_authorized_api_request(&root, &req) {
+        daemon_write_err(fd, 401, "unauthorized: valid X-XuBox-Token or Bearer token required")
+        core.try_net_close(fd)
+        <<
+    }
+
+    // 2. HTTP 101 raw TCP tunnel for host <-> micro-VM port forwarding (SSRF-locked)
     if path == "/xubox/v1/tunnel" {
         target := req.query_value("target")
         if target.len == 0 {
             daemon_write_err(fd, 400, "missing target query parameter")
             core.try_net_close(fd)
         <<
+        }
+        if !is_allowed_tunnel_target(&root, &target) {
+            daemon_write_err(fd, 403, "tunnel target denied by security policy: " + target)
+            core.try_net_close(fd)
+            <<
         }
         $up_fd := core.try_net_dial_ns(&target, 500 * 1000000)
         if up_fd < 0 {
@@ -186,14 +260,6 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
         upgrade_hdr := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: tcp-tunnel\r\nConnection: Upgrade\r\n\r\n"
         _ := core.try_net_write(fd, &upgrade_hdr)
         core.tcp_bidirectional_relay(fd, up_fd)
-        <<
-    }
-
-    // 2. Docker Engine compatible health / info / version
-    if path == "/_ping" || path == "/xubox/v1/ping" {
-        ok_txt := "OK"
-        _ := core.try_http_write(fd, 200, "text/plain; charset=utf-8", &ok_txt)
-        core.try_net_close(fd)
         <<
     }
     if path == "/xubox/v1/config_sync" && method == "POST" {
@@ -266,6 +332,12 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
         }
         if sp.id.len == 0 {
             daemon_write_err(fd, 400, "missing container id")
+            core.try_net_close(fd)
+            <<
+        }
+        ecfg_imp := core.load_engine_config(root + "")
+        _ := core.validate_container_security_policy(&ecfg_imp, &sp) >>> (e) {
+            daemon_write_err(fd, 403, e.msg())
             core.try_net_close(fd)
             <<
         }
@@ -522,6 +594,11 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
         rt := d.root()
         $spec := core.empty_container_spec()
         spec.name = core.json_get_str(&d, rt, "name", "")
+        _ := core.validate_safe_identifier("pod name", &spec.name) >>> (e) {
+            daemon_write_err(fd, 400, e.msg())
+            core.try_net_close(fd)
+            <<
+        }
         spec.image = core.json_get_str(&d, rt, "image", "")
         spec.hostname = core.json_get_str(&d, rt, "hostname", spec.name + "")
         spec.workdir = core.json_get_str(&d, rt, "workdir", "")
@@ -773,6 +850,13 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
             }
         }
         spec.auto_remove = core.json_get_bool(&d, rt, "auto_remove", false)
+        ecfg_r := core.load_engine_config(root + "")
+        spec.privileged = core.json_get_bool(&d, rt, "privileged", false)
+        spec.read_only_rootfs = core.json_get_bool(&d, rt, "read_only_rootfs", false)
+        spec.no_new_privs = core.json_get_bool(&d, rt, "no_new_privs", ecfg_r.default_no_new_privs)
+        spec.seccomp_profile = core.json_get_str(&d, rt, "seccomp_profile", ecfg_r.default_seccomp + "")
+        spec.cap_drop = core.json_get_str_list(&d, rt, "cap_drop")
+        spec.cap_add = core.json_get_str_list(&d, rt, "cap_add")
         publish_all := core.json_get_bool(&d, rt, "publish_all", false)
         detached := core.json_get_bool(&d, rt, "detached", false)
         spec.limits.memory_bytes = core.json_get_int(&d, rt, "memory_bytes", 0)
@@ -808,7 +892,10 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
             }
         }
         $created := xrt.create_container_record(&root, &spec) >>> (e) {
-            daemon_write_err(fd, 500, e.msg())
+            emsg := e.msg()
+            $code := 500
+            if strings.has_prefix(&emsg, "security policy denied:") { code = 403 }
+            daemon_write_err(fd, code, emsg)
             core.try_net_close(fd)
         <<
         }
@@ -982,7 +1069,10 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int) 
         spec.cmd = core.json_get_str_list(&d, d.root(), "Cmd")
         spec.env = core.json_get_str_list(&d, d.root(), "Env")
         $created := xrt.create_container_record(&root, &spec) >>> (e) {
-            daemon_write_err(fd, 500, e.msg())
+            emsg := e.msg()
+            $code := 500
+            if strings.has_prefix(&emsg, "security policy denied:") { code = 403 }
+            daemon_write_err(fd, code, emsg)
             core.try_net_close(fd)
         <<
         }
@@ -1183,6 +1273,7 @@ pub fn serve_daemon(root string, listen_addr string, unix_path string, proxy str
         if const @target_os != "windows" {
             _ := core.try_remove(&unix_path)
             $ul := net.listen_unix("unix", net.UnixAddr{network: "unix", name: unix_path}) >>>
+            _ := core.try_chmod(&unix_path, 384) // 0600 owner-only socket
             bound = unix_path
             lfd = ul.detach_fd()
         }

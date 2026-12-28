@@ -172,6 +172,21 @@ Manage `config.xun` directly via CLI (automatically synced to the running micro-
 ./xubox build -f examples/Boxfile.xun -t myweb:dev .
 ```
 
+## Security & Anti-Privilege-Escalation
+
+XuBox enforces 5 pure-Xu defense rings by default (inspect anytime with `./xubox security`):
+
+1. **Linux Kernel Hardening (`internal/runtime/security.xu`, `internal/runtime/container.xu`)**: Drops ambient & Bounding Set escalation capabilities down to the 14-cap OCI default mask (`0xa80425fb`, `0x0` for non-root UIDs), enforces `PR_SET_NO_NEW_PRIVS`, installs a pure-Xu Seccomp-BPF filter verifying `AUDIT_ARCH_*` and denying 46 (x64) / 43 (arm64) escalation syscalls (`mount`, `pivot_root`, `init_module`, `kexec_load`, `bpf`, `ptrace`, `io_uring_*`, `personality`, `kcmp`, `fanotify_init`, etc.), runs `setsid()` (`TIOCSTI`) and unconditional `PR_SET_DUMPABLE=0` (`CVE-2019-5736`), closes leaked FDs before `chroot`/`chdir` and neutralizes `/proc*`/`/sys*` `WORKDIR` (`CVE-2024-21626`), verifies non-symlink mountpoints and `S_IFCHR` `/dev/null` (`CVE-2025-31133`, `CVE-2025-52565`), masks `/proc` & `/sys` paths, sets `nosuid,nodev` on overlay/bind mounts, applies a default `pids.max` ceiling (`4096`), and enforces the same hardening inside `xubox exec`.
+2. **Symlink-Confined Extraction, Digests & Builds (`internal/core/security_policy.xu`, `internal/oci/`, `internal/runtime/builder.xu`)**: `secure_join_rootfs` clamps `..` and evaluates absolute symlinks relative to the container rootfs (40-hop ELOOP protection); OCI tar strips setuid/setgid (`mode & 0x1ff`, `CVE-2023-0386`), blocks `TYPE_CHAR`/`TYPE_BLOCK`/`TYPE_FIFO` device nodes, and caps uncompressed layers at `512 MiB` / `100000` entries; strict ASCII hex digest checks block `CVE-2024-3727` traversal; `xubox build` blocks `COPY`/`ADD` source & symlink escapes (`CVE-2024-23651/23652`) and runs `RUN` steps on `bridge` network.
+3. **Default-Deny Engine & Cluster Policy (`config.xun` `security:`, `internal/cluster/`)**: Blocks `--privileged`, `--network host`, `seccomp=unconfined`, disabling `no-new-privileges`, high-risk `--cap-add` (`SYS_ADMIN`, `SYS_MODULE`, `BPF`, etc.), traversal identifiers in cluster manifests/`agent/run`, and sensitive host bind mounts (`/`, `/etc`, `/proc`, `/sys`, `/dev`, `docker.sock`, `.ssh`, `.gnupg`, `.aws`, `.kube`, `.xubox`, `Keychains`).
+4. **VirtIO-9P & SLIRP NAT Confinement (`internal/vmm/virtio_9p.xu`, `internal/vmm/net_nat.xu`)**: Enforces separator-boundary root checks, 16-hop symlink chain validation (`P9_EPERM`), credential dir ACLs (`P9_EACCES`), and blocks guest/container outbound traffic to `127.0.0.0/8`, `169.254.0.0/16` Cloud IMDS, and `10.0.2.2` privileged/API/DB ports.
+5. **Daemon API Token Auth & Tunnel Hardening (`internal/daemon/`)**: Auto-generates a 256-bit per-VM `machine/vm.token` (`0600`) with constant-time `X-XuBox-Token` verification (in-VM daemon bound to `10.0.2.15:23750`, defeating `CVE-2025-9074`), locks `/xubox/v1/tunnel` to registered container IPs and published/service ports (HTTP `403` SSRF protection), sets Unix sockets to `0600`, supports `security.api_token` / `XUBOX_API_TOKEN`, and refuses unauthenticated non-loopback `xubox serve --listen` unless `--allow-remote` is passed.
+
+```sh
+./xubox security
+./xubox run --rm --read-only --cap-drop ALL -u 65534:65534 alpine:latest id
+```
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).

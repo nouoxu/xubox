@@ -670,6 +670,11 @@ fn bg_run_config_file_worker(cfg core.EngineConfig, file_path string, out_ch cha
         select { async_ch <- "MSG" { } else { } }
         <<
     }
+    _ := core.validate_container_security_policy(&cfg, &sp) >>> (e) {
+        out_ch <- (tr.msg_run_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
     if const @target_os == "linux" {
         existing_im := oci.try_find_local_image(&cfg.root_dir, &sp.image)
         if existing_im.digest.len == 0 {
@@ -730,6 +735,12 @@ fn bg_run_config_file_worker(cfg core.EngineConfig, file_path string, out_ch cha
             ",\"pids_limit\":" + strconv.itoa(sp.limits.pids_limit) +
             ",\"detached\":true" +
             ",\"auto_remove\":" + core.bool_to_str(sp.auto_remove) +
+            ",\"privileged\":" + core.bool_to_str(sp.privileged) +
+            ",\"read_only_rootfs\":" + core.bool_to_str(sp.read_only_rootfs) +
+            ",\"no_new_privs\":" + core.bool_to_str(sp.no_new_privs) +
+            ",\"seccomp_profile\":" + json.quote(&sp.seccomp_profile) +
+            ",\"cap_drop\":" + core.json_str_arr(&sp.cap_drop) +
+            ",\"cap_add\":" + core.json_str_arr(&sp.cap_add) +
             ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) +
             ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
     resp := daemon.vm_http_post_json(&cfg, "/xubox/v1/run", &body) >>> (e) {

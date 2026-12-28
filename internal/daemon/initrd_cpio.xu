@@ -50,7 +50,7 @@ fn append_cpio_entry(out $&strings.Builder, ino int, mode int, name string, body
     }
 }
 
-pub fn build_xubox_cpio_gz(init_script &string, linux_bin_bytes &string) string {
+pub fn build_xubox_cpio_gz_auth(init_script &string, linux_bin_bytes &string, host_root &string, vm_token &string) string {
     $b := strings.builder()
     empty := ""
     append_cpio_entry($&b, 1, 16877, "sbin", &empty)
@@ -62,10 +62,9 @@ pub fn build_xubox_cpio_gz(init_script &string, linux_bin_bytes &string) string 
         ca_p2 := "/etc/ssl/certs/ca-certificates.crt"
         ca_pem = core.try_read_str(&ca_p2)
     }
-    hroot := core.default_root_dir()
-    hcfg_p := core.config_path_for(&hroot)
+    hcfg_p := core.config_path_for(host_root)
     hcfg_raw := core.try_read_str(&hcfg_p)
-    if ca_pem.len > 0 || hcfg_raw.len > 0 {
+    if ca_pem.len > 0 || hcfg_raw.len > 0 || vm_token.len > 0 {
         append_cpio_entry($&b, 4, 16877, "etc", &empty)
     }
     if ca_pem.len > 0 {
@@ -73,7 +72,12 @@ pub fn build_xubox_cpio_gz(init_script &string, linux_bin_bytes &string) string 
         append_cpio_entry($&b, 6, 33188, "etc/ssl/cert.pem", &ca_pem)
     }
     if hcfg_raw.len > 0 {
-        append_cpio_entry($&b, 7, 33188, "etc/xubox.xun", &hcfg_raw)
+        // 33152 = 0100600 (root-only readable inside micro-VM)
+        append_cpio_entry($&b, 7, 33152, "etc/xubox.xun", &hcfg_raw)
+    }
+    if vm_token.len > 0 {
+        // 33152 = 0100600 (256-bit per-VM API auth token, CVE-2025-9074 defense)
+        append_cpio_entry($&b, 8, 33152, "etc/xubox.token", vm_token)
     }
     append_cpio_entry($&b, 0, 0, "TRAILER!!!", &empty)
     // Pad final archive to 512-byte block boundary for Linux initramfs unpacker
@@ -86,6 +90,12 @@ pub fn build_xubox_cpio_gz(init_script &string, linux_bin_bytes &string) string 
     }
     raw_cpio := b.text()
     << gzip.compress(&raw_cpio) >>>
+}
+
+pub fn build_xubox_cpio_gz(init_script &string, linux_bin_bytes &string) string {
+    hroot := core.default_root_dir()
+    empty_tok := ""
+    << build_xubox_cpio_gz_auth(init_script, linux_bin_bytes, &hroot, &empty_tok) >>>
 }
 
 pub fn microvm_init_script() string {
@@ -103,7 +113,9 @@ pub fn microvm_init_script() string {
        "mount -t tmpfs tmpfs /dev/shm\n" +
        "mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true\n" +
        "mount -t tmpfs -o size=75% tmpfs /var/lib/xubox\n" +
-       "if [ -f /etc/xubox.xun ]; then cp /etc/xubox.xun /var/lib/xubox/config.xun; fi\n" +
+       "chmod 700 /var/lib/xubox /host 2>/dev/null || true\n" +
+       "if [ -f /etc/xubox.token ]; then mv /etc/xubox.token /var/lib/xubox/machine_vm.token && chmod 600 /var/lib/xubox/machine_vm.token; fi\n" +
+       "if [ -f /etc/xubox.xun ]; then mv /etc/xubox.xun /var/lib/xubox/config.xun && chmod 600 /var/lib/xubox/config.xun; fi\n" +
        "# 1. Load boot block/fs drivers from initial initramfs BEFORE mounting modloop\n" +
        "for m in virtio_pci virtio_mmio virtio_blk squashfs loop; do modprobe \"$m\" 2>/dev/null || true; done\n" +
        "# 2. Mount Alpine modloop-virt squashfs and replace /lib/modules directory with symlink\n" +
@@ -134,8 +146,8 @@ pub fn microvm_init_script() string {
        "ip route add default via 10.0.2.2 2>/dev/null || route add default gw 10.0.2.2 2>/dev/null || true\n" +
        "echo 'nameserver 10.0.2.3' > /etc/resolv.conf\n" +
        "echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true\n" +
-       "echo '[xubox-vm] starting xubox daemon on 0.0.0.0:23750'\n" +
-       "exec /sbin/xubox serve --listen 0.0.0.0:23750 --root /var/lib/xubox --in-vm\n"
+       "echo '[xubox-vm] starting xubox daemon on 10.0.2.15:23750 (token-authenticated)'\n" +
+       "exec /sbin/xubox serve --listen 10.0.2.15:23750 --root /var/lib/xubox --in-vm\n"
 }
 
 // Translate host volume mount path to guest Linux path

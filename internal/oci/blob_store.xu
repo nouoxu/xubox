@@ -9,6 +9,8 @@
 #strconv
 #strings
 
+pub const MAX_LAYER_UNCOMPRESSED_BYTES = 536870912 // 512 MiB
+
 pub fn blob_path(root &string, digest &string) string {
     hx := core.strip_sha256_prefix(digest)
     sub := "blobs/sha256/" + hx
@@ -16,6 +18,7 @@ pub fn blob_path(root &string, digest &string) string {
 }
 
 pub fn store_has_blob(root &string, digest &string) bool {
+    if core.strip_sha256_prefix(digest) == "invalid_non_hex_digest" { << false }
     p := blob_path(root, digest)
     st := os.stat_ex(p) >>> (e) {
         _ := e.msg()
@@ -30,7 +33,7 @@ pub fn store_put_blob(root &string, data &string, expected_digest &string) strin
     actual_digest := "sha256:" + actual_hex
     if expected_digest.len > 0 {
         want := core.strip_sha256_prefix(expected_digest)
-        if strings.to_lower(&want) != actual_hex {
+        if want == "invalid_non_hex_digest" || strings.to_lower(&want) != actual_hex {
             >> errors.new("blob sha256 mismatch: want=" + want + " got=" + actual_hex)
         }
     }
@@ -51,11 +54,15 @@ pub fn store_put_blob(root &string, data &string, expected_digest &string) strin
 }
 
 pub fn store_get_blob(root &string, digest &string) string {
+    if core.strip_sha256_prefix(digest) == "invalid_non_hex_digest" {
+        >> errors.new("invalid blob digest: " + *digest)
+    }
     p := blob_path(root, digest)
     << os.read(p) >>>
 }
 
 pub fn store_get_blob_size(root &string, digest &string) int {
+    if core.strip_sha256_prefix(digest) == "invalid_non_hex_digest" { << 0 }
     p := blob_path(root, digest)
     st := os.stat_ex(p) >>> (e) {
         _ := e.msg()
@@ -65,11 +72,16 @@ pub fn store_get_blob_size(root &string, digest &string) int {
 }
 
 pub fn decompress_layer_auto(raw &string) string {
+    $out := ""
     if raw.len >= 2 && (raw[0] & 255) == 0x1f && (raw[1] & 255) == 0x8b {
-        << gzip.decompress(raw) >>>
+        out = gzip.decompress(raw) >>>
+    } else if raw.len >= 4 && (raw[0] & 255) == 0x28 && (raw[1] & 255) == 0xb5 && (raw[2] & 255) == 0x2f && (raw[3] & 255) == 0xfd {
+        out = zstd.decompress(raw) >>>
+    } else {
+        out = raw + ""
     }
-    if raw.len >= 4 && (raw[0] & 255) == 0x28 && (raw[1] & 255) == 0xb5 && (raw[2] & 255) == 0x2f && (raw[3] & 255) == 0xfd {
-        << zstd.decompress(raw) >>>
+    if out.len > MAX_LAYER_UNCOMPRESSED_BYTES {
+        >> errors.new("OCI layer exceeds 512 MiB uncompressed safety limit")
     }
-    << raw + ""
+    << out
 }

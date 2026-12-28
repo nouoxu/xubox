@@ -319,6 +319,24 @@ fn nat_load_host_dns() string {
     << "223.5.5.5"
 }
 
+// Block guest/container access to loopback spoofing, link-local / Cloud IMDS (169.254.0.0/16),
+// multicast/broadcast, and privileged or sensitive host services via SLIRP gateway 10.0.2.2
+// (CVE-2025-9074 / CVE-2020-7039 defense-in-depth).
+pub fn nat_is_blocked_outbound(dst_ip int, dport int, api_port int) bool {
+    b0 := (dst_ip >> 24) & 255
+    if b0 == 0 || b0 == 127 || b0 >= 224 { << true }
+    if ((dst_ip >> 16) & 0xffff) == 0xa9fe { << true } // 169.254.0.0/16 (IMDS / link-local)
+    if dst_ip == VMM_NET_GW_IP {
+        if dport < 1024 || dport == api_port ||
+           dport == 23750 || dport == 2375 || dport == 2376 ||
+           dport == 3306 || dport == 5432 || dport == 6379 ||
+           dport == 6443 || dport == 9222 || dport == 10250 || dport == 27017 {
+            << true
+        }
+    }
+    << false
+}
+
 fn nat_enqueue_rx(rx_ch chan string, frame string, wake_ch chan int) {
     select {
         rx_ch <- frame { }
@@ -562,6 +580,7 @@ pub fn run_vmm_nat_worker(
                 $pay_end := l4_off + ulen
                 if pay_end > ip_end { pay_end = ip_end }
                 if pay_end >= l4_off + 8 {
+                    if nat_is_blocked_outbound(dst_ip, dport, api_port) { -> }
                     upay := frame[(l4_off + 8):pay_end]
                     $tgt_ip_s := vmm_ip4_str(dst_ip)
                     if dst_ip == VMM_NET_DNS_IP { tgt_ip_s = host_dns + "" }
@@ -586,6 +605,11 @@ pub fn run_vmm_nat_worker(
                 }
                 if (flags & VMM_TCP_SYN) != 0 && (flags & VMM_TCP_ACK) == 0 {
                     if idx >= 0 { nat_close_flow($&flows[idx]) }
+                    if nat_is_blocked_outbound(dst_ip, dport, api_port) {
+                        rpkt := vmm_build_tcp_pkt(&guest_mac, &gw_mac, dst_ip, src_ip, dport, sport, 0, (seq + 1) & 0xffffffff, VMM_TCP_RST | VMM_TCP_ACK, &empty)
+                        nat_enqueue_rx(rx_ch, rpkt, wake_ch)
+                        ->
+                    }
                     fid := next_fid
                     next_fid += 1
                     $tgt_ip_s := vmm_ip4_str(dst_ip)

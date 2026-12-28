@@ -11,6 +11,74 @@
 #strings
 #time
 
+fn build_path_within(root &string, cand &string) bool {
+    rn := strings.trim_right(&strings.replace_all(root, "\\", "/"), "/")
+    cn := strings.replace_all(cand, "\\", "/")
+    if cn == rn { << true }
+    if rn.len == 0 { << strings.has_prefix(&cn, "/") }
+    << strings.has_prefix(&cn, rn + "/")
+}
+
+fn check_build_symlink_confined(root_ctx &string, link_path &string) string {
+    tgt := core.try_readlink(link_path)
+    if tgt.len == 0 {
+        >> errors.new("build security policy denied: unreadable symlink in build context: " + *link_path)
+    }
+    tn := strings.replace_all(&tgt, "\\", "/")
+    if strings.has_prefix(&tn, "/") {
+        >> errors.new("build security policy denied: absolute symlink in build context rejected: " + *link_path + " -> " + tgt)
+    }
+    parent := filepath.dir(link_path)
+    resolved := filepath.clean(&(parent + "/" + tn))
+    if !build_path_within(root_ctx, &resolved) {
+        >> errors.new("build security policy denied: symlink escapes build context: " + *link_path + " -> " + tgt)
+    }
+    << tgt
+}
+
+fn resolve_build_source_confined(base_dir &string, src_rel &string) string {
+    norm_base := filepath.clean(&strings.replace_all(base_dir, "\\", "/"))
+    $rel := strings.replace_all(src_rel, "\\", "/")
+    $parts := strings.split(&rel, "/")
+    $depth := 0
+    $clean_segs := []string{}
+    for i in 0:parts.len {
+        seg := parts[i] + ""
+        if seg.len == 0 || seg == "." { -> }
+        if seg == ".." {
+            if depth <= 0 {
+                >> errors.new("build security policy denied: COPY/ADD source escapes context: " + *src_rel)
+            }
+            depth -= 1
+            $ns := []string{}
+            for k in 0:(clean_segs.len - 1) { ns.push(clean_segs[k] + "") }
+            clean_segs = ns
+            ->
+        }
+        clean_segs.push(seg)
+        depth += 1
+    }
+    $cur := norm_base + ""
+    for i in 0:clean_segs.len {
+        cur = core.path_join2(&cur, &clean_segs[i])
+        if const @target_os != "windows" {
+            st := core.try_lstat(&cur)
+            if (st.mode & 0xf000) == 0xa000 {
+                tgt := check_build_symlink_confined(&norm_base, &cur) >>>
+                parent := filepath.dir(&cur)
+                resolved := filepath.clean(&(parent + "/" + strings.replace_all(&tgt, "\\", "/")))
+                if !build_path_within(&norm_base, &resolved) {
+                    >> errors.new("build security policy denied: COPY/ADD symlink escapes context: " + *src_rel)
+                }
+            }
+        }
+    }
+    if !build_path_within(&norm_base, &cur) {
+        >> errors.new("build security policy denied: COPY/ADD source escapes context: " + *src_rel)
+    }
+    << cur
+}
+
 pub fn copy_file_bytes(src &string, dst &string) int {
     body := os.read(src + "") >>>
     pdir := filepath.dir(dst)
@@ -22,14 +90,27 @@ pub fn copy_file_bytes(src &string, dst &string) int {
     if const @target_os != "windows" {
         st := core.try_lstat(src)
         if st.mode > 0 {
-            _ := core.try_chmod(dst, st.mode & 0xfff)
+            // Strip setuid/setgid/sticky bits (mask strictly to 0777)
+            _ := core.try_chmod(dst, st.mode & 0x1ff)
         }
     }
     << blen
 }
 
-pub fn copy_tree_recursive(src &string, dst &string) int {
+pub fn copy_tree_confined(root_ctx &string, src &string, dst &string) int {
     st := os.lstat(src + "") >>>
+    if const @target_os != "windows" {
+        if (st.mode & 0xf000) == 0xa000 {
+            tgt := check_build_symlink_confined(root_ctx, src) >>>
+            pdir := filepath.dir(dst)
+            if pdir.len > 0 && pdir != "." {
+                os.mkdir_all(pdir) >>>
+            }
+            _ := core.try_remove(dst)
+            _ := core.try_symlink(tgt, *dst + "")
+            << 0
+        }
+    }
     if !st.is_dir {
         << copy_file_bytes(src, dst) >>>
     }
@@ -41,15 +122,25 @@ pub fn copy_tree_recursive(src &string, dst &string) int {
         if nm == "." || nm == ".." { -> }
         s_child := core.path_join2(src, &nm)
         d_child := core.path_join2(dst, &nm)
-        total += copy_tree_recursive(&s_child, &d_child) >>>
+        total += copy_tree_confined(root_ctx, &s_child, &d_child) >>>
     }
     << total
+}
+
+pub fn copy_tree_recursive(src &string, dst &string) int {
+    << copy_tree_confined(src, src, dst) >>>
 }
 
 fn hash_tree_into(base &string, rel &string, h $&blake3.Hasher) {
     $full := base + ""
     if rel.len > 0 { full = core.path_join2(base, rel) }
     st := core.try_lstat(&full)
+    if const @target_os != "windows" {
+        if (st.mode & 0xf000) == 0xa000 {
+            _ := h.write_str("L:" + *rel + "->" + core.try_readlink(&full) + "\n")
+            <<
+        }
+    }
     if st.size == 0 && !st.is_dir {
         <<
     }
@@ -263,7 +354,8 @@ pub fn build_image_from_dir(
                 if ins.args_list.len >= 2 {
                     src_rel := ins.args_list[0] + ""
                     dst_abs := ins.args_list[ins.args_list.len - 1] + ""
-                    $src_full := core.path_join2(context_dir, &src_rel)
+                    $src_root := context_dir + ""
+                    $src_full := ""
                     if ins.from_stage.len > 0 {
                         // Extract referenced earlier stage rootfs
                         $sidx := -1
@@ -276,8 +368,11 @@ pub fn build_image_from_dir(
                             _ := oci.materialize_rootfs(root, &stage_images[sidx], &sroot) >>>
                             stage_roots[sidx] = sroot
                         }
+                        src_root = stage_roots[sidx] + ""
                         trimmed_src := strings.trim_left(&src_rel, "/")
-                        src_full = core.path_join2(&stage_roots[sidx], &trimmed_src)
+                        src_full = resolve_build_source_confined(&src_root, &trimmed_src) >>>
+                    } else {
+                        src_full = resolve_build_source_confined(context_dir, &src_rel) >>>
                     }
                     src_hash := blake3_tree_digest(&src_full)
                     cache_key := blake3.sum256(prev_chain + "|COPY|" + src_hash + "|" + dst_abs + "|" + cfg.workdir)
@@ -298,12 +393,12 @@ pub fn build_image_from_dir(
                         if !strings.has_prefix(&target_in_layer, "/") {
                             target_in_layer = strings.trim_right(&cfg.workdir, "/") + "/" + target_in_layer
                         }
-                        $dst_full := delta_dir + "/" + strings.trim_left(&target_in_layer, "/")
+                        $dst_full := core.secure_join_rootfs(&delta_dir, &target_in_layer, true) >>>
                         if strings.has_suffix(&dst_abs, "/") && !os.is_dir(src_full) {
                             bn := filepath.base(&src_full)
-                            dst_full = core.path_join2(&dst_full, &bn)
+                            dst_full = core.secure_join_rootfs(&delta_dir, &(strings.trim_right(&target_in_layer, "/") + "/" + bn), true) >>>
                         }
-                        _ := copy_tree_recursive(&src_full, &dst_full) >>>
+                        _ := copy_tree_confined(&src_root, &src_full, &dst_full) >>>
                         pk := oci.pack_dir_to_layer_targz(&delta_dir) >>>
                         empty_exp := ""
                         ldig := oci.store_put_blob(root, &pk.compressed_bytes, &empty_exp) >>>
@@ -338,7 +433,7 @@ pub fn build_image_from_dir(
                         cspec.cmd = core.clone_strings(&ins.args_list)
                         cspec.env = core.clone_strings(&cfg.env)
                         cspec.workdir = cfg.workdir + ""
-                        cspec.network = "host"
+                        cspec.network = "bridge"
                         cspec.auto_remove = false
                         created := create_container_record(root, &cspec) >>>
                         ecode := linux_run_container_sync(root, &created.id, true) >>>
