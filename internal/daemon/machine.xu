@@ -186,6 +186,35 @@ pub fn machine_status(cfg &core.EngineConfig) core.MachineStatus {
     << ms
 }
 
+fn host_guest_arch_name() string {
+    if const @target_os == "windows" {
+        << "x64"
+    }
+    if const @target_arch == "x64" {
+        << "x64"
+    }
+    << "arm64"
+}
+
+fn initrd_stamp_path(root_dir &string) string {
+    sub := "machine/xubox-initrd.version"
+    << core.path_join2(root_dir, &sub)
+}
+
+pub fn expected_initrd_stamp(cfg &core.EngineConfig) string {
+    _ := cfg
+    ga := host_guest_arch_name()
+    gbin := find_linux_guest_bin(&ga)
+    if gbin.len == 0 {
+        << core.XUBOX_VERSION
+    }
+    gst := core.try_stat_ex(&gbin)
+    if gst.is_dir || gst.size <= 0 {
+        << core.XUBOX_VERSION
+    }
+    << core.XUBOX_VERSION + ":" + strconv.itoa(gst.size) + ":" + strconv.itoa(gst.mod_time_ns)
+}
+
 pub fn machine_init(cfg &core.EngineConfig) int {
     if const @target_os == "linux" {
         << 0
@@ -236,6 +265,8 @@ pub fn machine_init(cfg &core.EngineConfig) int {
     if const @target_os != "windows" {
         _ := core.try_chmod(&out_p, 384) // 0600 (contains per-VM auth token)
     }
+    stamp := expected_initrd_stamp(cfg)
+    _ := core.write_text_atomic(initrd_stamp_path(&cfg.root_dir), &stamp) >>>
     disk_sub := "machine/disk.raw"
     disk_p := core.path_join2(&cfg.root_dir, &disk_sub)
     _ := vmm.ensure_ext2_sparse_disk(&disk_p, 8192) >>>
@@ -252,7 +283,10 @@ pub fn machine_start(cfg &core.EngineConfig) core.MachineStatus {
     ir_st := core.try_stat_ex(&initrd_p)
     vt_p := vm_token_path(&cfg.root_dir)
     vt_st := core.try_stat_ex(&vt_p)
-    if ir_st.size < 1000000 || vt_st.size < 32 {
+    st_p := initrd_stamp_path(&cfg.root_dir)
+    cur_stamp := strings.trim_space(&core.try_read_str(&st_p))
+    exp_stamp := expected_initrd_stamp(cfg)
+    if ir_st.size < 1000000 || vt_st.size < 32 || cur_stamp != exp_stamp {
         _ := machine_init(cfg) >>>
     }
 

@@ -1420,6 +1420,56 @@ fn handle_daemon_conn(fd int, root string, proxy string, lb_notify_ch chan int, 
             core.try_net_close(fd)
         <<
         }
+        if action == "update" && method == "POST" {
+            b := req.body()
+            d := json.parse(&b)
+            if !d.ok() || !d.is_dict(d.root()) {
+                daemon_write_err(fd, 400, "invalid JSON update payload")
+                core.try_net_close(fd)
+                <<
+            }
+            rt := d.root()
+            $ureq := core.empty_container_update_req()
+            if d.get(rt, "HasMemory") >= 0 && core.json_get_bool(&d, rt, "HasMemory", false) {
+                ureq.has_memory = true
+                ureq.memory_bytes = core.json_get_int(&d, rt, "MemoryBytes", 0)
+            } else if d.get(rt, "Memory") >= 0 {
+                ureq.has_memory = true
+                ureq.memory_bytes = core.json_get_int(&d, rt, "Memory", 0)
+            }
+            if d.get(rt, "HasCpus") >= 0 && core.json_get_bool(&d, rt, "HasCpus", false) {
+                ureq.has_cpus = true
+                ureq.cpus_milli = core.json_get_int(&d, rt, "CpusMilli", 0)
+            }
+            if d.get(rt, "HasPids") >= 0 && core.json_get_bool(&d, rt, "HasPids", false) {
+                ureq.has_pids = true
+                ureq.pids_limit = core.json_get_int(&d, rt, "PidsLimit", 0)
+            } else if d.get(rt, "PidsLimit") >= 0 {
+                ureq.has_pids = true
+                ureq.pids_limit = core.json_get_int(&d, rt, "PidsLimit", 0)
+            }
+            if d.get(rt, "HasIoRead") >= 0 && core.json_get_bool(&d, rt, "HasIoRead", false) {
+                ureq.has_io_read = true
+                ureq.io_read_bps = core.json_get_int(&d, rt, "IoReadBps", 0)
+            }
+            if d.get(rt, "HasIoWrite") >= 0 && core.json_get_bool(&d, rt, "HasIoWrite", false) {
+                ureq.has_io_write = true
+                ureq.io_write_bps = core.json_get_int(&d, rt, "IoWriteBps", 0)
+            }
+            if d.get(rt, "HasRestart") >= 0 && core.json_get_bool(&d, rt, "HasRestart", false) {
+                ureq.has_restart = true
+                ureq.restart_policy = core.json_get_str(&d, rt, "RestartPolicy", "no")
+            }
+            sp := xrt.update_container_resources(&root, &id_q, &ureq) >>> (e) {
+                daemon_write_err(fd, 400, e.msg())
+                core.try_net_close(fd)
+                <<
+            }
+            resp_j := "{\"Id\":" + json.quote(&sp.id) + ",\"Name\":" + json.quote(&sp.name) + ",\"Warnings\":[]}"
+            daemon_write_json(fd, 200, resp_j)
+            core.try_net_close(fd)
+            <<
+        }
         if action == "stats" && method == "GET" {
             id := core.find_container_id(&root, &id_q) >>> (e) {
                 daemon_write_err(fd, 404, e.msg())

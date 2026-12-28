@@ -6,6 +6,7 @@
 #internal/daemon
 #internal/oci
 xrt #internal/runtime
+#internal/updater
 #os
 #path/filepath
 #strconv
@@ -495,6 +496,9 @@ pub fn save_desktop_settings(m $&DesktopUI, s $&widgets.Screen) int {
     m.cfg.registry_mirrors = core.parse_mirror_csv(&mr_raw, false)
     m.cfg.registry_mirror = strings.join(core.clone_strings(&m.cfg.registry_mirrors), ", ")
     m.cfg.proxy = strings.trim_space(&try_screen_text(s, m.fld_cfg_proxy))
+    um_raw := strings.trim_space(&try_screen_text(s, m.fld_cfg_upd_mirror))
+    if um_raw.len == 0 { m.cfg.update_mirror = "" }
+    else { m.cfg.update_mirror = core.normalize_mirror_url(&um_raw, false) }
     m.cfg.auto_start_vm = try_screen_toggle(s, m.sw_auto_vm)
 
     cnet := strings.trim_space(&try_screen_text(s, m.fld_cfg_net))
@@ -756,6 +760,36 @@ fn bg_run_config_file_worker(cfg core.EngineConfig, file_path string, out_ch cha
     select { async_ch <- "MSG_REFRESH" { } else { } }
 }
 
+fn bg_check_update_worker(cfg core.EngineConfig, url_ov string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    empty := ""
+    info := updater.check_for_update(&cfg, &empty, &url_ov, false, false) >>> (e) {
+        out_ch <- (tr.msg_upd_fail + ui_clean_line(&e.msg()))
+        select { async_ch <- "UPD_MSG" { } else { } }
+        <<
+    }
+    if info.update_available {
+        out_ch <- (tr.msg_upd_available + info.latest_version + " (" + info.archive_name + ")")
+    } else {
+        out_ch <- (tr.msg_upd_up_to_date + info.latest_version + ")")
+    }
+    select { async_ch <- "UPD_MSG" { } else { } }
+}
+
+fn bg_apply_update_worker(cfg core.EngineConfig, url_ov string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    empty := ""
+    res := updater.perform_self_update(&cfg, &empty, &url_ov, &empty, false, false, true, false) >>> (e) {
+        out_ch <- (tr.msg_upd_fail + ui_clean_line(&e.msg()))
+        select { async_ch <- "UPD_MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_upd_done + res.to_version + " -> " + res.install_path)
+    select { async_ch <- "UPD_MSG" { } else { } }
+}
+
 pub fn trigger_async_refresh(m $&DesktopUI, s $&widgets.Screen) {
     _ := s
     xu bg_refresh_worker(m.root_dir + "", core.clone_engine_config(&m.cfg), m.snap_res_ch, m.async_ch)
@@ -767,6 +801,17 @@ pub fn handle_async_signal(m $&DesktopUI, s $&widgets.Screen, sig &string) {
             sn := <- m.snap_res_ch {
                 m.snap = sn
                 _ := sync_snapshot_to_ui(m, s)
+            }
+            else { }
+        }
+        <<
+    }
+    if *sig == "UPD_MSG" {
+        select {
+            msg := <- m.upd_out_ch {
+                clean := ui_clean_line(&msg)
+                try_set_text(s, m.lbl_upd_status, strings.clone(&clean))
+                try_set_text(s, m.lbl_footer, clean)
             }
             else { }
         }
@@ -1485,6 +1530,22 @@ fn cfg_save_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
     << ""
 }
 
+fn upd_check_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    url_ov := strings.trim_space(&try_screen_text(s, m.fld_cfg_upd_mirror))
+    try_set_text(s, m.lbl_upd_status, m.tr.msg_upd_checking + "")
+    xu bg_check_update_worker(core.clone_engine_config(&m.cfg), url_ov, m.upd_out_ch, m.async_ch)
+    << ""
+}
+
+fn upd_apply_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    _ := a
+    url_ov := strings.trim_space(&try_screen_text(s, m.fld_cfg_upd_mirror))
+    try_set_text(s, m.lbl_upd_status, m.tr.msg_upd_installing + "")
+    xu bg_apply_update_worker(core.clone_engine_config(&m.cfg), url_ov, m.upd_out_ch, m.async_ch)
+    << ""
+}
+
 fn sys_prune_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
     _ := a
     bsub := "build_cache"
@@ -1568,6 +1629,8 @@ pub fn register_desktop_events(
     d.on(m.btn_compose_up, widgets.ACTION_ACTIVATE, compose_up_cb) >>>
     d.on(m.btn_compose_down, widgets.ACTION_ACTIVATE, compose_down_cb) >>>
     d.on(m.btn_cfg_save, widgets.ACTION_ACTIVATE, cfg_save_cb) >>>
+    d.on(m.btn_upd_check, widgets.ACTION_ACTIVATE, upd_check_cb) >>>
+    d.on(m.btn_upd_apply, widgets.ACTION_ACTIVATE, upd_apply_cb) >>>
     d.on(m.btn_vm_start, widgets.ACTION_ACTIVATE, hdr_start_cb) >>>
     d.on(m.btn_vm_stop, widgets.ACTION_ACTIVATE, hdr_stop_all_cb) >>>
     d.on(m.btn_sys_prune, widgets.ACTION_ACTIVATE, sys_prune_cb) >>>

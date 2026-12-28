@@ -127,7 +127,8 @@
       "xubox machine init && xubox machine start",
       "xubox pull alpine:latest && xubox sign alpine:latest && xubox verify alpine:latest",
       "xubox run -d --config examples/container.xun",
-      "xubox apply -f examples/cluster.xun && xubox get all"
+      "xubox apply -f examples/cluster.xun && xubox get all",
+      "xubox self-update --check && xubox update -m 256m --restart unless-stopped xubox-nginx"
     ]
   },
   "bridge": {

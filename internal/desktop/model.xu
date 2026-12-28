@@ -60,6 +60,7 @@ pub struct DesktopUI {
     pub async_ch chan string
     pub snap_res_ch chan core.EngineSnapshot
     pub action_out_ch chan string
+    pub upd_out_ch chan string
 
     pub active_tab int
     pub show_create_panel bool
@@ -181,6 +182,12 @@ pub struct DesktopUI {
     pub scr_cfg int
     pub lbl_sec_lang int
     pub sel_cfg_lang int
+    pub div_cfg_upd int
+    pub lbl_sec_upd int
+    pub lbl_upd_status int
+    pub fld_cfg_upd_mirror int
+    pub btn_upd_check int
+    pub btn_upd_apply int
     pub lbl_sec_vm int
     pub lbl_vm_info int
     pub fld_cfg_root int
@@ -453,12 +460,24 @@ pub fn create_desktop_ui(
     btn_sys_prune := s.vector_icon_button(draw.ICON_TRASH, "清理缓存") >>>
     patch_danger_outline_button(s, btn_sys_prune)
 
-    scr_cfg := s.scroll_area(widgets.AXIS_VERTICAL, 800.0) >>>
+    scr_cfg := s.scroll_area(widgets.AXIS_VERTICAL, 980.0) >>>
     hdr_cfg_kids := [lbl_hdr_cfg, btn_cfg_save, btn_vm_start, btn_vm_stop, btn_sys_prune, scr_cfg]
     for cid in hdr_cfg_kids { s.set_parent(cid, grp_cfg) >>> }
 
     lbl_sec_lang := s.label(tr.sec_lang + "", 15.0, false) >>>
     sel_cfg_lang := s.select_box(&lang_opts, init_lang_idx) >>>
+
+    div_cfg_upd := s.divider(widgets.AXIS_HORIZONTAL) >>>
+    lbl_sec_upd := s.label(tr.sec_update + "", 15.0, false) >>>
+    lbl_upd_status := s.label(tr.upd_cur_prefix + core.XUBOX_VERSION + tr.upd_idle_hint, 12.0, true) >>>
+    s.set_label_ellipsis(lbl_upd_status, true) >>>
+    d_um := xb_field_dec(tr.lbl_fld_upd_mirror + "", "")
+    fld_cfg_upd_mirror := s.field(cfg.update_mirror + "", &d_um) >>>
+    btn_upd_check := s.vector_icon_button(draw.ICON_REFRESH, tr.btn_upd_check + "") >>>
+    s.set_button_variant(btn_upd_check, widgets.BUTTON_OUTLINE) >>>
+    btn_upd_apply := s.vector_icon_button(draw.ICON_DOWNLOAD, tr.btn_upd_apply + "") >>>
+    s.set_button_variant(btn_upd_apply, widgets.BUTTON_PRIMARY) >>>
+    patch_primary_button(s, btn_upd_apply)
 
     lbl_sec_vm := s.label("微虚拟机与存储引擎", 15.0, false) >>>
     lbl_vm_info := s.label("后端: " + core.current_host_backend() + " · 自研纯 Xu 微虚拟机 (HVF / WHPX / KVM) · 零 QEMU · 零第三方", 12.0, true) >>>
@@ -501,6 +520,7 @@ pub fn create_desktop_ui(
 
     cfg_kids := [
         lbl_sec_lang, sel_cfg_lang,
+        div_cfg_upd, lbl_sec_upd, lbl_upd_status, fld_cfg_upd_mirror, btn_upd_check, btn_upd_apply,
         lbl_sec_vm, lbl_vm_info, fld_cfg_root, fld_cfg_port, fld_cfg_cpus, fld_cfg_mem, sw_auto_vm,
         div_cfg_1, lbl_sec_mirror, fld_cfg_mirror, fld_cfg_proxy,
         div_cfg_2, lbl_sec_ctr, fld_cfg_net, fld_cfg_hip, fld_cfg_restart,
@@ -589,6 +609,7 @@ pub fn create_desktop_ui(
         async_ch: chan string{cap: 32},
         snap_res_ch: chan core.EngineSnapshot{cap: 2},
         action_out_ch: chan string{cap: 16},
+        upd_out_ch: chan string{cap: 8},
         active_tab: UI_TAB_CONTAINERS,
         show_create_panel: true,
         ctr_filter: "",
@@ -698,6 +719,12 @@ pub fn create_desktop_ui(
         scr_cfg: scr_cfg,
         lbl_sec_lang: lbl_sec_lang,
         sel_cfg_lang: sel_cfg_lang,
+        div_cfg_upd: div_cfg_upd,
+        lbl_sec_upd: lbl_sec_upd,
+        lbl_upd_status: lbl_upd_status,
+        fld_cfg_upd_mirror: fld_cfg_upd_mirror,
+        btn_upd_check: btn_upd_check,
+        btn_upd_apply: btn_upd_apply,
         lbl_sec_vm: lbl_sec_vm,
         lbl_vm_info: lbl_vm_info,
         fld_cfg_root: fld_cfg_root,

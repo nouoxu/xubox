@@ -92,6 +92,18 @@ pub struct UiStrings {
     pub btn_prune string
     pub sec_lang string
     pub lbl_fld_lang string
+    pub sec_update string
+    pub upd_cur_prefix string
+    pub upd_idle_hint string
+    pub lbl_fld_upd_mirror string
+    pub btn_upd_check string
+    pub btn_upd_apply string
+    pub msg_upd_checking string
+    pub msg_upd_up_to_date string
+    pub msg_upd_available string
+    pub msg_upd_installing string
+    pub msg_upd_done string
+    pub msg_upd_fail string
     pub sec_vm string
     pub vm_info_prefix string
     pub vm_info_suffix string
@@ -340,6 +352,18 @@ pub fn ui_strings_for(eff_lang &string) UiStrings {
             sec_mirror: "Registry Mirrors & Proxy",
             lbl_fld_mirror: "Registry Mirrors (comma-separated, saved to config.xun)",
             lbl_fld_proxy: "HTTP/HTTPS Proxy (optional)",
+            sec_update: "Software Update",
+            upd_cur_prefix: "Current: v",
+            upd_idle_hint: " · Click Check Updates to query GitHub Releases or mirror.",
+            lbl_fld_upd_mirror: "Update Mirror URL (optional, blank = GitHub Releases)",
+            btn_upd_check: "Check Updates",
+            btn_upd_apply: "Install Update",
+            msg_upd_checking: "Checking for XuBox updates...",
+            msg_upd_up_to_date: "Up to date (latest: v",
+            msg_upd_available: "Update available: v",
+            msg_upd_installing: "Downloading & verifying SHA-256 update...",
+            msg_upd_done: "Update installed: v",
+            msg_upd_fail: "Update failed: ",
             sec_ctr_policy: "Container Defaults (config.xun -> containers)",
             lbl_fld_cnet: "Default Network",
             lbl_fld_chip: "Default Bind IP",
@@ -513,6 +537,18 @@ pub fn ui_strings_for(eff_lang &string) UiStrings {
             sec_mirror: "レジストリミラー・プロキシ",
             lbl_fld_mirror: "ミラー URL (カンマ区切り、config.xun に保存)",
             lbl_fld_proxy: "HTTP/HTTPS プロキシ (任意)",
+            sec_update: "ソフトウェア更新",
+            upd_cur_prefix: "現在: v",
+            upd_idle_hint: " · 「更新を確認」で GitHub Releases またはミラーを確認します。",
+            lbl_fld_upd_mirror: "更新ミラー URL (任意・空欄で GitHub Releases)",
+            btn_upd_check: "更新を確認",
+            btn_upd_apply: "今すぐ更新",
+            msg_upd_checking: "XuBox の更新を確認中...",
+            msg_upd_up_to_date: "最新バージョンです (最新: v",
+            msg_upd_available: "新しいバージョンあり: v",
+            msg_upd_installing: "更新をダウンロードし SHA-256 検証中...",
+            msg_upd_done: "更新完了: v",
+            msg_upd_fail: "更新失敗: ",
             sec_ctr_policy: "コンテナ既定ポリシー (config.xun -> containers)",
             lbl_fld_cnet: "既定ネットワーク",
             lbl_fld_chip: "既定バインド IP",
@@ -686,6 +722,18 @@ pub fn ui_strings_for(eff_lang &string) UiStrings {
             sec_mirror: "映像加速與網路代理",
             lbl_fld_mirror: "映像加速網址 (逗號分隔，儲存至 config.xun)",
             lbl_fld_proxy: "HTTP/HTTPS 代理 (可選)",
+            sec_update: "版本與軟體更新",
+            upd_cur_prefix: "目前版本: v",
+            upd_idle_hint: " · 點擊「檢查更新」查詢 GitHub Releases 或自訂鏡像。",
+            lbl_fld_upd_mirror: "更新鏡像源 (可選，留空預設 GitHub Releases)",
+            btn_upd_check: "檢查更新",
+            btn_upd_apply: "立即更新",
+            msg_upd_checking: "正在檢查 XuBox 更新...",
+            msg_upd_up_to_date: "已是最新版本 (最新: v",
+            msg_upd_available: "發現新版本: v",
+            msg_upd_installing: "正在下載並校驗 SHA-256 更新包...",
+            msg_upd_done: "更新完成: v",
+            msg_upd_fail: "更新失敗: ",
             sec_ctr_policy: "容器管理預設策略 (config.xun -> containers)",
             lbl_fld_cnet: "預設容器網路",
             lbl_fld_chip: "預設綁定 IP",
@@ -859,6 +907,18 @@ pub fn ui_strings_for(eff_lang &string) UiStrings {
         sec_mirror: "镜像加速与网络代理",
         lbl_fld_mirror: "镜像加速地址 (逗号分隔多个，保存至 config.xun)",
         lbl_fld_proxy: "HTTP/HTTPS 代理 (可选)",
+        sec_update: "版本与软件更新",
+        upd_cur_prefix: "当前版本: v",
+        upd_idle_hint: " · 点击「检查更新」查询 GitHub Releases 或自定义镜像。",
+        lbl_fld_upd_mirror: "更新镜像源 (可选，留空默认 GitHub Releases)",
+        btn_upd_check: "检查更新",
+        btn_upd_apply: "立即更新",
+        msg_upd_checking: "正在检查 XuBox 更新...",
+        msg_upd_up_to_date: "已是最新版本 (最新: v",
+        msg_upd_available: "发现新版本: v",
+        msg_upd_installing: "正在下载并校验 SHA-256 更新包...",
+        msg_upd_done: "更新完成: v",
+        msg_upd_fail: "更新失败: ",
         sec_ctr_policy: "容器管理默认策略 (config.xun -> containers)",
         lbl_fld_cnet: "默认容器网络",
         lbl_fld_chip: "默认端口绑定 IP",
@@ -1116,6 +1176,12 @@ pub fn apply_desktop_language(m $&DesktopUI, s $&widgets.Screen, setting &string
     try_set_text(s, m.btn_vm_stop, m.tr.btn_stop_vm + "")
     try_set_text(s, m.btn_sys_prune, m.tr.btn_prune + "")
     try_set_text(s, m.lbl_sec_lang, m.tr.sec_lang + "")
+    try_set_text(s, m.lbl_sec_upd, m.tr.sec_update + "")
+    try_set_text(s, m.lbl_upd_status, m.tr.upd_cur_prefix + core.XUBOX_VERSION + m.tr.upd_idle_hint)
+    d_um := xb_field_dec(m.tr.lbl_fld_upd_mirror + "", "")
+    try_set_field_decoration(s, m.fld_cfg_upd_mirror, &d_um)
+    try_set_text(s, m.btn_upd_check, m.tr.btn_upd_check + "")
+    try_set_text(s, m.btn_upd_apply, m.tr.btn_upd_apply + "")
     try_set_text(s, m.lbl_sec_vm, m.tr.sec_vm + "")
     try_set_text(s, m.lbl_vm_info, m.tr.vm_info_prefix + core.current_host_backend() + m.tr.vm_info_suffix)
     d_rt := xb_field_dec(m.tr.lbl_fld_root + "", "")

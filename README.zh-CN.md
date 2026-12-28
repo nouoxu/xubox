@@ -4,7 +4,7 @@
 
 **使用纯 Xu 语言编写的零 GC、单二进制、跨平台容器引擎与原生桌面端。**
 
-XuBox 是一个兼容 Docker/OCI 标准的容器引擎，基于 [Xu](https://xulang.org) 语言（`v0.21.1+`）构建，面向 **macOS**、**Linux** 与 **Windows**，并提供零 WebView 的原生桌面应用（`XuBox.app`、`XuBox.exe` 及 Linux 桌面端）。
+XuBox 是一个兼容 Docker/OCI 标准的容器引擎，基于 [Xu](https://xulang.org) 语言（`v0.21.2+`）构建，面向 **macOS**、**Linux** 与 **Windows**，并提供零 WebView 的原生桌面应用（`XuBox.app`、`XuBox.exe` 及 Linux 桌面端）。
 
 > 学术论文、协议与技术标准致谢：请参阅 [REFERENCES.md](REFERENCES.md)。
 
@@ -40,7 +40,8 @@ internal/
   runtime/              # Linux FFI 与 @obligation MountObligation、cgroups v2、ioctl 网络、容器、构建、Compose
   cluster/              # 纯 Xu 类 K8s 编排器：清单、调度器、L4 轮询 LB、期望状态协调器
   daemon/               # 纯 Xu initramfs 叠加层、VM 生命周期、宿主机<->VM 配置同步、端口代理、REST API
-  cli/                  # CLI 子命令（run -c、ps、inspect、apply/get/scale/describe/delete/cluster、config）
+  updater/              # 纯 Xu 自更新器（GitHub/镜像源、SHA-256 校验、安全解包、原子替换与回滚）
+  cli/                  # CLI 子命令（run -c、ps、inspect、update、self-update、apply/get/scale/cluster、config）
   desktop/              # 原生零 WebView Ocean-Slate 桌面工作台（辅助、模型、布局、事件、i18n、应用）
   selftest/             # 离线自测、无头 UI PNG 导出与真实 micro-VM 端到端验证套件
 ```

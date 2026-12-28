@@ -1,6 +1,7 @@
 @internal/selftest
 
 #archive/tar
+#archive/zip
 #compress/gzip
 #crypto/sha256
 #encoding/json
@@ -10,6 +11,7 @@
 #internal/desktop
 #internal/oci
 xrt #internal/runtime
+#internal/updater
 #internal/vmm
 #net
 #net/http
@@ -627,6 +629,11 @@ fn test_hostless_desktop_ui(tmp_root &string, dump_ui_dir &string) bool {
         screen.dispose()
         << false
     }
+    _ := screen.set_value(m.fld_cfg_upd_mirror, "https://mirror.update.example.com/xubox") >>> (e) {
+        eprintln(e.msg())
+        screen.dispose()
+        << false
+    }
     _ := desktop.save_desktop_settings($&m, $&screen) >>> (e) {
         eprintln(e.msg())
         screen.dispose()
@@ -642,7 +649,8 @@ fn test_hostless_desktop_ui(tmp_root &string, dump_ui_dir &string) bool {
                reloaded.default_memory_bytes == 268435456 &&
                reloaded.default_cpus_milli == 1500 &&
                reloaded.log_max_bytes == 20971520 &&
-               reloaded.container_dns.len == 2 && reloaded.container_dns[0] == "223.5.5.5"
+               reloaded.container_dns.len == 2 && reloaded.container_dns[0] == "223.5.5.5" &&
+               reloaded.update_mirror == "https://mirror.update.example.com/xubox"
     reloaded.registry_mirrors = []string{}
     reloaded.registry_mirror = ""
     _ := core.try_save_engine_config(&cfg_root_s, &reloaded)
@@ -1844,6 +1852,333 @@ fn test_v020_xu_native_features(tmp_root &string) bool {
     << st_ok(ext2_ok && vmm.vio_mmio_read($&rw_dev, 0x010, 4) == 512 && cap_lo == 131072 && io_ok, "Pure-Xu sparse ext2 formatter, RW VirtIO-Blk (FLUSH) & cgroups v2 io.max parser")
 }
 
+fn make_fake_host_binary(target &string, tag_byte int) string {
+    $b := []int{}
+    if strings.has_prefix(target, "macos-") {
+        // Mach-O 64 magic: 0xfeedfacf LE
+        b.push(0xcf)
+        b.push(0xfa)
+        b.push(0xed)
+        b.push(0xfe)
+        if *target == "macos-x64" {
+            b.push(0x07)
+        } else {
+            b.push(0x0c)
+        }
+        b.push(0x00)
+        b.push(0x00)
+        b.push(0x01)
+    } else if strings.has_prefix(target, "windows-") {
+        b.push(77) // M
+        b.push(90) // Z
+        while b.len < 0x3c { b.push(0) }
+        b.push(0x40)
+        b.push(0x00)
+        b.push(0x00)
+        b.push(0x00)
+        b.push(80) // P
+        b.push(69) // E
+        b.push(0)
+        b.push(0)
+        if *target == "windows-arm64" {
+            b.push(0x64)
+            b.push(0xaa)
+        } else {
+            b.push(0x64)
+            b.push(0x86)
+        }
+    } else {
+        b.push(0x7f)
+        b.push(69)
+        b.push(76)
+        b.push(70)
+        while b.len < 18 { b.push(0) }
+        if *target == "linux-arm64" { b.push(183) b.push(0) }
+        else if *target == "linux-riscv64" { b.push(243) b.push(0) }
+        else if *target == "linux-loongarch64" { b.push(258 & 255) b.push(1) }
+        else { b.push(62) b.push(0) }
+    }
+    while b.len < 128 { b.push(tag_byte & 255) }
+    << string_from_bytes(b)
+}
+
+fn mock_update_server_worker(
+    lfd int,
+    ver string,
+    target string,
+    archive_name string,
+    good_archive string,
+    bad_archive string,
+    sums_txt string,
+    stop_ch chan int
+) {
+    rel_json := "{\"tag_name\":\"v" + ver + "\",\"assets\":[]}"
+    while true {
+        select {
+            _ := <- stop_ch {
+                core.try_net_close(lfd)
+                <<
+            }
+            else { }
+        }
+        fd := core.try_net_accept(lfd)
+        if fd < 0 { <- }
+        raw := core.try_net_read(fd, 4096)
+        $line0 := raw + ""
+        nl := strings.index_of(&raw, "\r\n")
+        if nl >= 0 { line0 = raw[0:nl] }
+        toks := strings.fields(&line0)
+        $path := "/"
+        if toks.len >= 2 { path = toks[1] + "" }
+        if path == "/__stop" {
+            ok_s := "bye"
+            _ := core.try_http_write(fd, 200, "text/plain", &ok_s)
+            core.try_net_close(fd)
+            core.try_net_close(lfd)
+            <<
+        }
+        if path == "/latest" {
+            _ := core.try_http_write(fd, 200, "application/json", &rel_json)
+        } else if path == "/download/v" + ver + "/SHA256SUMS.txt" {
+            _ := core.try_http_write(fd, 200, "text/plain", &sums_txt)
+        } else if path == "/download/v" + ver + "/" + archive_name {
+            _ := core.try_http_write(fd, 200, "application/octet-stream", &good_archive)
+        } else if path == "/bad/latest" {
+            _ := core.try_http_write(fd, 200, "application/json", &rel_json)
+        } else if path == "/bad/download/v" + ver + "/SHA256SUMS.txt" {
+            _ := core.try_http_write(fd, 200, "text/plain", &sums_txt)
+        } else if path == "/bad/download/v" + ver + "/" + archive_name {
+            _ := core.try_http_write(fd, 200, "application/octet-stream", &bad_archive)
+        } else {
+            nf := "not found: " + target + " " + path
+            _ := core.try_http_write(fd, 404, "text/plain", &nf)
+        }
+        core.try_net_close(fd)
+    }
+}
+
+fn try_validate_upd_url_ok(u &string) bool {
+    _ := updater.validate_update_url(u, false) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn try_build_zip_archive(en &string, data &string) string {
+    $zw := zip.new_writer()
+    _ := zw.write_file(en, data) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+    _ := zw.close() >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+    << zw.bytes()
+}
+
+fn try_build_targz_archive(en &string, data &string) string {
+    $tw := tar.new_writer()
+    _ := tw.write_file(en, data, 493) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+    _ := tw.close() >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+    tb := tw.bytes()
+    << gzip.compress(&tb) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+fn try_http_get_quiet(url_s string) {
+    $hc := http.new_client()
+    hc.set_timeout(2 * 1000000000)
+    _ := hc.get(url_s) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn try_perform_upd_ok(
+    cfg &core.EngineConfig,
+    url_ov &string,
+    install_dir &string,
+    err_out $&string
+) bool {
+    empty := ""
+    _ := updater.perform_self_update(cfg, &empty, url_ov, install_dir, false, false, false, false) >>> (e) {
+        *err_out = e.msg()
+        << false
+    }
+    << true
+}
+
+fn test_updater_and_container_update(tmp_root &string) bool {
+    // 1. Semver comparison & target triple mapping
+    v020 := "0.2.0"
+    v030 := "0.3.0"
+    v030v := "v0.3.0"
+    v030rc := "0.3.0-rc.1"
+    v099 := "0.9.9"
+    v0100 := "0.10.0"
+    sem_ok := updater.compare_semver(&v020, &v030) < 0 &&
+              updater.compare_semver(&v030, &v030v) == 0 &&
+              updater.compare_semver(&v030rc, &v030) < 0 &&
+              updater.compare_semver(&v0100, &v099) > 0 &&
+              updater.current_target_triple().len > 0
+    if !st_ok(sem_ok, "Updater semver comparison matrix & target triple") { << false }
+
+    // 2. Refuse insecure remote HTTP URLs, allow loopback & HTTPS
+    bad_http := "http://evil.example.com/releases"
+    good_https := "https://github.com/xulang-org/xubox/releases"
+    good_loop := "http://127.0.0.1:18080/releases"
+    u_bad_ok := !try_validate_upd_url_ok(&bad_http)
+    u_good_ok := try_validate_upd_url_ok(&good_https) && try_validate_upd_url_ok(&good_loop)
+    if !st_ok(u_bad_ok && u_good_ok, "Updater rejects insecure remote HTTP and allows HTTPS/loopback") { << false }
+
+    // 3. Build valid host-target archive (.tar.gz / .zip) + mock release HTTP server
+    tgt := updater.current_target_triple()
+    ver := "9.9.9"
+    arch_name := updater.cli_archive_for(&ver, &tgt)
+    old_bin := make_fake_host_binary(&tgt, 0x41)
+    new_bin := make_fake_host_binary(&tgt, 0x5A)
+    $bin_name := "xubox"
+    if strings.has_prefix(&tgt, "windows-") { bin_name = "xubox.exe" }
+    en := "xubox-" + ver + "-" + tgt + "/" + bin_name
+    $good_arch := ""
+    if strings.has_suffix(&arch_name, ".zip") {
+        good_arch = try_build_zip_archive(&en, &new_bin)
+    } else {
+        good_arch = try_build_targz_archive(&en, &new_bin)
+    }
+    bad_arch := good_arch + "CORRUPT"
+    good_sha := strings.to_lower(&sha256.sum256(good_arch + ""))
+    sums_txt := good_sha + "  " + arch_name + "\n"
+
+    $ln := net.listen_on("tcp", "127.0.0.1:0") >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    srv_addr := ln.addr()
+    lfd := ln.detach_fd()
+    stop_ch := chan int{cap: 1}
+    xu mock_update_server_worker(lfd, ver + "", tgt + "", arch_name + "", good_arch + "", bad_arch + "", sums_txt + "", stop_ch)
+
+    upd_sub := "upd_root"
+    upd_root := core.path_join2(tmp_root, &upd_sub)
+    inst_sub := "upd_bin"
+    inst_dir := core.path_join2(tmp_root, &inst_sub)
+    _ := core.try_mkdir_all(&upd_root)
+    _ := core.try_mkdir_all(&inst_dir)
+    dst_bin := core.path_join2(&inst_dir, &bin_name)
+    _ := os.write(dst_bin + "", old_bin + "") >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    cfg := core.default_engine_config(upd_root + "")
+
+    base_url := "http://" + srv_addr
+    bad_url := "http://" + srv_addr + "/bad"
+    empty := ""
+    info := updater.check_for_update(&cfg, &empty, &base_url, false, false) >>> (e) {
+        eprintln("check_for_update failed: " + e.msg())
+        << false
+    }
+    chk_ok := info.update_available && info.latest_version == ver && info.expected_sha256 == good_sha
+    if !st_ok(chk_ok, "Updater check_for_update discovers v9.9.9 & SHA-256 from mirror") { << false }
+
+    // Tampered archive MUST fail SHA-256 check and leave existing binary intact
+    $tamper_err := ""
+    tamper_ran := try_perform_upd_ok(&cfg, &bad_url, &inst_dir, $&tamper_err)
+    after_tamper := core.try_read_str(&dst_bin)
+    if !st_ok(!tamper_ran && strings.contains(&tamper_err, "SHA-256") && after_tamper == old_bin, "Updater rejects tampered archive before extraction") { << false }
+
+    // Valid archive atomically replaces binary + creates .prev backup + rollback restores bit-for-bit
+    $upd_err := ""
+    upd_ok := try_perform_upd_ok(&cfg, &base_url, &inst_dir, $&upd_err)
+    if !upd_ok { eprintln("perform_self_update error: " + upd_err) }
+    after_upd := core.try_read_str(&dst_bin)
+    prev_p := dst_bin + ".prev"
+    prev_bytes := core.try_read_str(&prev_p)
+    if !st_ok(upd_ok && after_upd == new_bin && prev_bytes == old_bin, "Updater atomically replaces binary & writes .prev backup") { << false }
+
+    rb_path := updater.rollback_self_update(&inst_dir) >>> (e) {
+        eprintln("rollback failed: " + e.msg())
+        << false
+    }
+    after_rb := core.try_read_str(&dst_bin)
+    if !st_ok(rb_path == dst_bin && after_rb == old_bin, "Updater --rollback restores previous binary bit-for-bit") { << false }
+
+    // Stop mock update server cleanly
+    try_http_get_quiet(base_url + "/__stop")
+
+    // 4. Container live resource update (`xubox update` + `POST /containers/<id>/update`)
+    cu_sub := "ctr_update_root"
+    cu_root := core.path_join2(tmp_root, &cu_sub)
+    _ := core.ensure_store_dirs(&cu_root) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    $sp := core.empty_container_spec()
+    sp.id = "updctr000001"
+    sp.name = "web-upd"
+    sp.image = "nginx:alpine-slim"
+    sp.restart_policy = "no"
+    sp.limits.memory_bytes = 134217728
+    _ := core.try_mkdir_all(&(cu_root + "/containers/updctr000001"))
+    _ := core.try_save_container_spec(&cu_root, &sp)
+    _ := core.try_save_container_state(&cu_root, &core.empty_container_state("updctr000001"))
+
+    $ureq := core.empty_container_update_req()
+    ureq.has_memory = true
+    ureq.memory_bytes = 268435456
+    ureq.has_cpus = true
+    ureq.cpus_milli = 1500
+    ureq.has_pids = true
+    ureq.pids_limit = 256
+    ureq.has_io_read = true
+    ureq.io_read_bps = 10485760
+    ureq.has_restart = true
+    ureq.restart_policy = "unless-stopped"
+    cname := "web-upd"
+    upd_sp := xrt.update_container_resources(&cu_root, &cname, &ureq) >>> (e) {
+        eprintln("update_container_resources failed: " + e.msg())
+        << false
+    }
+    rl_sp := core.try_load_container_spec(&cu_root, &upd_sp.id)
+    local_cu_ok := rl_sp.limits.memory_bytes == 268435456 &&
+                   rl_sp.limits.cpus_milli == 1500 &&
+                   rl_sp.limits.pids_limit == 256 &&
+                   rl_sp.limits.io_read_bps == 10485760 &&
+                   rl_sp.restart_policy == "unless-stopped"
+    if !st_ok(local_cu_ok, "Container update_container_resources persists limits & restart policy") { << false }
+
+    // Test daemon POST /containers/<id>/update route
+    d_ready := chan string{cap: 1}
+    d_stop := chan int{cap: 1}
+    xu daemon_bg_helper(cu_root + "", "127.0.0.1:0", d_ready, d_stop)
+    d_addr := <- d_ready
+    $dc := http.new_client()
+    dc.set_timeout(3 * 1000000000)
+    ubody := "{\"HasMemory\":true,\"MemoryBytes\":536870912,\"HasRestart\":true,\"RestartPolicy\":\"on-failure:5\"}"
+    uresp := dc.do_extra("POST", "http://" + d_addr + "/containers/web-upd/update", "Content-Type: application/json\r\n", &ubody) >>> (e) {
+        eprintln("POST /containers/web-upd/update failed: " + e.msg())
+        d_stop <- 1
+        core.wake_tcp_listener(&d_addr)
+        << false
+    }
+    rl_sp2 := core.try_load_container_spec(&cu_root, &upd_sp.id)
+    api_cu_ok := uresp.status_code() == 200 && rl_sp2.limits.memory_bytes == 536870912 && rl_sp2.restart_policy == "on-failure:5"
+    d_stop <- 1
+    core.wake_tcp_listener(&d_addr)
+    << st_ok(api_cu_ok, "Daemon POST /containers/<id>/update applies & persists changes")
+}
+
 pub fn run_selftest(with_vm bool, dump_ui_dir string) int {
     $base_tmp := os.temp_dir()
     if base_tmp.len == 0 { base_tmp = "/tmp" }
@@ -1862,6 +2197,7 @@ pub fn run_selftest(with_vm bool, dump_ui_dir string) int {
     if !test_security_hardening(&tmp_root) { ok = false }
     if !test_ha_and_concurrency(&tmp_root) { ok = false }
     if !test_v020_xu_native_features(&tmp_root) { ok = false }
+    if !test_updater_and_container_update(&tmp_root) { ok = false }
     if !test_hostless_desktop_ui(&tmp_root, &dump_ui_dir) { ok = false }
 
     _ := core.try_remove_all(&tmp_root)

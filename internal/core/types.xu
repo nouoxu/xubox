@@ -3,7 +3,7 @@
 #strconv
 #strings
 
-pub const XUBOX_VERSION = "0.2.0"
+pub const XUBOX_VERSION = "0.3.0"
 
 pub const XUBOX_DOCKER_API_VERSION = "1.45"
 
@@ -282,6 +282,7 @@ pub struct EngineConfig {
     pub default_no_new_privs bool
     pub default_seccomp string
     pub api_token string
+    pub update_mirror string
 }
 
 pub struct ClusterRowSummary {
@@ -345,6 +346,38 @@ pub fn empty_local_image() LocalImage {
         created: "",
         signed: false,
         config: empty_image_config()
+    }
+}
+
+pub struct ContainerUpdateReq {
+    pub has_memory bool
+    pub memory_bytes int
+    pub has_cpus bool
+    pub cpus_milli int
+    pub has_pids bool
+    pub pids_limit int
+    pub has_io_read bool
+    pub io_read_bps int
+    pub has_io_write bool
+    pub io_write_bps int
+    pub has_restart bool
+    pub restart_policy string
+}
+
+pub fn empty_container_update_req() ContainerUpdateReq {
+    << ContainerUpdateReq{
+        has_memory: false,
+        memory_bytes: 0,
+        has_cpus: false,
+        cpus_milli: 0,
+        has_pids: false,
+        pids_limit: 0,
+        has_io_read: false,
+        io_read_bps: 0,
+        has_io_write: false,
+        io_write_bps: 0,
+        has_restart: false,
+        restart_policy: ""
     }
 }
 
@@ -643,6 +676,7 @@ pub fn clone_engine_config(c &EngineConfig) EngineConfig {
         allow_host_root_mounts: c.allow_host_root_mounts,
         default_no_new_privs: c.default_no_new_privs,
         default_seccomp: c.default_seccomp + "",
-        api_token: c.api_token + ""
+        api_token: c.api_token + "",
+        update_mirror: c.update_mirror + ""
     }
 }

@@ -83,7 +83,8 @@ pub fn default_engine_config(root string) EngineConfig {
         allow_host_root_mounts: false,
         default_no_new_privs: true,
         default_seccomp: "default",
-        api_token: os.getenv("XUBOX_API_TOKEN")
+        api_token: os.getenv("XUBOX_API_TOKEN"),
+        update_mirror: strings.trim_space(&os.getenv("XUBOX_UPDATE_MIRROR"))
     }
 }
 
@@ -316,6 +317,18 @@ pub fn parse_engine_config_doc(raw &string, base &EngineConfig) EngineConfig {
         }
     }
     cfg.proxy = xun_get_str(&doc, rt, "proxy", cfg.proxy + "")
+    if doc.get(rt, "update_mirror") >= 0 {
+        um_raw := strings.trim_space(&xun_get_str(&doc, rt, "update_mirror", ""))
+        if um_raw.len > 0 {
+            cfg.update_mirror = normalize_mirror_url(&um_raw, false)
+        } else {
+            cfg.update_mirror = ""
+        }
+    }
+    env_um := strings.trim_space(&os.getenv("XUBOX_UPDATE_MIRROR"))
+    if cfg.update_mirror.len == 0 && env_um.len > 0 {
+        cfg.update_mirror = normalize_mirror_url(&env_um, false)
+    }
     cfg.vm_cpus = xun_get_int(&doc, rt, "vm_cpus", cfg.vm_cpus)
     if cfg.vm_cpus < 1 { cfg.vm_cpus = 1 }
     if cfg.vm_cpus > 16 { cfg.vm_cpus = 16 }
@@ -441,6 +454,7 @@ pub fn save_engine_config(root &string, cfg &EngineConfig) int {
     am_node := d.add_list(rt, "alpine_mirrors")
     for i in 0:amirrors.len { _ := d.push_str(am_node, amirrors[i] + "") }
     _ := d.add_str(rt, "proxy", cfg.proxy + "")
+    _ := d.add_str(rt, "update_mirror", cfg.update_mirror + "")
     _ := d.add_int(rt, "vm_cpus", cfg.vm_cpus)
     _ := d.add_int(rt, "vm_memory_mb", cfg.vm_memory_mb)
     _ := d.add_int(rt, "vm_disk_gb", cfg.vm_disk_gb)

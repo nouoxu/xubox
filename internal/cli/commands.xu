@@ -6,6 +6,7 @@
 #internal/daemon
 #internal/oci
 xrt #internal/runtime
+#internal/updater
 #os
 #path/filepath
 #strconv
@@ -44,6 +45,8 @@ pub fn print_help() {
     println("  xubox sign|verify <image>           Hybrid Ed25519 + ML-DSA-65 PQ image signing")
     println("  xubox security                      Show active anti-privilege-escalation posture")
     println("  xubox config [show|path|set <k> <v>|set-mirrors|add-mirror|clear-mirrors|init] Manage config.xun")
+    println("  xubox update [opts] <id...>         Live-update container CPU/memory/PIDs/IO/restart policy")
+    println("  xubox self-update [--check|--rollback] Check & install verified XuBox CLI/VM/Desktop updates")
     println("  xubox machine init|start|stop|status Manage built-in pure-Xu Linux micro-VM")
     println("  xubox serve [--listen addr] [--unix sock] Start Docker-compatible daemon API")
     println("  xubox selftest [--with-vm]          Run offline (or live micro-VM) verification")
@@ -796,6 +799,10 @@ fn cmd_config(args &[]string, cfg_in &core.EngineConfig) int {
             if ap > 0 && ap <= 65535 { cfg.api_port = ap }
         } else if key == "proxy" {
             cfg.proxy = val
+        } else if key == "update_mirror" {
+            t := strings.trim_space(&val)
+            if t.len == 0 { cfg.update_mirror = "" }
+            else { cfg.update_mirror = core.normalize_mirror_url(&t, false) }
         } else if key == "security.allow_privileged" {
             cfg.allow_privileged = strings.to_lower(&val) == "true" || val == "1"
         } else if key == "security.allow_host_network" {
@@ -958,6 +965,231 @@ fn cmd_serve(args &[]string, cfg &core.EngineConfig) int {
     << 0
         }
 
+fn cmd_self_update(args &[]string, cfg &core.EngineConfig) int {
+    $check_only := false
+    $want_desktop := false
+    $restart_vm := false
+    $rollback := false
+    $force := false
+    $allow_http := false
+    $as_json := false
+    $req_ver := ""
+    $url_ov := ""
+    $install_dir := ""
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--self" {
+            // Explicit self-update alias when invoked as `xubox update --self`
+        } else if a == "--check" || a == "-c" { check_only = true }
+        else if a == "--desktop" { want_desktop = true }
+        else if a == "--restart-vm" { restart_vm = true }
+        else if a == "--rollback" { rollback = true }
+        else if a == "--force" || a == "-f" { force = true }
+        else if a == "--allow-insecure-http" { allow_http = true }
+        else if a == "--json" { as_json = true }
+        else if a == "--version" { req_ver = cli_next(args, $&i) }
+        else if a == "--url" || a == "--mirror" { url_ov = cli_next(args, $&i) }
+        else if a == "--install-dir" { install_dir = cli_next(args, $&i) }
+        else {
+            eprintln("unknown self-update flag: " + a)
+            eprintln("usage: xubox self-update [--check] [--version vX.Y.Z] [--url mirror] [--install-dir dir] [--desktop] [--restart-vm] [--rollback] [--force] [--json]")
+            << 1
+        }
+        i += 1
+    }
+
+    if rollback {
+        restored := updater.rollback_self_update(&install_dir) >>> (e) {
+            eprintln("rollback failed: " + e.msg())
+            << 1
+        }
+        if as_json {
+            println("{\"rolled_back\":true,\"install_path\":" + json.quote(&restored) + "}")
+        } else {
+            println("Rolled back XuBox binary from backup: " + restored)
+        }
+        << 0
+    }
+
+    if check_only {
+        info := updater.check_for_update(cfg, &req_ver, &url_ov, want_desktop, allow_http) >>> (e) {
+            eprintln("update check failed: " + e.msg())
+            << 1
+        }
+        if as_json {
+            println(updater.encode_update_info_json(&info))
+        } else {
+            println("Current version: " + info.current_version)
+            println("Latest version:  " + info.latest_version + " (" + info.tag + ")")
+            println("Target:          " + info.target)
+            println("Source:          " + info.source)
+            println("Archive:         " + info.archive_name)
+            println("SHA-256:         " + info.expected_sha256)
+            if info.update_available {
+                println("Status:          update available — run 'xubox self-update' to install")
+            } else {
+                println("Status:          up to date")
+            }
+        }
+        << 0
+    }
+
+    res := updater.perform_self_update(cfg, &req_ver, &url_ov, &install_dir, want_desktop, force, restart_vm, allow_http) >>> (e) {
+        emsg := e.msg()
+        if strings.has_prefix(&emsg, "already up to date") && !as_json {
+            println(emsg)
+            << 0
+        }
+        eprintln("self-update failed: " + emsg)
+        << 1
+    }
+    if as_json {
+        println(updater.encode_update_apply_json(&res))
+    } else {
+        println("Updated XuBox " + res.from_version + " -> " + res.to_version + " (" + res.target + ")")
+        println("  Installed: " + res.install_path)
+        if res.backup_path.len > 0 {
+            println("  Backup:    " + res.backup_path + " (restore via 'xubox self-update --rollback')")
+        }
+        if res.guest_updated { println("  Guest VM:  companion Linux micro-VM binary updated") }
+        if res.desktop_updated { println("  Desktop:   native desktop bundle updated") }
+        if res.vm_restarted { println("  VM Reload: micro-VM restarted with updated initrd") }
+        println("  SHA-256:   " + res.sha256)
+    }
+    << 0
+}
+
+fn cmd_update_dispatch(args &[]string, cfg &core.EngineConfig) int {
+    if args.len < 3 {
+        << cmd_self_update(args, cfg)
+    }
+    for i in 2:args.len {
+        a := args[i] + ""
+        if a == "--self" || a == "--check" || a == "-c" || a == "--version" ||
+           a == "--url" || a == "--mirror" || a == "--install-dir" ||
+           a == "--desktop" || a == "--restart-vm" || a == "--rollback" ||
+           a == "--force" || a == "-f" || a == "--allow-insecure-http" || a == "--json" {
+            << cmd_self_update(args, cfg)
+        }
+    }
+
+    $ureq := core.empty_container_update_req()
+    $targets := []string{}
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "-m" || a == "--memory" {
+            mv := cli_next(args, $&i)
+            ureq.has_memory = true
+            if mv == "0" || strings.to_lower(&mv) == "unlimited" {
+                ureq.memory_bytes = 0
+            } else {
+                ureq.memory_bytes = core.parse_byte_size(&mv) >>> (e) {
+                    eprintln(e.msg())
+                    << 1
+                }
+            }
+        } else if a == "--cpus" {
+            cv := cli_next(args, $&i)
+            ureq.has_cpus = true
+            if cv == "0" {
+                ureq.cpus_milli = 0
+            } else {
+                ureq.cpus_milli = core.parse_cpus_milli(&cv) >>> (e) {
+                    eprintln(e.msg())
+                    << 1
+                }
+            }
+        } else if a == "--pids-limit" {
+            pv := cli_next(args, $&i)
+            ureq.has_pids = true
+            ureq.pids_limit = core.try_atoi(&pv, 0)
+        } else if a == "--io-read-bps" {
+            rv := cli_next(args, $&i)
+            ureq.has_io_read = true
+            if rv == "0" { ureq.io_read_bps = 0 }
+            else {
+                ureq.io_read_bps = core.parse_byte_size(&rv) >>> (e) {
+                    eprintln(e.msg())
+                    << 1
+                }
+            }
+        } else if a == "--io-write-bps" {
+            wv := cli_next(args, $&i)
+            ureq.has_io_write = true
+            if wv == "0" { ureq.io_write_bps = 0 }
+            else {
+                ureq.io_write_bps = core.parse_byte_size(&wv) >>> (e) {
+                    eprintln(e.msg())
+                    << 1
+                }
+            }
+        } else if a == "--restart" {
+            ureq.has_restart = true
+            ureq.restart_policy = cli_next(args, $&i)
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("unknown update flag: " + a)
+            << 1
+        } else {
+            targets.push(a)
+        }
+        i += 1
+    }
+    if targets.len == 0 {
+        eprintln("usage: xubox update [-m mem] [--cpus N] [--pids-limit N] [--io-read-bps B] [--io-write-bps B] [--restart policy] <container...>")
+        << 1
+    }
+    if !ureq.has_memory && !ureq.has_cpus && !ureq.has_pids &&
+       !ureq.has_io_read && !ureq.has_io_write && !ureq.has_restart {
+        eprintln("no update option specified (use -m, --cpus, --pids-limit, --io-read-bps, --io-write-bps, or --restart; or run 'xubox self-update')")
+        << 1
+    }
+    $rc := 0
+    for ti in 0:targets.len {
+        tq := targets[ti] + ""
+        if const @target_os == "linux" {
+            sp := xrt.update_container_resources(&cfg.root_dir, &tq, &ureq) >>> (e) {
+                eprintln("update failed (" + tq + "): " + e.msg())
+                rc = 1
+                ->
+            }
+            println(core.short_id(&sp.id) + " (" + sp.name + ")")
+        } else {
+            _ := ensure_vm_ready(cfg) >>> (e) {
+                eprintln(e.msg())
+                << 1
+            }
+            body := "{\"HasMemory\":" + core.bool_to_str(ureq.has_memory) +
+                    ",\"MemoryBytes\":" + strconv.itoa(ureq.memory_bytes) +
+                    ",\"HasCpus\":" + core.bool_to_str(ureq.has_cpus) +
+                    ",\"CpusMilli\":" + strconv.itoa(ureq.cpus_milli) +
+                    ",\"HasPids\":" + core.bool_to_str(ureq.has_pids) +
+                    ",\"PidsLimit\":" + strconv.itoa(ureq.pids_limit) +
+                    ",\"HasIoRead\":" + core.bool_to_str(ureq.has_io_read) +
+                    ",\"IoReadBps\":" + strconv.itoa(ureq.io_read_bps) +
+                    ",\"HasIoWrite\":" + core.bool_to_str(ureq.has_io_write) +
+                    ",\"IoWriteBps\":" + strconv.itoa(ureq.io_write_bps) +
+                    ",\"HasRestart\":" + core.bool_to_str(ureq.has_restart) +
+                    ",\"RestartPolicy\":" + json.quote(&ureq.restart_policy) + "}"
+            resp := daemon.vm_http_post_json(cfg, "/containers/" + tq + "/update", &body) >>> (e) {
+                eprintln("update failed (" + tq + "): " + e.msg())
+                rc = 1
+                ->
+            }
+            if resp.status_code() != 200 {
+                eprintln("update failed (" + tq + ", HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+                rc = 1
+                ->
+            }
+            $loc_err := ""
+            _ := xrt.try_update_container_resources(&cfg.root_dir, &tq, &ureq, $&loc_err)
+            println(tq)
+        }
+    }
+    << rc
+}
+
 pub fn run_cli(args &[]string) int {
     sub := args[1] + ""
     if sub == "help" || sub == "--help" || sub == "-h" {
@@ -973,6 +1205,8 @@ pub fn run_cli(args &[]string) int {
     cfg := core.load_engine_config(root)
 
     if sub == "config" { << cmd_config(args, &cfg) }
+    if sub == "self-update" || sub == "selfupdate" || sub == "upgrade" { << cmd_self_update(args, &cfg) }
+    if sub == "update" { << cmd_update_dispatch(args, &cfg) }
     if sub == "security" { << cmd_security(&cfg) }
     if sub == "apply" { << cmd_apply(args, &cfg) }
     if sub == "get" { << cmd_get(args, &cfg) }

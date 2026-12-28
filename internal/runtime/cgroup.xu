@@ -1,6 +1,7 @@
 @internal/runtime
 
 #internal/core
+#os
 #strconv
 #strings
 
@@ -77,6 +78,40 @@ fn cgroup_apply_io_max(cg &string, rbps int, wbps int) {
             _ := core.try_write_str(&p_io, &rule)
         }
     }
+}
+
+pub fn cgroup_update_live(id &string, limits &core.ResourceLimits) int {
+    if const @target_os != "linux" {
+        _ := id
+        _ := limits
+        << 0
+    }
+    cg := cgroup_dir_for(id)
+    if !os.is_dir(cg + "") {
+        << 0
+    }
+    p_m := cg + "/memory.max"
+    $v_m := "max"
+    if limits.memory_bytes > 0 { v_m = strconv.itoa(limits.memory_bytes) }
+    _ := core.try_write_str(&p_m, &v_m)
+
+    p_c := cg + "/cpu.max"
+    $v_c := "max 100000"
+    if limits.cpus_milli > 0 {
+        v_c = strconv.itoa(limits.cpus_milli * 100) + " 100000"
+    }
+    _ := core.try_write_str(&p_c, &v_c)
+
+    $eff_pids := limits.pids_limit
+    if eff_pids <= 0 { eff_pids = 4096 }
+    p_p := cg + "/pids.max"
+    v_p := strconv.itoa(eff_pids)
+    _ := core.try_write_str(&p_p, &v_p)
+
+    if limits.io_read_bps > 0 || limits.io_write_bps > 0 {
+        cgroup_apply_io_max(&cg, limits.io_read_bps, limits.io_write_bps)
+    }
+    << 0
 }
 
 pub fn cgroup_cleanup(id &string) {

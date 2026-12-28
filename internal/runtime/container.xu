@@ -1001,6 +1001,73 @@ pub fn linux_stop_container(root &string, query &string, force bool) int {
     << 0
 }
 
+fn is_valid_restart_policy(p &string) bool {
+    t := strings.to_lower(&strings.trim_space(p))
+    if t == "no" || t == "always" || t == "unless-stopped" || t == "on-failure" {
+        << true
+    }
+    if strings.has_prefix(&t, "on-failure:") {
+        num_s := strings.trim_space(&t[11:t.len])
+        if num_s.len == 0 { << false }
+        n := core.try_atoi(&num_s, -1)
+        << n >= 0
+    }
+    << false
+}
+
+pub fn update_container_resources(root &string, query &string, req &core.ContainerUpdateReq) core.ContainerSpec {
+    if req.has_restart && !is_valid_restart_policy(&req.restart_policy) {
+        >> errors.new("invalid restart policy '" + req.restart_policy + "' (expected no|always|unless-stopped|on-failure[:N])")
+    }
+    if req.has_memory && req.memory_bytes < 0 {
+        >> errors.new("memory limit cannot be negative")
+    }
+    if req.has_cpus && req.cpus_milli < 0 {
+        >> errors.new("cpu limit cannot be negative")
+    }
+    if req.has_pids && req.pids_limit < 0 {
+        >> errors.new("pids limit cannot be negative")
+    }
+    lsub := "containers/store.lock"
+    lpath := core.path_join2(root, &lsub)
+    lk := core.acquire_store_lock(lpath) >>>
+    id := core.find_container_id(root, query) >>> (e) {
+        lk.release()
+        >> e
+    }
+    $sp := core.load_container_spec(root, &id) >>> (e) {
+        lk.release()
+        >> e
+    }
+    if req.has_memory { sp.limits.memory_bytes = req.memory_bytes }
+    if req.has_cpus { sp.limits.cpus_milli = req.cpus_milli }
+    if req.has_pids { sp.limits.pids_limit = req.pids_limit }
+    if req.has_io_read { sp.limits.io_read_bps = req.io_read_bps }
+    if req.has_io_write { sp.limits.io_write_bps = req.io_write_bps }
+    if req.has_restart {
+        sp.restart_policy = strings.to_lower(&strings.trim_space(&req.restart_policy))
+    }
+    _ := core.save_container_spec(root, &sp) >>> (e) {
+        lk.release()
+        >> e
+    }
+    lk.release()
+    if const @target_os == "linux" {
+        st := core.load_container_state(root, &id)
+        if st.status == core.CTR_RUNNING {
+            _ := cgroup_update_live(&id, &sp.limits)
+        }
+    }
+    << sp
+}
+
+pub fn try_update_container_resources(root &string, query &string, req &core.ContainerUpdateReq, err_out $&string) core.ContainerSpec {
+    << update_container_resources(root, query, req) >>> (e) {
+        *err_out = e.msg()
+        << core.empty_container_spec()
+    }
+}
+
 pub fn linux_remove_container(root &string, query &string, force bool) int {
     id := core.find_container_id(root, query) >>>
     st := core.load_container_state(root, &id)

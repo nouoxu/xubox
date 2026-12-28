@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md) | [Website](https://xubox.xulang.org)
 
 **Zero-GC, Single-Binary, Cross-Platform Container Engine & Native Desktop App Written in Pure Xu.**
 
-XuBox is a Docker/OCI-compatible container engine built with the [Xu](https://xulang.org) programming language (`v0.21.1+`), targeting **macOS**, **Linux**, and **Windows** with a native zero-WebView Desktop GUI (`XuBox.app`, `XuBox.exe`, Linux desktop).
+XuBox is a Docker/OCI-compatible container engine built with the [Xu](https://xulang.org) programming language (`v0.21.2+`), targeting **macOS**, **Linux**, and **Windows** with a native zero-WebView Desktop GUI (`XuBox.app`, `XuBox.exe`, Linux desktop).
 
 > Academic papers, protocols, and standards acknowledgments: see [REFERENCES.md](REFERENCES.md).
 
@@ -40,7 +40,8 @@ internal/
   runtime/              # Linux FFI & @obligation MountObligation, cgroups v2, net ioctl, container, build, compose
   cluster/              # Pure-Xu K8s-style orchestrator: manifests, scheduler, L4 round-robin LB, reconciler
   daemon/               # Pure-Xu initramfs overlay, VM lifecycle, host<->VM config sync, port proxy, REST API
-  cli/                  # CLI subcommands (run -c, ps, inspect, apply/get/scale/describe/delete/cluster, config)
+  updater/              # Pure-Xu self-updater (GitHub/mirror, SHA-256 verify, archive extract, atomic swap/rollback)
+  cli/                  # CLI subcommands (run -c, ps, inspect, update, self-update, apply/get/scale/cluster, config)
   desktop/              # Native zero-WebView Ocean-Slate Workbench GUI (helpers, model, layout, events, app)
   selftest/             # Offline, headless UI PNG export & live micro-VMM verification suite
 ```

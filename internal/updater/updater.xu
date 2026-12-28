@@ -1,0 +1,1048 @@
+@internal/updater
+
+#archive/tar
+#archive/zip
+#compress/gzip
+#crypto/sha256
+#encoding/json
+#errors
+#internal/core
+#internal/daemon
+#net/http
+#os
+#os/exec
+#path/filepath
+#strconv
+#strings
+
+pub const GITHUB_REPO = "xulang-org/xubox"
+pub const GITHUB_API_BASE = "https://api.github.com/repos/xulang-org/xubox/releases"
+pub const GITHUB_WEB_BASE = "https://github.com/xulang-org/xubox/releases"
+
+const MAX_ARCHIVE_BYTES = 134217728
+const MAX_EXTRACT_ENTRIES = 512
+
+pub struct UpdateInfo {
+    pub current_version string
+    pub latest_version string
+    pub tag string
+    pub target string
+    pub update_available bool
+    pub is_desktop bool
+    pub archive_name string
+    pub archive_url string
+    pub expected_sha256 string
+    pub checksums_url string
+    pub release_url string
+    pub source string
+}
+
+pub struct UpdateApplyResult {
+    pub from_version string
+    pub to_version string
+    pub target string
+    pub install_path string
+    pub backup_path string
+    pub guest_updated bool
+    pub desktop_updated bool
+    pub vm_restarted bool
+    pub sha256 string
+}
+
+pub fn empty_update_info() UpdateInfo {
+    << UpdateInfo{
+        current_version: core.XUBOX_VERSION,
+        latest_version: "",
+        tag: "",
+        target: current_target_triple(),
+        update_available: false,
+        is_desktop: false,
+        archive_name: "",
+        archive_url: "",
+        expected_sha256: "",
+        checksums_url: "",
+        release_url: "",
+        source: ""
+    }
+}
+
+pub fn current_target_triple() string {
+    $os_s := "linux"
+    if const @target_os == "macos" { os_s = "macos" }
+    else if const @target_os == "windows" { os_s = "windows" }
+    $arch_s := "x64"
+    if const @target_arch == "arm64" { arch_s = "arm64" }
+    else if const @target_arch == "x64" { arch_s = "x64" }
+    else if const @target_arch == "riscv64" { arch_s = "riscv64" }
+    else if const @target_arch == "loong64" { arch_s = "loongarch64" }
+    << os_s + "-" + arch_s
+}
+
+pub fn cli_archive_for(ver &string, target &string) string {
+    $ext := ".tar.gz"
+    if strings.has_prefix(target, "windows-") { ext = ".zip" }
+    << "xubox-" + *ver + "-" + *target + ext
+}
+
+pub fn desktop_archive_for(ver &string, target &string) string {
+    if strings.has_prefix(target, "macos-") {
+        << "XuBox-" + *ver + "-" + *target + "-app.tar.gz"
+    }
+    if strings.has_prefix(target, "windows-") {
+        << "XuBox-" + *ver + "-" + *target + "-desktop.zip"
+    }
+    if *target == "linux-x64" || *target == "linux-arm64" {
+        << "XuBox-" + *ver + "-" + *target + "-desktop.tar.gz"
+    }
+    << ""
+}
+
+fn companion_guest_arch(target &string) string {
+    if *target == "macos-arm64" { << "arm64" }
+    if *target == "macos-x64" || strings.has_prefix(target, "windows-") { << "x64" }
+    << ""
+}
+
+fn strip_v_prefix(raw &string) string {
+    $s := strings.trim_space(raw)
+    if strings.has_prefix(&s, "v") || strings.has_prefix(&s, "V") {
+        s = s[1:s.len]
+    }
+    << s
+}
+
+fn parse_semver_core(ver &string, maj $&int, min $&int, pat $&int, pre $&string) bool {
+    $s := strip_v_prefix(ver)
+    if s.len == 0 { << false }
+    plus := strings.index_byte(&s, 43) // '+'
+    if plus >= 0 { s = s[0:plus] }
+    dash := strings.index_byte(&s, 45) // '-'
+    if dash >= 0 {
+        *pre = s[(dash + 1):s.len]
+        s = s[0:dash]
+    } else {
+        *pre = ""
+    }
+    parts := strings.split(&s, ".")
+    if parts.len < 2 || parts.len > 3 { << false }
+    m0 := core.try_atoi(&parts[0], -1)
+    m1 := core.try_atoi(&parts[1], -1)
+    $m2 := 0
+    if parts.len == 3 { m2 = core.try_atoi(&parts[2], -1) }
+    if m0 < 0 || m1 < 0 || m2 < 0 { << false }
+    *maj = m0
+    *min = m1
+    *pat = m2
+    << true
+}
+
+// Returns -1 if a < b, 0 if equal, 1 if a > b.
+pub fn compare_semver(a_raw &string, b_raw &string) int {
+    $am := 0
+    $an := 0
+    $ap := 0
+    $apr := ""
+    $bm := 0
+    $bn := 0
+    $bp := 0
+    $bpr := ""
+    ok_a := parse_semver_core(a_raw, $&am, $&an, $&ap, $&apr)
+    ok_b := parse_semver_core(b_raw, $&bm, $&bn, $&bp, $&bpr)
+    if !ok_a || !ok_b {
+        sa := strip_v_prefix(a_raw)
+        sb := strip_v_prefix(b_raw)
+        if sa == sb { << 0 }
+        if strings.compare(&sa, &sb) < 0 { << -1 }
+        << 1
+    }
+    if am < bm { << -1 }
+    if am > bm { << 1 }
+    if an < bn { << -1 }
+    if an > bn { << 1 }
+    if ap < bp { << -1 }
+    if ap > bp { << 1 }
+    if apr.len == 0 && bpr.len > 0 { << 1 }
+    if apr.len > 0 && bpr.len == 0 { << -1 }
+    if apr == bpr { << 0 }
+    if strings.compare(&apr, &bpr) < 0 { << -1 }
+    << 1
+}
+
+fn is_loopback_http_url(u &string) bool {
+    low := strings.to_lower(u)
+    << strings.has_prefix(&low, "http://127.0.0.1:") ||
+       strings.has_prefix(&low, "http://127.0.0.1/") ||
+       strings.has_prefix(&low, "http://localhost:") ||
+       strings.has_prefix(&low, "http://localhost/") ||
+       strings.has_prefix(&low, "http://[::1]:") ||
+       strings.has_prefix(&low, "http://[::1]/") ||
+       low == "http://127.0.0.1" ||
+       low == "http://localhost" ||
+       low == "http://[::1]"
+}
+
+pub fn validate_update_url(raw &string, allow_insecure_http bool) int {
+    low := strings.to_lower(&strings.trim_space(raw))
+    if strings.has_prefix(&low, "https://") { << 0 }
+    if strings.has_prefix(&low, "http://") {
+        if allow_insecure_http || is_loopback_http_url(&low) { << 0 }
+        >> errors.new("insecure HTTP update URL refused (use https:// or pass --allow-insecure-http): " + *raw)
+    }
+    >> errors.new("unsupported update URL scheme (expected https://): " + *raw)
+}
+
+fn update_http_get(raw_url &string, proxy &string, allow_insecure_http bool, accept_hdr string, timeout_sec int) http.Response {
+    _ := validate_update_url(raw_url, allow_insecure_http) >>>
+    $c := http.new_client()
+    c.set_timeout(timeout_sec * 1000000000)
+    c.set_dial_timeout(12 * 1000000000)
+    c.set_disable_compression(true)
+    if proxy.len > 0 { c.set_proxy(proxy + "") }
+    $hdrs := "User-Agent: XuBox/" + core.XUBOX_VERSION + "\r\n"
+    if accept_hdr.len > 0 {
+        hdrs = hdrs + "Accept: " + accept_hdr + "\r\n"
+    }
+    empty := ""
+    << c.do_extra("GET", raw_url + "", hdrs, &empty) >>>
+}
+
+fn try_http_get_ok(raw_url &string, proxy &string, allow_insecure_http bool, accept_hdr string, timeout_sec int, body_out $&string, err_out $&string) int {
+    r := update_http_get(raw_url, proxy, allow_insecure_http, accept_hdr, timeout_sec) >>> (e) {
+        *err_out = e.msg()
+        << 0
+    }
+    *body_out = r.body()
+    << r.status_code()
+}
+
+fn find_sha256_entry(sums_raw &string, asset_name &string) string {
+    lines := strings.split(sums_raw, "\n")
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len < 66 { -> }
+        hx := strings.to_lower(&ln[0:64])
+        if !core.is_valid_hex_digest(&hx) { -> }
+        rest := strings.trim_space(&ln[64:ln.len])
+        $fname := rest + ""
+        if strings.has_prefix(&fname, "*") {
+            fname = strings.trim_space(&fname[1:fname.len])
+        }
+        if fname == *asset_name || strings.has_suffix(&fname, "/" + *asset_name) {
+            << hx
+        }
+    }
+    << ""
+}
+
+fn discover_version_from_sums(sums_raw &string, target &string) string {
+    lines := strings.split(sums_raw, "\n")
+    $ext := ".tar.gz"
+    if strings.has_prefix(target, "windows-") { ext = ".zip" }
+    suf := "-" + *target + ext
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len < 66 { -> }
+        rest := strings.trim_space(&ln[64:ln.len])
+        $fname := rest + ""
+        if strings.has_prefix(&fname, "*") {
+            fname = strings.trim_space(&fname[1:fname.len])
+        }
+        if strings.has_prefix(&fname, "xubox-") && strings.has_suffix(&fname, suf) {
+            mid := fname[6:(fname.len - suf.len)]
+            if mid.len > 0 && (mid[0] & 255) >= 48 && (mid[0] & 255) <= 57 {
+                << mid
+            }
+        }
+    }
+    << ""
+}
+
+fn parse_tag_from_release_json(raw &string) string {
+    d := json.parse(raw)
+    if !d.ok() || !d.is_dict(d.root()) { << "" }
+    rt := d.root()
+    t := core.json_get_str(&d, rt, "tag_name", "")
+    if t.len > 0 { << strings.trim_space(&t) }
+    << ""
+}
+
+fn parse_asset_url_from_release_json(raw &string, asset_name &string) string {
+    d := json.parse(raw)
+    if !d.ok() || !d.is_dict(d.root()) { << "" }
+    rt := d.root()
+    arr := d.get(rt, "assets")
+    if arr < 0 || !d.is_list(arr) { << "" }
+    for i in 0:d.count(arr) {
+        it := d.at(arr, i)
+        nm := core.json_get_str(&d, it, "name", "")
+        if nm == *asset_name {
+            << core.json_get_str(&d, it, "browser_download_url", "")
+        }
+    }
+    << ""
+}
+
+fn populate_info_assets(
+    info $&UpdateInfo,
+    sums_raw &string,
+    dl_base &string,
+    rel_json &string,
+    want_desktop bool
+) int {
+    ver := strip_v_prefix(&info.tag)
+    if ver.len == 0 {
+        >> errors.new("could not determine release version from " + info.checksums_url)
+    }
+    info.latest_version = ver + ""
+    info.tag = "v" + ver
+    $aname := cli_archive_for(&ver, &info.target)
+    $use_desk := want_desktop
+    if use_desk {
+        dname := desktop_archive_for(&ver, &info.target)
+        if dname.len > 0 && find_sha256_entry(sums_raw, &dname).len == 64 {
+            aname = dname
+        } else {
+            use_desk = false
+        }
+    }
+    info.is_desktop = use_desk
+    info.archive_name = aname + ""
+    digest := find_sha256_entry(sums_raw, &aname)
+    if digest.len != 64 {
+        >> errors.new("SHA256SUMS.txt missing valid SHA-256 entry for " + aname)
+    }
+    info.expected_sha256 = digest
+    $aurl := ""
+    if rel_json.len > 0 {
+        aurl = parse_asset_url_from_release_json(rel_json, &aname)
+    }
+    if aurl.len == 0 {
+        aurl = strings.trim_right(dl_base, "/") + "/" + aname
+    }
+    info.archive_url = aurl
+    info.update_available = compare_semver(&info.current_version, &ver) < 0
+    << 0
+}
+
+pub fn check_for_update(
+    cfg &core.EngineConfig,
+    requested_tag &string,
+    url_override &string,
+    want_desktop bool,
+    allow_insecure_http bool
+) UpdateInfo {
+    $info := empty_update_info()
+    $req_tag := strings.trim_space(requested_tag)
+    if req_tag.len > 0 && !strings.has_prefix(&req_tag, "v") && !strings.has_prefix(&req_tag, "V") {
+        req_tag = "v" + req_tag
+    }
+    $mirror := strings.trim_right(&strings.trim_space(url_override), "/")
+    if mirror.len == 0 {
+        mirror = strings.trim_right(&strings.trim_space(&cfg.update_mirror), "/")
+    }
+    if mirror.len > 0 {
+        _ := validate_update_url(&mirror, allow_insecure_http) >>>
+        info.source = mirror + ""
+        $sums_raw := ""
+        $dl_base := ""
+        $rel_json := ""
+        $api_url := mirror + "/latest"
+        if req_tag.len > 0 { api_url = mirror + "/tags/" + req_tag }
+        $api_body := ""
+        $api_err := ""
+        api_st := try_http_get_ok(&api_url, &cfg.proxy, allow_insecure_http, "application/json", 20, $&api_body, $&api_err)
+        if api_st == 200 && strings.has_prefix(&strings.trim_space(&api_body), "{") {
+            t := parse_tag_from_release_json(&api_body)
+            if t.len > 0 {
+                info.tag = t + ""
+                rel_json = api_body
+                ver := strip_v_prefix(&t)
+                dl_base = mirror + "/download/v" + ver
+                info.checksums_url = parse_asset_url_from_release_json(&rel_json, &"SHA256SUMS.txt")
+                if info.checksums_url.len == 0 {
+                    info.checksums_url = dl_base + "/SHA256SUMS.txt"
+                }
+                info.release_url = mirror + "/tag/" + info.tag
+                $se := ""
+                sst := try_http_get_ok(&info.checksums_url, &cfg.proxy, allow_insecure_http, "text/plain", 25, $&sums_raw, $&se)
+                if sst != 200 || sums_raw.len == 0 {
+                    >> errors.new("failed downloading SHA256SUMS.txt from mirror (" + info.checksums_url + "): HTTP " + strconv.itoa(sst) + " " + se)
+                }
+                _ := populate_info_assets($&info, &sums_raw, &dl_base, &rel_json, want_desktop) >>>
+                << info
+            }
+        }
+        $cand_sums := []string{}
+        $cand_bases := []string{}
+        if req_tag.len > 0 {
+            cand_sums.push(mirror + "/download/" + req_tag + "/SHA256SUMS.txt")
+            cand_bases.push(mirror + "/download/" + req_tag)
+            cand_sums.push(mirror + "/" + req_tag + "/SHA256SUMS.txt")
+            cand_bases.push(mirror + "/" + req_tag)
+        } else {
+            cand_sums.push(mirror + "/latest/download/SHA256SUMS.txt")
+            cand_bases.push(mirror + "/latest/download")
+        }
+        cand_sums.push(mirror + "/SHA256SUMS.txt")
+        cand_bases.push(mirror + "")
+        $last_e := "unreachable"
+        for i in 0:cand_sums.len {
+            $sb := ""
+            $se := ""
+            st := try_http_get_ok(&cand_sums[i], &cfg.proxy, allow_insecure_http, "text/plain", 25, $&sb, $&se)
+            if st == 200 && sb.len >= 66 {
+                sums_raw = sb
+                info.checksums_url = cand_sums[i] + ""
+                dl_base = cand_bases[i] + ""
+                <-
+            }
+            last_e = "HTTP " + strconv.itoa(st) + " " + se
+        }
+        if sums_raw.len == 0 {
+            >> errors.new("failed reading SHA256SUMS.txt from mirror " + mirror + ": " + last_e)
+        }
+        if req_tag.len > 0 {
+            info.tag = req_tag + ""
+        } else {
+            dv := discover_version_from_sums(&sums_raw, &info.target)
+            if dv.len == 0 {
+                >> errors.new("unable to infer release version from " + info.checksums_url)
+            }
+            info.tag = "v" + dv
+        }
+        if strings.has_suffix(&dl_base, "/latest/download") {
+            dl_base = mirror + "/download/" + info.tag
+        }
+        info.release_url = mirror + "/tag/" + info.tag
+        _ := populate_info_assets($&info, &sums_raw, &dl_base, &"", want_desktop) >>>
+        << info
+    }
+
+    // Official GitHub Releases (REST API first, zero-quota direct SHA256SUMS fallback)
+    info.source = "github:" + GITHUB_REPO
+    $api_ep := GITHUB_API_BASE + "/latest"
+    if req_tag.len > 0 { api_ep = GITHUB_API_BASE + "/tags/" + req_tag }
+    $gh_json := ""
+    $gh_err := ""
+    gh_st := try_http_get_ok(&api_ep, &cfg.proxy, allow_insecure_http, "application/vnd.github+json", 20, $&gh_json, $&gh_err)
+    $rel_json := ""
+    if gh_st == 200 && strings.has_prefix(&strings.trim_space(&gh_json), "{") {
+        t := parse_tag_from_release_json(&gh_json)
+        if t.len > 0 {
+            info.tag = t + ""
+            rel_json = gh_json
+        }
+    }
+    $sums_url := GITHUB_WEB_BASE + "/latest/download/SHA256SUMS.txt"
+    if info.tag.len > 0 {
+        sums_url = GITHUB_WEB_BASE + "/download/" + info.tag + "/SHA256SUMS.txt"
+    } else if req_tag.len > 0 {
+        sums_url = GITHUB_WEB_BASE + "/download/" + req_tag + "/SHA256SUMS.txt"
+    }
+    if rel_json.len > 0 {
+        su := parse_asset_url_from_release_json(&rel_json, &"SHA256SUMS.txt")
+        if su.len > 0 { sums_url = su }
+    }
+    info.checksums_url = sums_url + ""
+    $sums_raw := ""
+    $s_err := ""
+    s_st := try_http_get_ok(&sums_url, &cfg.proxy, allow_insecure_http, "text/plain", 30, $&sums_raw, $&s_err)
+    if s_st != 200 || sums_raw.len == 0 {
+        >> errors.new("failed downloading SHA256SUMS.txt (" + sums_url + "): HTTP " + strconv.itoa(s_st) + " " + s_err)
+    }
+    if info.tag.len == 0 {
+        if req_tag.len > 0 {
+            info.tag = req_tag + ""
+        } else {
+            dv := discover_version_from_sums(&sums_raw, &info.target)
+            if dv.len == 0 {
+                >> errors.new("unable to determine latest XuBox version from " + sums_url)
+            }
+            info.tag = "v" + dv
+        }
+    }
+    dl_base := GITHUB_WEB_BASE + "/download/" + info.tag
+    info.release_url = GITHUB_WEB_BASE + "/tag/" + info.tag
+    _ := populate_info_assets($&info, &sums_raw, &dl_base, &rel_json, want_desktop) >>>
+    << info
+}
+
+fn read_u16_le(s &string, off int) int {
+    b0 := (*s)[off] & 255
+    b1 := (*s)[off + 1] & 255
+    << b0 | (b1 << 8)
+}
+
+fn read_u32_le(s &string, off int) int {
+    b0 := (*s)[off] & 255
+    b1 := (*s)[off + 1] & 255
+    b2 := (*s)[off + 2] & 255
+    b3 := (*s)[off + 3] & 255
+    << b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn verify_binary_magic(data &string, target &string) int {
+    if data.len < 64 {
+        >> errors.new("extracted binary too small (" + strconv.itoa(data.len) + " bytes)")
+    }
+    if strings.has_prefix(target, "macos-") {
+        magic := read_u32_le(data, 0)
+        if magic != 0xfeedfacf {
+            >> errors.new("expected 64-bit Mach-O binary for " + *target)
+        }
+        cputype := read_u32_le(data, 4)
+        $exp_cpu := 0x0100000c // ARM64
+        if *target == "macos-x64" { exp_cpu = 0x01000007 } // x86_64
+        if cputype != exp_cpu {
+            >> errors.new("Mach-O cputype mismatch for " + *target)
+        }
+        << 0
+    }
+    if strings.has_prefix(target, "linux-") {
+        if ((*data)[0] & 255) != 0x7f || ((*data)[1] & 255) != 69 ||
+           ((*data)[2] & 255) != 76 || ((*data)[3] & 255) != 70 {
+            >> errors.new("expected ELF binary for " + *target)
+        }
+        e_machine := read_u16_le(data, 18)
+        $exp_em := 62
+        if *target == "linux-arm64" { exp_em = 183 }
+        else if *target == "linux-riscv64" { exp_em = 243 }
+        else if *target == "linux-loongarch64" { exp_em = 258 }
+        if e_machine != exp_em {
+            >> errors.new("ELF e_machine mismatch for " + *target)
+        }
+        << 0
+    }
+    if strings.has_prefix(target, "windows-") {
+        if ((*data)[0] & 255) != 77 || ((*data)[1] & 255) != 90 { // 'MZ'
+            >> errors.new("expected PE MZ binary for " + *target)
+        }
+        pe_off := read_u32_le(data, 0x3c)
+        if pe_off < 0 || pe_off + 24 > data.len {
+            >> errors.new("invalid PE header offset for " + *target)
+        }
+        if ((*data)[pe_off] & 255) != 80 || ((*data)[pe_off + 1] & 255) != 69 ||
+           ((*data)[pe_off + 2] & 255) != 0 || ((*data)[pe_off + 3] & 255) != 0 {
+            >> errors.new("invalid PE signature for " + *target)
+        }
+        machine := read_u16_le(data, pe_off + 4)
+        $exp_pm := 0x8664
+        if *target == "windows-arm64" { exp_pm = 0xaa64 }
+        if machine != exp_pm {
+            >> errors.new("PE machine mismatch for " + *target)
+        }
+        << 0
+    }
+    >> errors.new("unsupported update target: " + *target)
+}
+
+fn sanitize_rel_archive_path(raw_name &string) string {
+    $p := strings.trim_space(raw_name)
+    p = strings.replace_all(&p, "\\", "/")
+    while strings.has_prefix(&p, "./") { p = p[2:p.len] }
+    p = strings.trim_left(&p, "/")
+    if p.len == 0 || p == "." { << "" }
+    if strings.contains(&p, ":") {
+        >> errors.new("update archive entry rejected (drive/colon path): " + *raw_name)
+    }
+    parts := strings.split(&p, "/")
+    $clean := []string{}
+    for i in 0:parts.len {
+        seg := parts[i] + ""
+        if seg.len == 0 || seg == "." { -> }
+        if seg == ".." {
+            >> errors.new("update archive path traversal rejected: " + *raw_name)
+        }
+        clean.push(seg)
+    }
+    if clean.len == 0 { << "" }
+    << strings.join(clean, "/")
+}
+
+fn extract_archive_verified(archive_bytes &string, is_zip bool, dest_dir &string) int {
+    os.mkdir_all(dest_dir + "") >>>
+    $count := 0
+    if is_zip {
+        $zr := zip.new_reader(archive_bytes)
+        while true {
+            f := zr.next() >>> (e) {
+                msg := e.msg()
+                if msg == "EOF" || strings.contains(&msg, "EOF") { <- }
+                >> e
+            }
+            if f.name.len == 0 { <- }
+            if count >= MAX_EXTRACT_ENTRIES {
+                >> errors.new("update archive exceeds entry limit")
+            }
+            rel := sanitize_rel_archive_path(&f.name) >>>
+            if rel.len == 0 { -> }
+            dst := core.path_join2(dest_dir, &rel)
+            if f.is_dir() {
+                os.mkdir_all(dst) >>>
+            } else {
+                pdir := filepath.dir(&dst)
+                os.mkdir_all(pdir) >>>
+                _ := os.write(dst + "", f.body) >>>
+                if const @target_os != "windows" {
+                    $m := f.mode & 0x1ff
+                    if m == 0 { m = 420 }
+                    _ := core.try_chmod(&dst, m)
+                }
+            }
+            count += 1
+        }
+        << count
+    }
+    tar_data := gzip.decompress_limit(archive_bytes, MAX_ARCHIVE_BYTES * 2) >>>
+    $tr := tar.new_reader(&tar_data)
+    while true {
+        f := tr.next() >>> (e) {
+            msg := e.msg()
+            if msg == "EOF" || strings.contains(&msg, "EOF") { <- }
+            >> e
+        }
+        if f.name.len == 0 { <- }
+        if count >= MAX_EXTRACT_ENTRIES {
+            >> errors.new("update archive exceeds entry limit")
+        }
+        if f.typeflag == tar.TYPE_SYMLINK || f.typeflag == tar.TYPE_LINK ||
+           f.typeflag == tar.TYPE_CHAR || f.typeflag == tar.TYPE_BLOCK || f.typeflag == tar.TYPE_FIFO {
+            >> errors.new("update archive rejects unsafe link/device entry: " + f.name)
+        }
+        rel := sanitize_rel_archive_path(&f.name) >>>
+        if rel.len == 0 { -> }
+        dst := core.path_join2(dest_dir, &rel)
+        if f.typeflag == tar.TYPE_DIR {
+            os.mkdir_all(dst) >>>
+        } else {
+            pdir := filepath.dir(&dst)
+            os.mkdir_all(pdir) >>>
+            _ := os.write(dst + "", f.body) >>>
+            if const @target_os != "windows" {
+                $m := f.mode & 0x1ff
+                if m == 0 { m = 420 }
+                _ := core.try_chmod(&dst, m)
+            }
+        }
+        count += 1
+    }
+    << count
+}
+
+fn find_file_recursive(dir &string, want_name &string, depth int) string {
+    if depth > 6 { << "" }
+    ents := core.try_entries(dir)
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        full := core.path_join2(dir, &nm)
+        if ents[i].is_dir {
+            found := find_file_recursive(&full, want_name, depth + 1)
+            if found.len > 0 { << found }
+        } else if nm == *want_name {
+            << full
+        }
+    }
+    << ""
+}
+
+fn find_dir_recursive(dir &string, want_name &string, depth int) string {
+    if depth > 4 { << "" }
+    ents := core.try_entries(dir)
+    for i in 0:ents.len {
+        nm := ents[i].name + ""
+        full := core.path_join2(dir, &nm)
+        if ents[i].is_dir {
+            if nm == *want_name { << full }
+            found := find_dir_recursive(&full, want_name, depth + 1)
+            if found.len > 0 { << found }
+        }
+    }
+    << ""
+}
+
+pub fn resolve_executable_path(install_dir_override &string) string {
+    $bin_name := "xubox"
+    if const @target_os == "windows" { bin_name = "xubox.exe" }
+    ov := strings.trim_space(install_dir_override)
+    if ov.len > 0 {
+        abs_ov := core.try_abs_path(&ov)
+        << core.path_join2(&abs_ov, &bin_name)
+    }
+    if const @target_os == "linux" {
+        proc_exe := os.readlink("/proc/self/exe") >>> (e) {
+            _ := e.msg()
+            << ""
+        }
+        if proc_exe.len > 0 { << proc_exe }
+    }
+    args := os.args()
+    if args.len > 0 && args[0].len > 0 {
+        a0 := args[0] + ""
+        if strings.contains(&a0, "/") || strings.contains(&a0, "\\") {
+            << core.try_abs_path(&a0)
+        }
+        found := exec.look_path(a0 + "") >>> (e) {
+            _ := e.msg()
+            << ""
+        }
+        if found.len > 0 { << core.try_abs_path(&found) }
+        << core.try_abs_path(&a0)
+    }
+    << ""
+}
+
+fn copy_file_exact(src &string, dst &string) int {
+    data := os.read(src + "") >>>
+    << os.write(dst + "", data) >>>
+}
+
+fn try_rename_quiet(old_p string, new_p string) int {
+    << os.rename(old_p, new_p) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+fn try_read_quiet(p string) string {
+    << os.read(p) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+fn try_verify_magic_ok(data &string, target &string) bool {
+    _ := verify_binary_magic(data, target) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn try_replace_bin_quiet(dst_p &string, new_b &string, bak_out $&string) int {
+    << atomic_replace_binary(dst_p, new_b, bak_out) >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+}
+
+fn try_reload_vm_quiet(cfg &core.EngineConfig) bool {
+    _ := daemon.try_machine_stop(cfg)
+    _ := daemon.machine_init(cfg) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    _ := daemon.machine_start(cfg) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+pub fn atomic_replace_binary(dst_path &string, new_bytes &string, backup_out $&string) int {
+    dst_dir := filepath.dir(dst_path)
+    os.mkdir_all(dst_dir + "") >>>
+    prev := *dst_path + ".prev"
+    tmp_new := *dst_path + ".new." + strconv.itoa(os.getpid()) + "." + core.random_hex_id(3)
+    _ := os.write(tmp_new + "", new_bytes + "") >>>
+    if const @target_os != "windows" {
+        _ := os.chmod(tmp_new + "", 493) >>> // 0755
+    }
+    has_old := core.try_file_size(dst_path) > 0
+    if has_old {
+        _ := core.try_remove(&prev)
+        if const @target_os == "windows" {
+            _ := os.rename(*dst_path + "", prev + "") >>> (e) {
+                _ := core.try_remove(&tmp_new)
+                >> e
+            }
+            _ := os.rename(tmp_new + "", *dst_path + "") >>> (e) {
+                _ := try_rename_quiet(prev + "", *dst_path + "")
+                _ := core.try_remove(&tmp_new)
+                >> e
+            }
+        } else {
+            // Backup copy preserves inode until final rename replaces dst atomically
+            _ := copy_file_exact(dst_path, &prev) >>> (e) {
+                _ := e.msg()
+                << 0
+            }
+            _ := core.try_chmod(&prev, 493)
+            _ := os.rename(tmp_new + "", *dst_path + "") >>> (e) {
+                _ := core.try_remove(&tmp_new)
+                >> e
+            }
+        }
+        *backup_out = prev
+    } else {
+        _ := os.rename(tmp_new + "", *dst_path + "") >>> (e) {
+            _ := core.try_remove(&tmp_new)
+            >> e
+        }
+        *backup_out = ""
+    }
+    << 0
+}
+
+fn find_macos_app_bundle_root(exe_path &string) string {
+    idx := strings.index_of(exe_path, ".app/Contents/MacOS/")
+    if idx < 0 { << "" }
+    << (*exe_path)[0:(idx + 4)]
+}
+
+fn atomic_swap_macos_app_bundle(staged_app &string, target_app &string, backup_out $&string) int {
+    prev_app := *target_app + ".prev"
+    _ := core.try_remove_all(&prev_app)
+    has_old := os.is_dir(*target_app + "")
+    if has_old {
+        _ := os.rename(*target_app + "", prev_app + "") >>>
+    }
+    _ := os.rename(*staged_app + "", *target_app + "") >>> (e) {
+        if has_old {
+            _ := try_rename_quiet(prev_app + "", *target_app + "")
+        }
+        >> e
+    }
+    if has_old { *backup_out = prev_app } else { *backup_out = "" }
+    << 0
+}
+
+pub fn perform_self_update(
+    cfg &core.EngineConfig,
+    requested_tag &string,
+    url_override &string,
+    install_dir_override &string,
+    want_desktop bool,
+    force bool,
+    restart_vm bool,
+    allow_insecure_http bool
+) UpdateApplyResult {
+    exe_path := resolve_executable_path(install_dir_override)
+    if exe_path.len == 0 {
+        >> errors.new("unable to determine XuBox executable path")
+    }
+    $app_root := ""
+    if const @target_os == "macos" {
+        if install_dir_override.len == 0 {
+            app_root = find_macos_app_bundle_root(&exe_path)
+        }
+    }
+    $use_desktop := want_desktop || app_root.len > 0
+    info := check_for_update(cfg, requested_tag, url_override, use_desktop, allow_insecure_http) >>>
+    if !info.update_available && !force {
+        >> errors.new("already up to date (current=" + info.current_version + ", latest=" + info.latest_version + ")")
+    }
+    if info.archive_url.len == 0 || info.expected_sha256.len != 64 {
+        >> errors.new("incomplete release metadata (missing archive URL or SHA-256)")
+    }
+
+    // Download archive & verify SHA-256 strictly BEFORE decompression/extraction
+    resp := update_http_get(&info.archive_url, &cfg.proxy, allow_insecure_http, "", 180) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("failed downloading " + info.archive_name + ": HTTP " + strconv.itoa(resp.status_code()))
+    }
+    arch_bytes := resp.body()
+    if arch_bytes.len == 0 || arch_bytes.len > MAX_ARCHIVE_BYTES {
+        >> errors.new("downloaded archive size out of bounds: " + strconv.itoa(arch_bytes.len))
+    }
+    actual_sha := strings.to_lower(&sha256.sum256(arch_bytes + ""))
+    if actual_sha != info.expected_sha256 {
+        >> errors.new("SHA-256 verification FAILED for " + info.archive_name + " (expected " + info.expected_sha256 + ", got " + actual_sha + ")")
+    }
+
+    upd_sub := "updates/stage." + strconv.itoa(os.getpid()) + "." + core.random_hex_id(4)
+    stage_dir := core.path_join2(&cfg.root_dir, &upd_sub)
+    _ := core.try_remove_all(&stage_dir)
+    is_zip := strings.has_suffix(&info.archive_name, ".zip")
+    _ := extract_archive_verified(&arch_bytes, is_zip, &stage_dir) >>> (e) {
+        _ := core.try_remove_all(&stage_dir)
+        >> e
+    }
+
+    $res := UpdateApplyResult{
+        from_version: info.current_version + "",
+        to_version: info.latest_version + "",
+        target: info.target + "",
+        install_path: exe_path + "",
+        backup_path: "",
+        guest_updated: false,
+        desktop_updated: false,
+        vm_restarted: false,
+        sha256: actual_sha
+    }
+
+    // Case A: macOS .app bundle swap
+    if info.is_desktop && strings.has_prefix(&info.target, "macos-") {
+        staged_app := find_dir_recursive(&stage_dir, &"XuBox.app", 0)
+        if staged_app.len == 0 {
+            _ := core.try_remove_all(&stage_dir)
+            >> errors.new("XuBox.app not found in release archive")
+        }
+        app_bin := staged_app + "/Contents/MacOS/XuBox"
+        app_bytes := os.read(app_bin) >>> (e) {
+            _ := core.try_remove_all(&stage_dir)
+            >> e
+        }
+        _ := verify_binary_magic(&app_bytes, &info.target) >>> (e) {
+            _ := core.try_remove_all(&stage_dir)
+            >> e
+        }
+        $dst_app := app_root + ""
+        if dst_app.len == 0 {
+            if install_dir_override.len > 0 {
+                d_dir := filepath.dir(&exe_path)
+                dst_app = core.path_join2(&d_dir, &"XuBox.app")
+            } else {
+                d_dir := filepath.dir(&exe_path)
+                dst_app = core.path_join2(&d_dir, &"XuBox.app")
+            }
+        }
+        $bak_app := ""
+        _ := atomic_swap_macos_app_bundle(&staged_app, &dst_app, $&bak_app) >>> (e) {
+            _ := core.try_remove_all(&stage_dir)
+            >> e
+        }
+        res.install_path = dst_app
+        res.backup_path = bak_app
+        res.desktop_updated = true
+        res.guest_updated = true
+        _ := core.try_remove_all(&stage_dir)
+    } else {
+        // Case B: CLI (and optional Linux/Windows desktop binary + guest companion)
+        $main_name := "xubox"
+        if strings.has_prefix(&info.target, "windows-") { main_name = "xubox.exe" }
+        if info.is_desktop {
+            if strings.has_prefix(&info.target, "windows-") { main_name = "XuBox.exe" }
+            else { main_name = "xubox-desktop" }
+        }
+        staged_main := find_file_recursive(&stage_dir, &main_name, 0)
+        if staged_main.len == 0 {
+            _ := core.try_remove_all(&stage_dir)
+            >> errors.new("binary '" + main_name + "' not found in " + info.archive_name)
+        }
+        main_bytes := os.read(staged_main) >>> (e) {
+            _ := core.try_remove_all(&stage_dir)
+            >> e
+        }
+        _ := verify_binary_magic(&main_bytes, &info.target) >>> (e) {
+            _ := core.try_remove_all(&stage_dir)
+            >> e
+        }
+        $bak := ""
+        _ := atomic_replace_binary(&exe_path, &main_bytes, $&bak) >>> (e) {
+            _ := core.try_remove_all(&stage_dir)
+            >> e
+        }
+        res.backup_path = bak
+        if info.is_desktop { res.desktop_updated = true }
+
+        // Companion Linux micro-VM guest binary update (macOS / Windows)
+        g_arch := companion_guest_arch(&info.target)
+        if g_arch.len > 0 {
+            g_name := "xubox-linux-" + g_arch
+            staged_g := find_file_recursive(&stage_dir, &g_name, 0)
+            if staged_g.len > 0 {
+                g_bytes := try_read_quiet(staged_g)
+                if g_bytes.len > 0 {
+                    g_target := "linux-" + g_arch
+                    if try_verify_magic_ok(&g_bytes, &g_target) {
+                        dst_dir := filepath.dir(&exe_path)
+                        dst_g := core.path_join2(&dst_dir, &g_name)
+                        $gbak := ""
+                        if try_replace_bin_quiet(&dst_g, &g_bytes, $&gbak) == 0 {
+                            res.guest_updated = true
+                        }
+                    }
+                }
+            }
+        }
+        _ := core.try_remove_all(&stage_dir)
+    }
+
+    // Optional micro-VM reload so updated guest daemon takes effect immediately
+    if restart_vm {
+        $is_lx := false
+        if const @target_os == "linux" { is_lx = true }
+        if !is_lx && daemon.machine_ping(cfg) {
+            res.vm_restarted = try_reload_vm_quiet(cfg)
+        }
+    }
+    << res
+}
+
+pub fn rollback_self_update(install_dir_override &string) string {
+    exe_path := resolve_executable_path(install_dir_override)
+    if exe_path.len == 0 {
+        >> errors.new("unable to determine XuBox executable path")
+    }
+    if const @target_os == "macos" {
+        if install_dir_override.len == 0 {
+            app_root := find_macos_app_bundle_root(&exe_path)
+            if app_root.len > 0 {
+                prev_app := app_root + ".prev"
+                if !os.is_dir(prev_app + "") {
+                    >> errors.new("no rollback backup found at " + prev_app)
+                }
+                tmp_cur := app_root + ".rollback." + strconv.itoa(os.getpid())
+                _ := os.rename(app_root + "", tmp_cur + "") >>>
+                _ := os.rename(prev_app + "", app_root + "") >>> (e) {
+                    _ := try_rename_quiet(tmp_cur + "", app_root + "")
+                    >> e
+                }
+                _ := core.try_remove_all(&tmp_cur)
+                << app_root
+            }
+        }
+    }
+    prev := exe_path + ".prev"
+    if core.try_file_size(&prev) <= 0 {
+        >> errors.new("no rollback backup found at " + prev)
+    }
+    prev_bytes := os.read(prev + "") >>>
+    tgt := current_target_triple()
+    _ := verify_binary_magic(&prev_bytes, &tgt) >>>
+    $unused_bak := ""
+    _ := atomic_replace_binary(&exe_path, &prev_bytes, $&unused_bak) >>>
+    // Also restore companion guest backup if present
+    g_arch := companion_guest_arch(&tgt)
+    if g_arch.len > 0 {
+        exe_dir := filepath.dir(&exe_path)
+        g_name := "xubox-linux-" + g_arch
+        g_dst := core.path_join2(&exe_dir, &g_name)
+        g_prev := g_dst + ".prev"
+        if core.try_file_size(&g_prev) > 0 {
+            gb := try_read_quiet(g_prev + "")
+            if gb.len > 0 {
+                $gbak := ""
+                _ := try_replace_bin_quiet(&g_dst, &gb, $&gbak)
+            }
+        }
+    }
+    << exe_path
+}
+
+pub fn encode_update_info_json(info &UpdateInfo) string {
+    << "{\"current_version\":" + json.quote(&info.current_version) +
+       ",\"latest_version\":" + json.quote(&info.latest_version) +
+       ",\"tag\":" + json.quote(&info.tag) +
+       ",\"target\":" + json.quote(&info.target) +
+       ",\"update_available\":" + core.bool_to_str(info.update_available) +
+       ",\"is_desktop\":" + core.bool_to_str(info.is_desktop) +
+       ",\"archive_name\":" + json.quote(&info.archive_name) +
+       ",\"archive_url\":" + json.quote(&info.archive_url) +
+       ",\"expected_sha256\":" + json.quote(&info.expected_sha256) +
+       ",\"checksums_url\":" + json.quote(&info.checksums_url) +
+       ",\"release_url\":" + json.quote(&info.release_url) +
+       ",\"source\":" + json.quote(&info.source) + "}"
+}
+
+pub fn encode_update_apply_json(r &UpdateApplyResult) string {
+    << "{\"from_version\":" + json.quote(&r.from_version) +
+       ",\"to_version\":" + json.quote(&r.to_version) +
+       ",\"target\":" + json.quote(&r.target) +
+       ",\"install_path\":" + json.quote(&r.install_path) +
+       ",\"backup_path\":" + json.quote(&r.backup_path) +
+       ",\"guest_updated\":" + core.bool_to_str(r.guest_updated) +
+       ",\"desktop_updated\":" + core.bool_to_str(r.desktop_updated) +
+       ",\"vm_restarted\":" + core.bool_to_str(r.vm_restarted) +
+       ",\"sha256\":" + json.quote(&r.sha256) + "}"
+}
