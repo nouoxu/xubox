@@ -8,9 +8,9 @@
 #strings
 #time
 
-pub const GITHUB_REPO = "xulang-org/xubox"
-pub const GITHUB_API_BASE = "https://api.github.com/repos/xulang-org/xubox/releases"
-pub const GITHUB_WEB_BASE = "https://github.com/xulang-org/xubox/releases"
+pub const GITHUB_REPO = "xu-language/xubox"
+pub const GITHUB_API_BASE = "https://api.github.com/repos/xu-language/xubox/releases"
+pub const GITHUB_WEB_BASE = "https://github.com/xu-language/xubox/releases"
 
 const MAX_ARCHIVE_BYTES = 134217728
 const MAX_EXTRACT_ENTRIES = 512

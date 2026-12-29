@@ -426,7 +426,7 @@ fn test_updater_and_container_update(tmp_root &string) bool {
 
     // 2. Refuse insecure remote HTTP URLs, allow loopback & HTTPS
     bad_http := "http://evil.example.com/releases"
-    good_https := "https://github.com/xulang-org/xubox/releases"
+    good_https := "https://github.com/xu-language/xubox/releases"
     good_loop := "http://127.0.0.1:18080/releases"
     u_bad_ok := !try_validate_upd_url_ok(&bad_http)
     u_good_ok := try_validate_upd_url_ok(&good_https) && try_validate_upd_url_ok(&good_loop)
