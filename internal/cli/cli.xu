@@ -306,6 +306,21 @@ fn cmd_security(cfg &core.EngineConfig) int {
     println("  api_token:                 " + tok_state)
     println("  default_cap_mask:          0x" + core.try_format_hex32(core.DEFAULT_CAP_MASK) + " (14 non-escalation caps)")
     println("  seccomp_blocked_syscalls:  " + strconv.itoa(blocked.len))
+    println("  seccomp_blocked_af:        AF_ALG (38, socket/socketpair; CVE-2026-31431)")
+    if const @target_os == "linux" {
+        krel := core.detect_linux_kernel_release()
+        patched := core.is_linux_kernel_patched_cve_2026_31431(&krel)
+        alg_loaded := core.linux_algif_aead_loaded()
+        $alg_txt := "absent"
+        if alg_loaded { alg_txt = "loaded" }
+        if patched {
+            println("  host_kernel_cve_2026_31431: patched (" + krel + ", algif_aead=" + alg_txt + ")")
+        } else {
+            println("  host_kernel_cve_2026_31431: WARNING unpatched upstream version (" + krel + ", algif_aead=" + alg_txt + "; update kernel to 5.10.254+/5.15.204+/6.1.170+/6.6.137+/6.12.85+/6.18.22+/6.19.12+)")
+        }
+    } else {
+        println("  microvm_guest_kernel:      Alpine " + core.ALPINE_GUEST_BRANCH + " virt (Linux 6.18 LTS patched, af_alg/algif_aead blacklisted, modules_disabled=1)")
+    }
     println("  default_pids_ceiling:      4096 (config.xun default=" + strconv.itoa(cfg.default_pids_limit) + ")")
     << 0
 }

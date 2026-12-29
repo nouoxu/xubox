@@ -123,9 +123,9 @@ registry_mirrors:
   - https://docker.1ms.run
   - https://docker.m.daocloud.io
 alpine_mirrors:
-  - https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.20/releases/
-  - https://mirrors.aliyun.com/alpine/v3.20/releases/
-  - https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/
+  - https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.23/releases/
+  - https://mirrors.aliyun.com/alpine/v3.23/releases/
+  - https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/
 proxy:
 vm_cpus: !i 2
 vm_memory_mb: !i 1024

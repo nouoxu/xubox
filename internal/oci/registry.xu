@@ -528,16 +528,20 @@ pub fn registry_pull_coalesced(fg $&OciFlightGroup, root &string, ref_raw &strin
         if t.res.err.len > 0 {
             >> errors.new(t.res.err)
         }
-        << find_local_image(root, ref_raw) >>>
+        $lookup := t.res.val + ""
+        if lookup.len == 0 { lookup = *ref_raw + "" }
+        << find_local_image(root, &lookup) >>>
     }
     $err_s := ""
     rtag := try_registry_pull_err(root, ref_raw, want_arch, proxy, $&err_s)
-    shared := oci_flight_end(fg, &t, rtag, err_s + "")
+    shared := oci_flight_end(fg, &t, rtag + "", err_s + "")
     *was_shared = shared
     if err_s.len > 0 {
         >> errors.new(err_s)
     }
-    << find_local_image(root, ref_raw) >>>
+    $lookup := rtag + ""
+    if lookup.len == 0 { lookup = *ref_raw + "" }
+    << find_local_image(root, &lookup) >>>
 }
 
 pub fn try_reg_pull(root &string, iref &string, arch &string, proxy &string) core.LocalImage {

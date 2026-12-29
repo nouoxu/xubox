@@ -126,8 +126,8 @@ fn vmm_sync_vio_irq(spi_fp c_ptr, d &VirtioMmioDev) {
 fn run_vmm_macos_arm64(root &string, api_port int, mem_mb int) int {
     csub := "machine/cache"
     cdir := core.path_join2(root, &csub)
-    vml_n := "vmlinuz-virt-aarch64"
-    mdl_n := "modloop-virt-aarch64"
+    vml_n := "vmlinuz-virt-" + core.ALPINE_GUEST_BRANCH + "-aarch64"
+    mdl_n := "modloop-virt-" + core.ALPINE_GUEST_BRANCH + "-aarch64"
     ini_s := "machine/xubox-initrd.img"
     log_s := "machine/vm.log"
     vml_p := core.path_join2(&cdir, &vml_n)
@@ -492,7 +492,7 @@ fn run_vmm_windows_whpx(root &string, api_port int, mem_mb int) int {
     }
     csub := "machine/cache"
     cdir := core.path_join2(root, &csub)
-    vml_n := "vmlinuz-virt-x86_64"
+    vml_n := "vmlinuz-virt-" + core.ALPINE_GUEST_BRANCH + "-x86_64"
     vml_p := core.path_join2(&cdir, &vml_n)
     _ := os.read(vml_p) >>> (e) { >> errors.new("vmm: missing x86_64 kernel: " + e.msg()) }
     unsafe {

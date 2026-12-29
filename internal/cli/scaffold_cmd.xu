@@ -79,7 +79,18 @@ pub fn cmd_doctor(cfg &core.EngineConfig) int {
     println("Security:   no_new_privileges=" + core.bool_to_str(cfg.default_no_new_privs) +
             ", seccomp=" + cfg.default_seccomp +
             ", privileged=" + core.bool_to_str(cfg.allow_privileged) +
-            ", api_token=" + tok_lbl)
+            ", api_token=" + tok_lbl +
+            ", af_alg=blocked")
+    if const @target_os == "linux" {
+        krel := core.detect_linux_kernel_release()
+        if core.is_linux_kernel_patched_cve_2026_31431(&krel) {
+            println("Kernel:     " + krel + " (CVE-2026-31431 patched)")
+        } else {
+            println("Kernel:     WARNING " + krel + " (unpatched CVE-2026-31431 upstream; Seccomp AF_ALG=blocked active)")
+        }
+    } else {
+        println("VM Kernel:  Alpine " + core.ALPINE_GUEST_BRANCH + " virt (Linux 6.18 LTS, modules_disabled=1, AF_ALG blocked)")
+    }
 
     $running := 0
     $total := 0
@@ -117,7 +128,7 @@ fn template_for_kind(kind &string, default_file $&string, next_cmd $&string) str
         *default_file = "Boxfile.xun"
         *next_cmd = "xubox build -t myapp:latest -f "
         << "# XuBox declarative image build file\n" +
-           "base: alpine:3.20\n" +
+           "base: alpine:" + core.ALPINE_GUEST_BRANCH + "\n" +
            "workdir: /app\n" +
            "env:\n" +
            "  APP_ENV: production\n" +

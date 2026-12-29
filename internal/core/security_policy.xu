@@ -334,3 +334,78 @@ pub fn sanitize_archive_rel_path(raw_name &string, reject_colon bool) string {
     if clean.len == 0 { << "" }
     << strings.join(clean, "/")
 }
+
+fn parse_leading_uint(s &string, start int, next_pos $&int) int {
+    $i := start
+    $val := 0
+    $digits := 0
+    while i < s.len {
+        b := (*s)[i] & 255
+        if b < 48 || b > 57 { <- }
+        val = val * 10 + (b - 48)
+        digits += 1
+        i += 1
+    }
+    *next_pos = i
+    if digits == 0 { << -1 }
+    << val
+}
+
+// Check Linux kernel release against upstream CVE-2026-31431 ("Copy Fail",
+// crypto: algif_aead / AF_ALG in-place page-cache corruption, introduced in 4.14
+// commit 72548b093ee3, fixed by a664bf3d603d in 5.10.254+, 5.15.204+, 6.1.170+,
+// 6.6.137+, 6.12.85+, 6.18.22+, 6.19.12+, 6.20+, 7+).
+pub fn is_linux_kernel_patched_cve_2026_31431(release &string) bool {
+    t := strings.trim_space(release)
+    $pos := 0
+    major := parse_leading_uint(&t, 0, $&pos)
+    if major < 0 || pos >= t.len || (t[pos] & 255) != 46 { << false }
+    minor := parse_leading_uint(&t, pos + 1, $&pos)
+    if minor < 0 { << false }
+    $patch := 0
+    if pos < t.len && (t[pos] & 255) == 46 {
+        p := parse_leading_uint(&t, pos + 1, $&pos)
+        if p >= 0 { patch = p }
+    }
+    if major > 6 { << true }
+    if major < 4 { << true }
+    if major == 4 { << minor < 14 }
+    if major == 5 {
+        if minor == 10 { << patch >= 254 }
+        if minor == 15 { << patch >= 204 }
+        << false
+    }
+    // major == 6
+    if minor >= 20 { << true }
+    if minor == 19 { << patch >= 12 }
+    if minor == 18 { << patch >= 22 }
+    if minor == 12 { << patch >= 85 }
+    if minor == 6 { << patch >= 137 }
+    if minor == 1 { << patch >= 170 }
+    << false
+}
+
+pub fn detect_linux_kernel_release() string {
+    if const @target_os == "linux" {
+        p := "/proc/sys/kernel/osrelease"
+        raw := try_read_str(&p)
+        << strings.trim_space(&raw)
+    }
+    << ""
+}
+
+pub fn linux_algif_aead_loaded() bool {
+    if const @target_os == "linux" {
+        p := "/proc/modules"
+        raw := try_read_str(&p)
+        if raw.len == 0 { << false }
+        lines := strings.split(&raw, "\n")
+        for i in 0:lines.len {
+            ln := strings.trim_space(&lines[i])
+            if ln == "algif_aead" || strings.has_prefix(&ln, "algif_aead ") {
+                << true
+            }
+        }
+    }
+    << false
+}

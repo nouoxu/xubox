@@ -24,8 +24,19 @@ fn test_cpio_and_daemon(tmp_root &string) bool {
         eprintln(e.msg())
         << false
     }
-    cpio_ok := strings.has_prefix(&raw, "070701") && strings.contains(&raw, "sbin/xubox") && strings.contains(&raw, "TRAILER!!!") && (raw.len % 512 == 0)
-    if !st_ok(cpio_ok, "Pure-Xu 070701 newc cpio.gz initrd overlay") { << false }
+    cpio_ok := strings.has_prefix(&raw, "070701") && strings.contains(&raw, "sbin/xubox") && strings.contains(&raw, "TRAILER!!!") && (raw.len % 512 == 0) &&
+               strings.contains(&init_sh, "install algif_aead /bin/false") &&
+               strings.contains(&init_sh, "blacklist af_alg") &&
+               strings.contains(&init_sh, "rmmod algif_aead af_alg") &&
+               strings.contains(&init_sh, "/proc/sys/kernel/modules_disabled")
+    if !st_ok(cpio_ok, "Pure-Xu 070701 newc cpio.gz initrd overlay & CVE-2026-31431 lockdown") { << false }
+    cr1 := "bytes 0-4194303/16515072"
+    cr2 := "bytes 0-99/*"
+    cr3 := "invalid"
+    cr_ok := daemon.parse_content_range_total(&cr1) == 16515072 &&
+             daemon.parse_content_range_total(&cr2) == -1 &&
+             daemon.parse_content_range_total(&cr3) == -1
+    if !st_ok(cr_ok, "HTTP 206 Content-Range total parser") { << false }
 
     ready_ch := chan string{cap: 1}
     stop_ch := chan int{cap: 1}
@@ -101,7 +112,7 @@ fn test_live_microvm() bool {
         << false
     }
 
-    // Download/cache real Alpine 3.20.9 minirootfs in pure Xu & serve via local OCI v2 registry on 0.0.0.0:0
+    // Download/cache real Alpine 3.23.8 minirootfs in pure Xu & serve via local OCI v2 registry on 0.0.0.0:0
     $alpine_arch := "aarch64"
     $oci_arch := "arm64"
     if const @target_os == "windows" {
@@ -114,7 +125,7 @@ fn test_live_microvm() bool {
     csub := "machine/cache"
     cdir := core.path_join2(&cfg.root_dir, &csub)
     _ := core.try_mkdir_all(&cdir)
-    rf_name := "alpine-minirootfs-3.20.9-" + alpine_arch + ".tar.gz"
+    rf_name := "alpine-minirootfs-3.23.8-" + alpine_arch + ".tar.gz"
     rf_path := core.path_join2(&cdir, &rf_name)
     rel_rf := alpine_arch + "/" + rf_name
     _ := daemon.download_from_mirrors(&cfg, &rel_rf, &rf_path) >>> (e) {
@@ -174,7 +185,7 @@ fn test_live_microvm() bool {
     img_norm := "10.0.2.2:" + reg_port + "/test/app:v1"
     pull_body := "{\"image\":" + json.quote(&img_pull_ref) + "}"
     pr := daemon.try_vm_post(&cfg, "/xubox/v1/pull", &pull_body)
-    if !st_ok(pr.status_code() == 200, "Pure-Xu VMM pulled real Alpine 3.20.9 via VirtIO-Net TCP NAT") {
+    if !st_ok(pr.status_code() == 200, "Pure-Xu VMM pulled real Alpine 3.23.8 via VirtIO-Net TCP NAT") {
         eprintln("pull resp: HTTP " + strconv.itoa(pr.status_code()) + " " + pr.body())
         reg_stop <- 1
         core.wake_tcp_listener(&wake_addr)
@@ -197,8 +208,8 @@ fn test_live_microvm() bool {
     run_body := "{\"image\":" + json.quote(&img_norm) + ",\"hostname\":\"xubox-demo\",\"auto_remove\":true,\"memory_bytes\":67108864,\"cmd\":[\"sh\",\"-c\",\"uname -s && hostname && cat /etc/alpine-release\"]}"
     rr := daemon.try_vm_post(&cfg, "/xubox/v1/run", &run_body)
     rb := rr.body()
-    ok_ctr := rr.status_code() == 200 && strings.contains(&rb, "Linux") && strings.contains(&rb, "xubox-demo") && strings.contains(&rb, "3.20")
-    if !st_ok(ok_ctr, "Pure-Xu VMM ran isolated Linux container (Linux / xubox-demo / 3.20)") {
+    ok_ctr := rr.status_code() == 200 && strings.contains(&rb, "Linux") && strings.contains(&rb, "xubox-demo") && strings.contains(&rb, "3.23")
+    if !st_ok(ok_ctr, "Pure-Xu VMM ran isolated Linux container (Linux / xubox-demo / 3.23)") {
         eprintln("run response: " + rb)
         reg_stop <- 1
         core.wake_tcp_listener(&wake_addr)
@@ -249,15 +260,31 @@ fn test_live_microvm() bool {
     // Security check inside live container: NoNewPrivs=1, Seccomp=2, CapBnd=00000000a80425fb
     // + CVE-2024-21626 WORKDIR /proc/self/fd/3 neutralized to /
     // + CVE-2025-9074 in-VM Engine API (10.0.2.15:23750) returns HTTP 401 without token
-    sec_body := "{\"image\":" + json.quote(&img_norm) + ",\"workdir\":\"/proc/self/fd/3\",\"auto_remove\":true,\"cmd\":[\"sh\",\"-c\",\"pwd && grep -E '^(CapBnd|NoNewPrivs|Seccomp):' /proc/self/status && (wget -S -O- http://10.0.2.15:23750/containers/json 2>&1 || true)\"]}"
+    // + CVE-2026-31431 patched guest kernel, modules_disabled=1, algif_aead/af_alg absent
+    sec_body := "{\"image\":" + json.quote(&img_norm) + ",\"workdir\":\"/proc/self/fd/3\",\"auto_remove\":true,\"cmd\":[\"sh\",\"-c\",\"pwd && grep -E '^(CapBnd|NoNewPrivs|Seccomp):' /proc/self/status && echo KREL=$(uname -r) && echo MODDIS=$(cat /proc/sys/kernel/modules_disabled 2>/dev/null || echo NA) && (grep -qE '^(algif_aead|af_alg) ' /proc/modules 2>/dev/null && echo ALGMOD=LOADED || echo ALGMOD=ABSENT) && (wget -S -O- http://10.0.2.15:23750/containers/json 2>&1 || true)\"]}"
     secr := daemon.try_vm_post(&cfg, "/xubox/v1/run", &sec_body)
     secb := secr.body()
+    $krel := ""
+    kpos := strings.index_of(&secb, "KREL=")
+    if kpos >= 0 {
+        $ki := kpos + 5
+        while ki < secb.len {
+            ch := secb[ki] & 255
+            if ch == 92 || ch == 34 || ch == 10 || ch == 13 || ch == 32 { <- }
+            krel.push_byte(ch)
+            ki += 1
+        }
+    }
     ok_sec := secr.status_code() == 200 &&
               strings.contains(&secb, "NoNewPrivs:\\t1") &&
               strings.contains(&secb, "Seccomp:\\t2") &&
               strings.contains(&secb, "00000000a80425fb") &&
-              strings.contains(&secb, "401")
-    if !st_ok(ok_sec, "Pure-Xu VMM anti-escalation (NoNewPrivs=1, Seccomp=2, CapBnd=a80425fb, API 401)") {
+              strings.contains(&secb, "401") &&
+              krel.len > 0 &&
+              core.is_linux_kernel_patched_cve_2026_31431(&krel) &&
+              strings.contains(&secb, "MODDIS=1") &&
+              strings.contains(&secb, "ALGMOD=ABSENT")
+    if !st_ok(ok_sec, "Pure-Xu VMM anti-escalation & CVE-2026-31431 (krel=" + krel + ", MODDIS=1, ALGMOD=ABSENT, NoNewPrivs=1, Seccomp=2, CapBnd=a80425fb, API 401)") {
         eprintln("sec resp: " + secb)
         reg_stop <- 1
         core.wake_tcp_listener(&wake_addr)

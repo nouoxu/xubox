@@ -485,7 +485,82 @@ fn test_security_hardening(tmp_root &string) bool {
     bad_vol_mf := "namespace: default\ndeployments:\n  web:\n    image: alpine:latest\n    volumes:\n      - /etc:/mnt\n"
     ok_cmf := try_cluster_apply_fails(tmp_root, &bad_ns_mf, tmp_root) &&
               try_cluster_apply_fails(tmp_root, &bad_vol_mf, tmp_root)
-    << st_ok(ok_cmf, "Cluster manifest rejects traversal namespace & sensitive host bind mounts")
+    if !st_ok(ok_cmf, "Cluster manifest rejects traversal namespace & sensitive host bind mounts") { << false }
+
+    // 15. Seccomp cBPF AF_ALG (38) argument filter & 64-bit upper-word bypass protection (CVE-2026-31431)
+    a_x64 := "x64"
+    a_arm := "arm64"
+    b_x64 := xrt.seccomp_blocked_syscalls_for_arch(&a_x64)
+    b_arm := xrt.seccomp_blocked_syscalls_for_arch(&a_arm)
+    p_x64 := xrt.build_seccomp_bpf_program(
+        xrt.AUDIT_ARCH_X86_64,
+        &b_x64,
+        xrt.seccomp_socket_syscall_for_arch(&a_x64),
+        xrt.seccomp_socketpair_syscall_for_arch(&a_x64)
+    )
+    p_arm := xrt.build_seccomp_bpf_program(
+        xrt.AUDIT_ARCH_AARCH64,
+        &b_arm,
+        xrt.seccomp_socket_syscall_for_arch(&a_arm),
+        xrt.seccomp_socketpair_syscall_for_arch(&a_arm)
+    )
+    ok_bpf_x64 := xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 41, xrt.AF_ALG, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 41, xrt.AF_ALG, 1) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 53, xrt.AF_ALG, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 41, 2, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 41, 10, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 41, 1, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 41, 16, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 53, 1, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 275, 0, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 425, 0, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 165, 0, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_X86_64, 0x40000029, 2, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_x64, xrt.AUDIT_ARCH_AARCH64, 41, 2, 0) == xrt.SECCOMP_RET_KILL_PROCESS
+    ok_bpf_arm := xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 198, xrt.AF_ALG, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 198, xrt.AF_ALG, 1) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 199, xrt.AF_ALG, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 198, 2, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 198, 10, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 198, 1, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 198, 16, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 199, 1, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 76, 0, 0) == xrt.SECCOMP_RET_ALLOW &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 425, 0, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 40, 0, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_AARCH64, 0x40000029, 2, 0) == xrt.SECCOMP_RET_ERRNO_EPERM &&
+                  xrt.eval_seccomp_bpf(&p_arm, xrt.AUDIT_ARCH_X86_64, 198, 2, 0) == xrt.SECCOMP_RET_KILL_PROCESS
+    if !st_ok(ok_bpf_x64 && ok_bpf_arm, "Seccomp cBPF blocks AF_ALG (incl. 64-bit upper-word bypass) on x64 & arm64") { << false }
+
+    // 16. CVE-2026-31431 Linux kernel version audit matrix
+    vuln_k := [
+        "6.6.134-0-virt", "6.6.136", "6.18.21-0-virt", "6.12.84",
+        "6.1.169", "5.15.203", "5.10.253", "6.19.11",
+        "4.14.0", "6.8.0-generic", "", "invalid"
+    ]
+    patch_k := [
+        "6.6.137-0-virt", "6.18.22-0-virt", "6.18.30-lts", "6.12.85",
+        "6.1.170", "5.15.204", "5.10.254", "6.19.12",
+        "6.20-rc1", "7.0.0", "4.13.16"
+    ]
+    $ok_kmat := true
+    for i in 0:vuln_k.len {
+        kv := vuln_k[i] + ""
+        if core.is_linux_kernel_patched_cve_2026_31431(&kv) { ok_kmat = false }
+    }
+    for i in 0:patch_k.len {
+        kv := patch_k[i] + ""
+        if !core.is_linux_kernel_patched_cve_2026_31431(&kv) { ok_kmat = false }
+    }
+    if !st_ok(ok_kmat, "CVE-2026-31431 Linux kernel version matrix matches upstream fix thresholds") { << false }
+
+    // 17. EOL Alpine v3.20 -> v3.23 config.xun auto-migration
+    mig_cfg_raw := "alpine_mirrors:\n  - https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.20/releases/\n  - https://internal.corp/alpine/custom/\n"
+    mig_cfg := core.parse_engine_config_doc(&mig_cfg_raw, &cfg)
+    ok_mig := mig_cfg.alpine_mirrors.len == 2 &&
+              mig_cfg.alpine_mirrors[0] == "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.23/releases/" &&
+              mig_cfg.alpine_mirrors[1] == "https://internal.corp/alpine/custom/"
+    << st_ok(ok_mig, "config.xun auto-migrates EOL Alpine v3.20 mirror URLs to v3.23")
 }
 
 fn ipam_worker(root string, idx int, out chan string) {

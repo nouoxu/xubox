@@ -112,6 +112,8 @@ pub fn microvm_init_script() string {
        "mount -t devpts devpts /dev/pts\n" +
        "mount -t tmpfs tmpfs /dev/shm\n" +
        "mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true\n" +
+       "mkdir -p /etc/modprobe.d\n" +
+       "printf 'install af_alg /bin/false\\ninstall algif_aead /bin/false\\nblacklist af_alg\\nblacklist algif_aead\\n' > /etc/modprobe.d/xubox-blacklist.conf\n" +
        "# 1. Load boot block/fs drivers from initial initramfs BEFORE mounting modloop\n" +
        "for m in virtio_pci virtio_mmio virtio_blk squashfs loop; do modprobe \"$m\" 2>/dev/null || true; done\n" +
        "# 2. Mount Alpine modloop-virt squashfs and replace /lib/modules directory with symlink\n" +
@@ -121,7 +123,7 @@ pub fn microvm_init_script() string {
        "  ln -s /.modloop/modules /lib/modules\n" +
        "fi\n" +
        "# 3. Load filesystem/container/network/9p drivers\n" +
-       "for m in ext4 mbcache jbd2 crc16 crc32c_generic virtio_net overlay veth bridge af_packet 9pnet_virtio 9p; do modprobe \"$m\" 2>/dev/null || true; done\n" +
+       "for m in ext4 mbcache jbd2 crc16 crc32c_generic virtio_net virtio_rng overlay veth bridge af_packet 9pnet_virtio 9p; do modprobe \"$m\" 2>/dev/null || true; done\n" +
        "# 4. Mount persistent RW ext2/ext4 disk (/dev/vdb) onto /var/lib/xubox (fallback to tmpfs)\n" +
        "j=0; while [ $j -lt 10 ] && [ ! -b /dev/vdb ]; do sleep 0.1; j=$((j+1)); done\n" +
        "if [ -b /dev/vdb ] && mount -t ext4 -o rw,noatime /dev/vdb /var/lib/xubox 2>/dev/null; then\n" +
@@ -153,6 +155,9 @@ pub fn microvm_init_script() string {
        "ip route add default via 10.0.2.2 2>/dev/null || route add default gw 10.0.2.2 2>/dev/null || true\n" +
        "echo 'nameserver 10.0.2.3' > /etc/resolv.conf\n" +
        "echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true\n" +
+       "# 7. CVE-2026-31431 hardening: unload AF_ALG/algif_aead & permanently disable kernel module autoloading\n" +
+       "rmmod algif_aead af_alg 2>/dev/null || true\n" +
+       "echo 1 > /proc/sys/kernel/modules_disabled 2>/dev/null || true\n" +
        "echo '[xubox-vm] starting xubox daemon on 10.0.2.15:23750 (token-authenticated)'\n" +
        "exec /sbin/xubox serve --listen 10.0.2.15:23750 --root /var/lib/xubox --in-vm\n"
 }

@@ -62,7 +62,7 @@ pub fn default_engine_config(root string) EngineConfig {
         api_port: XUBOX_DEFAULT_API_PORT,
         registry_mirror: "",
         registry_mirrors: []string{},
-        alpine_mirrors: ["https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/"],
+        alpine_mirrors: ["https://dl-cdn.alpinelinux.org/alpine/v" + ALPINE_GUEST_BRANCH + "/releases/"],
         proxy: os.getenv("HTTPS_PROXY"),
         vm_cpus: 2,
         vm_memory_mb: 1024,
@@ -179,6 +179,13 @@ pub fn parse_dns_csv(csv &string) []string {
         if !dup { out.push(v) }
     }
     << out
+}
+
+pub fn migrate_eol_alpine_mirror(u &string) string {
+    if strings.contains(u, "/alpine/v3.20/releases") {
+        << strings.replace_all(u, "/alpine/v3.20/releases", "/alpine/v" + ALPINE_GUEST_BRANCH + "/releases")
+    }
+    << *u + ""
 }
 
 pub fn normalize_mirror_url(raw &string, trailing_slash bool) string {
@@ -309,7 +316,8 @@ pub fn parse_engine_config_doc(raw &string, base &EngineConfig) EngineConfig {
         raw_am := xun_get_str_list(&doc, rt, "alpine_mirrors")
         $clean_am := []string{}
         for i in 0:raw_am.len {
-            u := normalize_mirror_url(&raw_am[i], true)
+            u0 := normalize_mirror_url(&raw_am[i], true)
+            u := migrate_eol_alpine_mirror(&u0)
             if u.len > 0 { clean_am.push(u) }
         }
         if clean_am.len > 0 {
@@ -408,7 +416,11 @@ pub fn load_engine_config(root string) EngineConfig {
     p := config_path_for(&r)
     raw := try_read_str(&p)
     if raw.len > 0 {
-        << parse_engine_config_doc(&raw, &base)
+        parsed := parse_engine_config_doc(&raw, &base)
+        if strings.contains(&raw, "/alpine/v3.20/releases") {
+            _ := try_save_engine_config(&r, &parsed)
+        }
+        << parsed
     }
     $seeded := clone_engine_config(&base)
     tpl_p := find_bundled_config_template()

@@ -35,25 +35,99 @@ fn find_linux_guest_bin(arch &string) string {
     << ""
 }
 
+pub fn parse_content_range_total(cr &string) int {
+    sl := strings.last_index_byte(cr, 47)
+    if sl < 0 || sl + 1 >= cr.len { << -1 }
+    tail := (*cr)[(sl + 1):cr.len]
+    tot_s := strings.trim_space(&tail)
+    if tot_s.len == 0 || tot_s == "*" { << -1 }
+    << core.try_atoi(&tot_s, -1)
+}
+
+fn write_file_chunk(wf $&os.File, data &string) int {
+    $off := 0
+    while off < data.len {
+        piece := (*data)[off:data.len]
+        n := wf.write(piece) >>>
+        if n <= 0 {
+            >> errors.new("download write failed: zero bytes written")
+        }
+        off += n
+    }
+    << off
+}
+
 fn download_file_to(url_s &string, dst &string, proxy &string) int {
     st := core.try_stat_ex(dst)
     if !st.is_dir && st.size > 100000 {
         << st.size
     }
     $c := http.new_client()
-    c.set_timeout(30 * 1000000000)
+    c.set_timeout(60 * 1000000000)
     c.set_disable_compression(true)
     if proxy.len > 0 { c.set_proxy(proxy + "") }
-    resp := c.get(url_s + "") >>>
-    if resp.status_code() != 200 {
-        >> errors.new("download failed (" + *url_s + "): HTTP " + strconv.itoa(resp.status_code()))
+    chunk_sz := 4 * 1024 * 1024
+    first_rng := "Range: bytes=0-" + strconv.itoa(chunk_sz - 1) + "\r\n"
+    resp := c.get_extra(url_s + "", first_rng) >>>
+    code := resp.status_code()
+    if code == 200 {
+        body := resp.body()
+        body_len := body.len
+        tmp := *dst + ".part"
+        _ := os.write(strings.clone(&tmp), body) >>>
+        _ := os.rename(tmp, *dst + "") >>>
+        << body_len
     }
-    body := resp.body()
-    body_len := body.len
+    if code != 206 {
+        >> errors.new("download failed (" + *url_s + "): HTTP " + strconv.itoa(code))
+    }
+    cr := resp.header("Content-Range")
+    total := parse_content_range_total(&cr)
+    first_body := resp.body()
+    if total <= 0 || first_body.len == 0 || first_body.len > total {
+        >> errors.new("download failed (" + *url_s + "): invalid HTTP 206 Content-Range: " + cr)
+    }
     tmp := *dst + ".part"
-    _ := os.write(strings.clone(&tmp), body) >>>
-    _ := os.rename(tmp, *dst + "") >>>
-    << body_len
+    $wf := os.open_file(strings.clone(&tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 420) >>>
+    _ := write_file_chunk($&wf, &first_body) >>> (e) {
+        core.try_close_file($&wf)
+        _ := core.try_remove(&tmp)
+        >> e
+    }
+    $written := first_body.len
+    while written < total {
+        $end := written + chunk_sz - 1
+        if end >= total { end = total - 1 }
+        rng := "Range: bytes=" + strconv.itoa(written) + "-" + strconv.itoa(end) + "\r\n"
+        r2 := c.get_extra(url_s + "", rng) >>> (e) {
+            core.try_close_file($&wf)
+            _ := core.try_remove(&tmp)
+            >> e
+        }
+        if r2.status_code() != 206 {
+            core.try_close_file($&wf)
+            _ := core.try_remove(&tmp)
+            >> errors.new("download failed (" + *url_s + "): expected HTTP 206, got " + strconv.itoa(r2.status_code()))
+        }
+        b2 := r2.body()
+        if b2.len <= 0 || written + b2.len > total {
+            core.try_close_file($&wf)
+            _ := core.try_remove(&tmp)
+            >> errors.new("download failed (" + *url_s + "): invalid 206 chunk length")
+        }
+        _ := write_file_chunk($&wf, &b2) >>> (e) {
+            core.try_close_file($&wf)
+            _ := core.try_remove(&tmp)
+            >> e
+        }
+        written += b2.len
+    }
+    core.try_close_file($&wf)
+    _ := os.rename(strings.clone(&tmp), *dst + "") >>> (e) {
+        _ := core.try_remove(&tmp)
+        >> e
+    }
+    << written
 }
 
 fn try_download_file_to(url_s &string, dst &string, proxy &string, err_out $&string) int {
@@ -70,7 +144,7 @@ pub fn download_from_mirrors(cfg &core.EngineConfig, rel_path &string, dst &stri
     }
     $mirrors := core.clone_strings(&cfg.alpine_mirrors)
     if mirrors.len == 0 {
-        mirrors = ["https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/"]
+        mirrors = ["https://dl-cdn.alpinelinux.org/alpine/v" + core.ALPINE_GUEST_BRANCH + "/releases/"]
     }
     $last_err := "no mirror reachable"
     for i in 0:mirrors.len {
@@ -203,16 +277,17 @@ fn initrd_stamp_path(root_dir &string) string {
 
 pub fn expected_initrd_stamp(cfg &core.EngineConfig) string {
     _ := cfg
+    tag := core.XUBOX_VERSION + ":" + core.ALPINE_GUEST_BRANCH + ":cve2026-31431"
     ga := host_guest_arch_name()
     gbin := find_linux_guest_bin(&ga)
     if gbin.len == 0 {
-        << core.XUBOX_VERSION
+        << tag
     }
     gst := core.try_stat_ex(&gbin)
     if gst.is_dir || gst.size <= 0 {
-        << core.XUBOX_VERSION
+        << tag
     }
-    << core.XUBOX_VERSION + ":" + strconv.itoa(gst.size) + ":" + strconv.itoa(gst.mod_time_ns)
+    << tag + ":" + strconv.itoa(gst.size) + ":" + strconv.itoa(gst.mod_time_ns)
 }
 
 pub fn machine_init(cfg &core.EngineConfig) int {
@@ -236,14 +311,14 @@ pub fn machine_init(cfg &core.EngineConfig) int {
     cache_sub := "machine/cache"
     cdir := core.path_join2(&cfg.root_dir, &cache_sub)
     os.mkdir_all(strings.clone(&cdir)) >>>
-    vml_name := "vmlinuz-virt-" + alpine_arch
-    ini_name := "initramfs-virt-" + alpine_arch
-    mdl_name := "modloop-virt-" + alpine_arch
+    vml_name := "vmlinuz-virt-" + core.ALPINE_GUEST_BRANCH + "-" + alpine_arch
+    ini_name := "initramfs-virt-" + core.ALPINE_GUEST_BRANCH + "-" + alpine_arch
+    mdl_name := "modloop-virt-" + core.ALPINE_GUEST_BRANCH + "-" + alpine_arch
     vml := core.path_join2(&cdir, &vml_name)
     ini := core.path_join2(&cdir, &ini_name)
     mdl := core.path_join2(&cdir, &mdl_name)
 
-    println("[xubox machine] checking Alpine 3.20 virt kernel & modloop (" + alpine_arch + ")...")
+    println("[xubox machine] checking Alpine " + core.ALPINE_GUEST_BRANCH + " virt kernel & modloop (" + alpine_arch + ")...")
     rel_vml := alpine_arch + "/netboot/vmlinuz-virt"
     rel_ini := alpine_arch + "/netboot/initramfs-virt"
     rel_mdl := alpine_arch + "/netboot/modloop-virt"

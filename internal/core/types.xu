@@ -3,7 +3,7 @@
 #strconv
 #strings
 
-pub const XUBOX_VERSION = "0.3.1"
+pub const XUBOX_VERSION = "0.3.2"
 
 pub const XUBOX_DOCKER_API_VERSION = "1.45"
 
@@ -16,6 +16,8 @@ pub const XUBOX_DEFAULT_SUBNET = "172.20.0.0/16"
 pub const XUBOX_DEFAULT_GATEWAY = "172.20.0.1"
 
 pub const XUBOX_DEFAULT_REGISTRY = "registry-1.docker.io"
+
+pub const ALPINE_GUEST_BRANCH = "3.23"
 
 // Container states
 pub const CTR_CREATED = "created"
