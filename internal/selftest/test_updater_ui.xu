@@ -3,7 +3,9 @@
 #archive/tar
 #archive/zip
 #compress/gzip
+#crypto/ed25519
 #crypto/sha256
+#encoding/base64
 #internal/core
 #internal/desktop
 xrt #internal/runtime
@@ -482,6 +484,34 @@ fn test_updater_and_container_update(tmp_root &string) bool {
     }
     chk_ok := info.update_available && info.latest_version == ver && info.expected_sha256 == good_sha
     if !st_ok(chk_ok, "Updater check_for_update discovers v9.9.9 & SHA-256 from mirror") { << false }
+    info_json := updater.encode_update_info_json(&info)
+    json_ok := strings.contains(&info_json, "\"ok\":true") &&
+               strings.contains(&info_json, "\"download_url\":") &&
+               strings.contains(&info_json, "\"signature_verified\":false") &&
+               strings.contains(&info_json, "\"is_app_bundle\":")
+    if !st_ok(json_ok, "Updater JSON emits Contract v1 keys alongside legacy keys") { << false }
+
+    // Optional Ed25519 SHA256SUMS.txt.sig verification (valid & tampered)
+    seed := ed25519.generate_key() >>> (e) {
+        _ := st_ok(false, "Ed25519 generate_key: " + e.msg())
+        << false
+    }
+    pub_k := ed25519.public(&seed) >>> (e) {
+        _ := st_ok(false, "Ed25519 public: " + e.msg())
+        << false
+    }
+    msg_ed := updater.UPD_SIG_DOMAIN + "\n" + sums_txt
+    sig_k := ed25519.sign(&seed, &msg_ed) >>> (e) {
+        _ := st_ok(false, "Ed25519 sign: " + e.msg())
+        << false
+    }
+    pub_b64 := base64.encode_to_string(pub_k + "")
+    sig_b64 := base64.encode_to_string(sig_k + "")
+    bad_sums := sums_txt + "tampered"
+    ed_ok := updater.verify_sums_ed25519(&sums_txt, &sig_b64, &pub_b64) &&
+             !updater.verify_sums_ed25519(&bad_sums, &sig_b64, &pub_b64)
+    if !st_ok(ed_ok, "Updater Ed25519 verifies valid SHA256SUMS.txt.sig and rejects tamper") { << false }
+    if !st_ok(updater.resolve_executable_path(&"").len > 0, "Updater resolve_executable_path non-empty") { << false }
 
     // Tampered archive MUST fail SHA-256 check and leave existing binary intact
     $tamper_err := ""

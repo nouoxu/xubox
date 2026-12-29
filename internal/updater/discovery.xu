@@ -1,9 +1,12 @@
 @internal/updater
 
+#crypto/ed25519
+#encoding/base64
 #encoding/json
 #errors
 #internal/core
 #net/http
+#os
 #strconv
 #strings
 #time
@@ -11,6 +14,9 @@
 pub const GITHUB_REPO = "xu-language/xubox"
 pub const GITHUB_API_BASE = "https://api.github.com/repos/xu-language/xubox/releases"
 pub const GITHUB_WEB_BASE = "https://github.com/xu-language/xubox/releases"
+pub const MIRROR_ENV = "XUBOX_UPDATE_MIRROR"
+pub const ED25519_PUB_ENV = "XUBOX_UPDATE_ED25519_PUB"
+pub const UPD_SIG_DOMAIN = "xu-release-sums-v1"
 
 const MAX_ARCHIVE_BYTES = 134217728
 const MAX_EXTRACT_ENTRIES = 512
@@ -27,6 +33,7 @@ pub struct UpdateInfo {
     pub expected_sha256 string
     pub checksums_url string
     pub release_url string
+    pub signature_verified bool
     pub source string
 }
 
@@ -39,7 +46,25 @@ pub struct UpdateApplyResult {
     pub guest_updated bool
     pub desktop_updated bool
     pub vm_restarted bool
+    pub signature_verified bool
     pub sha256 string
+}
+
+pub fn verify_sums_ed25519(sums_raw &string, sig_b64 &string, pub_b64 &string) bool {
+    ps := strings.trim_space(pub_b64)
+    ss := strings.trim_space(sig_b64)
+    if ps.len == 0 || ss.len == 0 { << false }
+    pub_raw := base64.decode_string(ps) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    sig_raw := base64.decode_string(ss) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    if pub_raw.len != 32 || sig_raw.len != 64 { << false }
+    msg := UPD_SIG_DOMAIN + "\n" + *sums_raw
+    << ed25519.verify(&pub_raw, &msg, &sig_raw)
 }
 
 pub fn empty_update_info() UpdateInfo {
@@ -55,6 +80,7 @@ pub fn empty_update_info() UpdateInfo {
         expected_sha256: "",
         checksums_url: "",
         release_url: "",
+        signature_verified: false,
         source: ""
     }
 }
@@ -412,6 +438,10 @@ pub fn check_for_update(
     if mirror.len == 0 {
         mirror = strings.trim_right(&strings.trim_space(&cfg.update_mirror), "/")
     }
+    if mirror.len == 0 {
+        em := os.getenv(MIRROR_ENV)
+        mirror = strings.trim_right(&strings.trim_space(&em), "/")
+    }
     $is_custom := mirror.len > 0
     $api_base := GITHUB_API_BASE
     $web_base := GITHUB_WEB_BASE
@@ -476,6 +506,20 @@ pub fn check_for_update(
     if !try_fetch_sums_from_candidates(&cands, &bases, &cfg.proxy, allow_insecure_http, $&sums_raw, $&info.checksums_url, $&dl_base, $&fetch_err) {
         >> errors.new("failed downloading SHA256SUMS.txt from " + info.source + ": " + fetch_err)
     }
+    ep_raw := os.getenv(ED25519_PUB_ENV)
+    ep := strings.trim_space(&ep_raw)
+    if ep.len > 0 {
+        sig_u := info.checksums_url + ".sig"
+        $sig_b := ""
+        $sig_e := ""
+        sig_st := try_http_get_ok(&sig_u, &cfg.proxy, allow_insecure_http, "text/plain", 15, $&sig_b, $&sig_e)
+        if sig_st == 200 && strings.trim_space(&sig_b).len > 0 {
+            if !verify_sums_ed25519(&sums_raw, &sig_b, &ep) {
+                >> errors.new("Ed25519 signature verification FAILED for " + info.checksums_url)
+            }
+            info.signature_verified = true
+        }
+    }
     if info.tag.len == 0 {
         if req_tag.len > 0 {
             info.tag = req_tag + ""
@@ -496,28 +540,35 @@ pub fn check_for_update(
 }
 
 pub fn encode_update_info_json(info &UpdateInfo) string {
-    << "{\"current_version\":" + json.quote(&info.current_version) +
+    << "{\"ok\":true,\"current_version\":" + json.quote(&info.current_version) +
        ",\"latest_version\":" + json.quote(&info.latest_version) +
        ",\"tag\":" + json.quote(&info.tag) +
        ",\"target\":" + json.quote(&info.target) +
        ",\"update_available\":" + core.bool_to_str(info.update_available) +
        ",\"is_desktop\":" + core.bool_to_str(info.is_desktop) +
+       ",\"is_app_bundle\":" + core.bool_to_str(info.is_desktop) +
        ",\"archive_name\":" + json.quote(&info.archive_name) +
        ",\"archive_url\":" + json.quote(&info.archive_url) +
+       ",\"download_url\":" + json.quote(&info.archive_url) +
        ",\"expected_sha256\":" + json.quote(&info.expected_sha256) +
        ",\"checksums_url\":" + json.quote(&info.checksums_url) +
        ",\"release_url\":" + json.quote(&info.release_url) +
+       ",\"signature_verified\":" + core.bool_to_str(info.signature_verified) +
        ",\"source\":" + json.quote(&info.source) + "}"
 }
 
 pub fn encode_update_apply_json(r &UpdateApplyResult) string {
-    << "{\"from_version\":" + json.quote(&r.from_version) +
+    << "{\"ok\":true,\"from_version\":" + json.quote(&r.from_version) +
        ",\"to_version\":" + json.quote(&r.to_version) +
        ",\"target\":" + json.quote(&r.target) +
        ",\"install_path\":" + json.quote(&r.install_path) +
        ",\"backup_path\":" + json.quote(&r.backup_path) +
        ",\"guest_updated\":" + core.bool_to_str(r.guest_updated) +
        ",\"desktop_updated\":" + core.bool_to_str(r.desktop_updated) +
+       ",\"app_bundle_updated\":" + core.bool_to_str(r.desktop_updated) +
+       ",\"companion_updated\":" + core.bool_to_str(r.guest_updated) +
        ",\"vm_restarted\":" + core.bool_to_str(r.vm_restarted) +
+       ",\"signature_verified\":" + core.bool_to_str(r.signature_verified) +
+       ",\"relaunch_required\":true" +
        ",\"sha256\":" + json.quote(&r.sha256) + "}"
 }

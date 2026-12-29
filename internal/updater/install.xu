@@ -183,6 +183,29 @@ fn find_dir_recursive(dir &string, want_name &string, depth int) string {
     << ""
 }
 
+fn upd_try_readlink(p &string) string {
+    << os.readlink(*p + "") >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+fn upd_follow_symlinks(raw &string) string {
+    $cur := *raw + ""
+    if const @target_os == "windows" { << cur }
+    for _ in 0:16 {
+        lk := upd_try_readlink(&cur)
+        if lk.len == 0 { <- }
+        if strings.has_prefix(&lk, "/") { cur = core.try_abs_path(&lk) }
+        else {
+            par := filepath.dir(&cur)
+            jn := core.path_join2(&par, &lk)
+            cur = core.try_abs_path(&jn)
+        }
+    }
+    << cur
+}
+
 pub fn resolve_executable_path(install_dir_override &string) string {
     $bin_name := "xubox"
     if const @target_os == "windows" { bin_name = "xubox.exe" }
@@ -201,15 +224,18 @@ pub fn resolve_executable_path(install_dir_override &string) string {
     args := os.args()
     if args.len > 0 && args[0].len > 0 {
         a0 := args[0] + ""
+        $r := ""
         if strings.contains(&a0, "/") || strings.contains(&a0, "\\") {
-            << core.try_abs_path(&a0)
+            r = core.try_abs_path(&a0)
+        } else {
+            found := exec.look_path(a0 + "") >>> (e) {
+                _ := e.msg()
+                << ""
+            }
+            if found.len > 0 { r = core.try_abs_path(&found) }
+            else { r = core.try_abs_path(&a0) }
         }
-        found := exec.look_path(a0 + "") >>> (e) {
-            _ := e.msg()
-            << ""
-        }
-        if found.len > 0 { << core.try_abs_path(&found) }
-        << core.try_abs_path(&a0)
+        if r.len > 0 { << upd_follow_symlinks(&r) }
     }
     << ""
 }
@@ -390,6 +416,7 @@ pub fn perform_self_update(
         guest_updated: false,
         desktop_updated: false,
         vm_restarted: false,
+        signature_verified: info.signature_verified,
         sha256: actual_sha
     }
 

@@ -27,7 +27,7 @@ fn cmd_self_update(args &[]string, cfg &core.EngineConfig) int {
         if a == "--self" {
             // Explicit self-update alias when invoked as `xubox update --self`
         } else if a == "--check" || a == "-c" { check_only = true }
-        else if a == "--desktop" { want_desktop = true }
+        else if a == "--desktop" || a == "--app-bundle" { want_desktop = true }
         else if a == "--restart-vm" { restart_vm = true }
         else if a == "--rollback" { rollback = true }
         else if a == "--force" || a == "-f" { force = true }
@@ -50,7 +50,7 @@ fn cmd_self_update(args &[]string, cfg &core.EngineConfig) int {
             << 1
         }
         if as_json {
-            println("{\"rolled_back\":true,\"install_path\":" + json.quote(&restored) + "}")
+            println("{\"ok\":true,\"rolled_back\":true,\"restored_path\":" + json.quote(&restored) + ",\"install_path\":" + json.quote(&restored) + "}")
         } else {
             println("Rolled back XuBox binary from backup: " + restored)
         }
