@@ -1,0 +1,531 @@
+@internal/cli
+
+#encoding/json
+#internal/core
+#internal/daemon
+#internal/oci
+xrt #internal/runtime
+#os
+#path/filepath
+#strconv
+#strings
+
+fn cmd_run(args &[]string, cfg &core.EngineConfig) int {
+    if args.len >= 3 && (args[2] == "-h" || args[2] == "--help") {
+        println("usage: xubox run [-d] [-c container.xun] [--name N] [-p host:ctr] [-v src:dst] [-m mem] [--cpus N] [--restart policy] <image> [cmd...]")
+        << 0
+    }
+    $detached := false
+    $publish_all := false
+    $cfg_file := ""
+    $sp := core.empty_container_spec()
+    sp.no_new_privs = cfg.default_no_new_privs
+    sp.seccomp_profile = cfg.default_seccomp + ""
+    if sp.seccomp_profile.len == 0 { sp.seccomp_profile = "default" }
+    $ports := []string{}
+    $vols := []string{}
+
+    // Pre-scan for -c/--config BEFORE the image positional arg
+    $pi := 2
+    while pi < args.len {
+        pa := args[pi] + ""
+        if pa == "-c" || pa == "--config" {
+            cfg_file = core.arg_next(args, $&pi)
+        } else if pa == "--name" || pa == "--hostname" || pa == "-h" || pa == "-w" || pa == "--workdir" ||
+                  pa == "-u" || pa == "--user" || pa == "--network" || pa == "--net" || pa == "--restart" ||
+                  pa == "--dns" || pa == "-p" || pa == "--publish" || pa == "-v" || pa == "--volume" ||
+                  pa == "-e" || pa == "--env" || pa == "-m" || pa == "--memory" || pa == "--cpus" ||
+                  pa == "--pids-limit" || pa == "--io-read-bps" || pa == "--io-write-bps" ||
+                  pa == "--cap-drop" || pa == "--cap-add" || pa == "--security-opt" {
+            _ := core.arg_next(args, $&pi)
+        } else if !strings.has_prefix(&pa, "-") {
+            <-
+        }
+        pi += 1
+    }
+    if cfg_file.len > 0 {
+        abs_cf := core.try_abs_path(&cfg_file)
+        raw_cf := os.read(abs_cf + "") >>> (e) {
+            eprintln("failed reading container config '" + cfg_file + "': " + e.msg())
+            << 1
+        }
+        base_d := filepath.dir(&abs_cf)
+        sp_f := core.parse_container_run_file(&raw_cf, &base_d) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        sp = sp_f
+        if sp.seccomp_profile.len == 0 {
+            if cfg.default_seccomp.len > 0 { sp.seccomp_profile = cfg.default_seccomp + "" }
+            else { sp.seccomp_profile = "default" }
+        }
+        for k in 0:sp.ports.len { ports.push(core.format_port_spec(&sp.ports[k])) }
+        for k in 0:sp.volumes.len { vols.push(core.format_volume_spec(&sp.volumes[k])) }
+    }
+
+    $cli_cmds := []string{}
+    $cli_img_set := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if cli_img_set {
+            cli_cmds.push(a)
+            i += 1
+            ->
+        }
+        if a == "-d" || a == "--detach" { detached = true }
+        else if a == "--rm" { sp.auto_remove = true }
+        else if a == "--privileged" { sp.privileged = true }
+        else if a == "--read-only" { sp.read_only_rootfs = true }
+        else if a == "--cap-drop" { sp.cap_drop.push(core.arg_next(args, $&i)) }
+        else if a == "--cap-add" { sp.cap_add.push(core.arg_next(args, $&i)) }
+        else if a == "--security-opt" {
+            so := strings.to_lower(&strings.trim_space(&core.arg_next(args, $&i)))
+            if so == "no-new-privileges" || so == "no-new-privileges=true" || so == "no-new-privileges:true" {
+                sp.no_new_privs = true
+            } else if so == "no-new-privileges=false" || so == "no-new-privileges:false" {
+                sp.no_new_privs = false
+            } else if so == "seccomp=unconfined" || so == "seccomp:unconfined" {
+                sp.seccomp_profile = "unconfined"
+            } else if so == "seccomp=default" || so == "seccomp:default" {
+                sp.seccomp_profile = "default"
+            } else {
+                eprintln("unsupported --security-opt: " + so)
+                << 1
+            }
+        } else if a == "-P" || a == "--publish-all" { publish_all = true }
+        else if a == "-c" || a == "--config" { _ := core.arg_next(args, $&i) }
+        else if a == "-i" || a == "-t" || a == "-it" || a == "-ti" { }
+        else if a == "--name" { sp.name = core.arg_next(args, $&i) }
+        else if a == "--hostname" || a == "-h" { sp.hostname = core.arg_next(args, $&i) }
+        else if a == "-w" || a == "--workdir" { sp.workdir = core.arg_next(args, $&i) }
+        else if a == "-u" || a == "--user" { sp.user = core.arg_next(args, $&i) }
+        else if a == "--network" || a == "--net" { sp.network = core.arg_next(args, $&i) }
+        else if a == "--restart" { sp.restart_policy = core.arg_next(args, $&i) }
+        else if a == "--dns" { sp.dns.push(core.arg_next(args, $&i)) }
+        else if a == "-p" || a == "--publish" { ports.push(core.arg_next(args, $&i)) }
+        else if a == "-v" || a == "--volume" { vols.push(core.arg_next(args, $&i)) }
+        else if a == "-e" || a == "--env" { sp.env.push(core.arg_next(args, $&i)) }
+        else if a == "-m" || a == "--memory" {
+            ms := core.arg_next(args, $&i)
+            sp.limits.memory_bytes = core.parse_byte_size(&ms) >>> (e) {
+                eprintln(e.msg())
+                << 1
+            }
+        } else if a == "--cpus" {
+            cs := core.arg_next(args, $&i)
+            sp.limits.cpus_milli = core.parse_cpus_milli(&cs) >>> (e) {
+                eprintln(e.msg())
+                << 1
+            }
+        } else if a == "--pids-limit" {
+            ps := core.arg_next(args, $&i)
+            sp.limits.pids_limit = core.try_atoi(&ps, 0)
+        } else if a == "--io-read-bps" {
+            rs := core.arg_next(args, $&i)
+            sp.limits.io_read_bps = core.parse_byte_size(&rs) >>> (e) {
+                eprintln(e.msg())
+                << 1
+            }
+        } else if a == "--io-write-bps" {
+            ws := core.arg_next(args, $&i)
+            sp.limits.io_write_bps = core.parse_byte_size(&ws) >>> (e) {
+                eprintln(e.msg())
+                << 1
+            }
+        } else if !strings.has_prefix(&a, "-") {
+            sp.image = a
+            cli_img_set = true
+        }
+        i += 1
+    }
+    if cli_cmds.len > 0 { sp.cmd = core.clone_strings(&cli_cmds) }
+    if sp.image.len == 0 {
+        eprintln("usage: xubox run [-c container.xun] [options] <image> [cmd...]")
+        << 1
+    }
+    sp.ports = []core.PortMapping{}
+    for k in 0:ports.len {
+        pm := core.try_parse_port_spec(&ports[k])
+        if pm.container_port > 0 {
+            sp.ports.push(core.PortMapping{
+                host_ip: pm.host_ip + "",
+                host_port: pm.host_port,
+                container_port: pm.container_port,
+                proto: pm.proto + ""
+            })
+        }
+    }
+    sp.volumes = []core.VolumeMount{}
+    for k in 0:vols.len {
+        vm := core.parse_volume_spec(&vols[k]) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        sp.volumes.push(vm)
+    }
+    _ := core.validate_container_security_policy(cfg, &sp) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+
+    if const @target_os == "linux" {
+        existing_im := oci.try_find_local_image(&cfg.root_dir, &sp.image)
+        if existing_im.digest.len == 0 {
+            wa := core.default_container_arch()
+            _ := oci.registry_pull(&cfg.root_dir, &sp.image, &wa, &cfg.proxy) >>> (e2) {
+                eprintln("auto-pull failed: " + e2.msg())
+                << 1
+            }
+        }
+        $created := xrt.create_container_record(&cfg.root_dir, &sp) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        if publish_all {
+            xrt.assign_publish_all_ports(&cfg.root_dir, $&created.ports)
+            _ := core.try_save_container_spec(&cfg.root_dir, &created)
+        }
+        if detached {
+            _ := xrt.linux_spawn_detached_shim(&cfg.root_dir, &created.id) >>> (e) {
+                eprintln(e.msg())
+                << 1
+            }
+            println(created.id)
+            pub_u := core.first_published_http_url(&created.ports)
+            if pub_u.len > 0 { eprintln("[xubox] listening on " + pub_u) }
+            << 0
+        }
+        << xrt.linux_run_container_sync(&cfg.root_dir, &created.id, false) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+    }
+
+    _ := daemon.ensure_vm_ready(cfg) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    $vm_vols := []string{}
+    for k in 0:vols.len {
+        vm_vols.push(daemon.translate_volume_for_vm(&vols[k]))
+    }
+    $body := core.encode_container_run_rpc_json(&sp, cfg, detached, &vm_vols)
+    if publish_all && body.len > 1 && strings.has_suffix(&body, "}") {
+        body = body[0:(body.len - 1)] + ",\"publish_all\":true}"
+    }
+    resp := daemon.vm_http_post_json(cfg, "/xubox/v1/run", &body) >>> (e) {
+        eprintln("run failed: " + e.msg())
+        << 1
+    }
+    if resp.status_code() != 200 {
+        eprintln("run failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+        << 1
+    }
+    rb := resp.body()
+    d := json.parse(&rb)
+    if !d.ok() {
+        println(rb)
+        << 0
+    }
+    if detached {
+        cid := core.json_get_str(&d, d.root(), "Id", "")
+        daemon.reconcile_all_port_proxies(cfg)
+        println(cid)
+        pub_u := core.first_published_http_url(&sp.ports)
+        if pub_u.len > 0 { eprintln("[xubox] listening on " + pub_u) }
+        << 0
+    }
+    if !sp.auto_remove { daemon.sync_vm_containers_to_host(cfg) }
+    logs := core.json_get_str(&d, d.root(), "Logs", "")
+    if logs.len > 0 { println(logs) }
+    << core.json_get_int(&d, d.root(), "ExitCode", 0)
+}
+
+fn append_local_ps_rows(root_dir &string, all bool, rows $&[][]string) {
+    cids := core.list_container_ids(root_dir)
+    for i in 0:cids.len {
+        id := cids[i] + ""
+        sp := core.try_load_container_spec(root_dir, &id)
+        if sp.id.len == 0 { -> }
+        st := core.load_container_state(root_dir, &id)
+        if !all && st.status != core.CTR_RUNNING { -> }
+        $ip_s := st.ip_addr + ""
+        if ip_s.len == 0 { ip_s = sp.ip_addr + "" }
+        rows.push([
+            core.short_id(&sp.id),
+            sp.image + "",
+            st.status + "",
+            ip_s,
+            core.format_ports_display(&sp.ports),
+            sp.name + ""
+        ])
+    }
+}
+
+fn cmd_ps(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox ps [-a|--all]")
+        << 0
+    }
+    $all := false
+    for i in 2:args.len { if args[i] == "-a" || args[i] == "--all" { all = true } }
+    headers := ["CONTAINER ID", "IMAGE", "STATUS", "IP", "PORTS", "NAMES"]
+    $rows := [][]string{}
+    if const @target_os == "linux" {
+        append_local_ps_rows(&cfg.root_dir, all, $&rows)
+    } else {
+        if !daemon.machine_ping(cfg) {
+            if all { append_local_ps_rows(&cfg.root_dir, true, $&rows) }
+        } else {
+            daemon.reconcile_all_port_proxies(cfg)
+            $path := "/containers/json"
+            if all { path = "/containers/json?all=1" }
+            r := daemon.vm_http_get(cfg, path) >>> (e) {
+                eprintln(e.msg())
+                << 1
+            }
+            rb := r.body()
+            d := json.parse(&rb)
+            if d.ok() && d.is_list(d.root()) {
+                for i in 0:d.count(d.root()) {
+                    it := d.at(d.root(), i)
+                    id := core.json_get_str(&d, it, "Id", "")
+                    pts := core.parse_ports_from_json(&d, it)
+                    rows.push([
+                        core.short_id(&id),
+                        core.json_get_str(&d, it, "Image", ""),
+                        core.json_get_str(&d, it, "State", ""),
+                        core.json_get_str(&d, it, "IpAddr", ""),
+                        core.format_ports_display(&pts),
+                        core.json_get_str(&d, it, "Name", "")
+                    ])
+                }
+            }
+        }
+    }
+    println(core.format_aligned_table(&headers, &rows))
+    if rows.len == 0 {
+        if all {
+            println("No containers yet. Run 'xubox run -d -p 8080:80 nginx:alpine-slim' or 'xubox init'.")
+        } else {
+            println("No running containers. Run 'xubox ps -a' to see stopped containers, or 'xubox run -d -p 8080:80 nginx:alpine-slim'.")
+        }
+    }
+    << 0
+}
+
+fn cmd_inspect(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox inspect [--path|--json|--state] <id|name>")
+        << 0
+    }
+    $show_path := false
+    $show_json := false
+    $show_state := false
+    $id_q := ""
+    for i in 2:args.len {
+        a := args[i] + ""
+        if a == "--path" { show_path = true }
+        else if a == "--json" { show_json = true }
+        else if a == "--state" { show_state = true }
+        else if !strings.has_prefix(&a, "-") { id_q = a }
+    }
+    if id_q.len == 0 {
+        eprintln("usage: xubox inspect [--path|--json|--state] <id|name>")
+        << 1
+    }
+    if const @target_os != "linux" {
+        if daemon.machine_ping(cfg) { daemon.sync_vm_containers_to_host(cfg) }
+    }
+    id := core.find_container_id(&cfg.root_dir, &id_q) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    cp := core.container_config_path(&cfg.root_dir, &id)
+    stp := core.container_state_path(&cfg.root_dir, &id)
+    if show_path {
+        println(cp)
+        << 0
+    }
+    if show_state {
+        println(core.try_read_str(&stp))
+        << 0
+    }
+    if show_json {
+        sp := core.load_container_spec(&cfg.root_dir, &id) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        st := core.load_container_state(&cfg.root_dir, &id)
+        println(core.encode_container_summary_json(&sp, &st))
+        << 0
+    }
+    raw_cfg := core.try_read_str(&cp)
+    raw_st := core.try_read_str(&stp)
+    println("# config: " + cp)
+    if raw_cfg.len > 0 { println(raw_cfg) }
+    println("# state: " + stp)
+    if raw_st.len > 0 { println(raw_st) }
+    << 0
+}
+
+fn cmd_lifecycle(args &[]string, cfg &core.EngineConfig, action &string) int {
+    if has_help_flag(args) {
+        println("usage: xubox " + *action + " <id|name...>")
+        << 0
+    }
+    if args.len < 3 {
+        eprintln("usage: xubox " + *action + " <id|name...>")
+        << 1
+    }
+    $rc := 0
+    for i in 2:args.len {
+        id_q := args[i] + ""
+        if strings.has_prefix(&id_q, "-") { -> }
+        _ := daemon.engine_container_lifecycle(cfg, &id_q, action) >>> (e) {
+            eprintln(*action + " failed (" + id_q + "): " + e.msg())
+            rc = 1
+            ->
+        }
+        println(id_q)
+    }
+    << rc
+}
+
+fn cmd_restart(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox restart <id|name...>")
+        << 0
+    }
+    if args.len < 3 {
+        eprintln("usage: xubox restart <id|name...>")
+        << 1
+    }
+    $rc := 0
+    for i in 2:args.len {
+        id_q := args[i] + ""
+        if strings.has_prefix(&id_q, "-") { -> }
+        _ := daemon.engine_container_restart(cfg, &id_q) >>> (e) {
+            eprintln("restart failed (" + id_q + "): " + e.msg())
+            rc = 1
+            ->
+        }
+        println(id_q)
+    }
+    << rc
+}
+
+fn cmd_rm(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox rm [-f|--force] <id|name...>")
+        << 0
+    }
+    $force := false
+    $targets := []string{}
+    for i in 2:args.len {
+        a := args[i] + ""
+        if a == "-f" || a == "--force" { force = true }
+        else if !strings.has_prefix(&a, "-") { targets.push(a) }
+    }
+    if targets.len == 0 {
+        eprintln("usage: xubox rm [-f|--force] <id|name...>")
+        << 1
+    }
+    $rc := 0
+    for i in 0:targets.len {
+        id_q := targets[i] + ""
+        _ := daemon.engine_remove_container(cfg, &id_q, force) >>> (e) {
+            eprintln("rm failed (" + id_q + "): " + e.msg())
+            rc = 1
+            ->
+        }
+        println(id_q)
+    }
+    << rc
+}
+
+fn cmd_logs(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox logs [-n|--tail N] <id|name>")
+        << 0
+    }
+    $tail_n := 200
+    $id_q := ""
+    $i := 2
+    while i < args.len {
+        if args[i] == "--tail" || args[i] == "-n" {
+            tv := core.arg_next(args, $&i)
+            tail_n = core.try_atoi(&tv, 200)
+        } else {
+            id_q = args[i] + ""
+        }
+        i += 1
+    }
+    if id_q.len == 0 {
+        eprintln("usage: xubox logs [-n|--tail N] <id|name>")
+        << 1
+    }
+    logs := daemon.engine_container_logs(cfg, &id_q, tail_n) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println(logs)
+    << 0
+}
+
+fn cmd_exec(args &[]string, cfg &core.EngineConfig) int {
+    if args.len >= 3 && (args[2] == "-h" || args[2] == "--help") {
+        println("usage: xubox exec [-i|-t|-it] <id|name> <cmd...>")
+        << 0
+    }
+    if args.len < 4 {
+        eprintln("usage: xubox exec <id|name> <cmd...>")
+        << 1
+    }
+    $id_q := ""
+    $cmd_args := []string{}
+    for i in 2:args.len {
+        a := args[i] + ""
+        if id_q.len == 0 && (a == "-i" || a == "-t" || a == "-it" || a == "-ti") { -> }
+        if id_q.len == 0 { id_q = a } else { cmd_args.push(a) }
+    }
+    er := daemon.engine_exec_container(cfg, &id_q, &cmd_args) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println(er.output)
+    << er.exit_code
+}
+
+fn cmd_stats(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox stats <id|name>")
+        << 0
+    }
+    if args.len < 3 {
+        eprintln("usage: xubox stats <id|name>")
+        << 1
+    }
+    id_q := args[2] + ""
+    if const @target_os == "linux" {
+        id := core.find_container_id(&cfg.root_dir, &id_q) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        sp := core.try_load_container_spec(&cfg.root_dir, &id)
+        if sp.id.len == 0 {
+            eprintln("container not found: " + id_q)
+            << 1
+        }
+        st := xrt.cgroup_read_stats(&id, &sp.name, &sp.limits)
+        println("CPU usec: " + strconv.itoa(st.cpu_usec) + " | MEM: " + core.format_bytes_human(st.mem_current) + " / " + core.format_bytes_human(st.mem_limit) + " | PIDs: " + strconv.itoa(st.pids_current))
+        << 0
+    }
+    r := daemon.vm_http_get(cfg, "/containers/" + id_q + "/stats") >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println(r.body())
+    << 0
+}

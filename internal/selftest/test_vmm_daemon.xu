@@ -1,0 +1,274 @@
+@internal/selftest
+
+#compress/gzip
+#crypto/sha256
+#encoding/json
+#internal/core
+#internal/daemon
+#internal/oci
+#internal/vmm
+#net
+#net/http
+#os
+#strconv
+#strings
+
+fn test_cpio_and_daemon(tmp_root &string) bool {
+    init_sh := daemon.microvm_init_script()
+    fake_bin := "ELF_FAKE_BINARY_PAYLOAD"
+    gz := daemon.build_xubox_cpio_gz(&init_sh, &fake_bin) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    raw := gzip.decompress(&gz) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    cpio_ok := strings.has_prefix(&raw, "070701") && strings.contains(&raw, "sbin/xubox") && strings.contains(&raw, "TRAILER!!!") && (raw.len % 512 == 0)
+    if !st_ok(cpio_ok, "Pure-Xu 070701 newc cpio.gz initrd overlay") { << false }
+
+    ready_ch := chan string{cap: 1}
+    stop_ch := chan int{cap: 1}
+    daemon_sub := "daemon"
+    xu daemon_bg_helper(core.path_join2(tmp_root, &daemon_sub), "127.0.0.1:0", ready_ch, stop_ch)
+    bound := <- ready_ch
+    $c := http.new_client()
+    r1 := c.get("http://" + bound + "/_ping") >>> (e) {
+        eprintln(e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&bound)
+        << false
+    }
+    r2 := c.get("http://" + bound + "/v1.45/version") >>> (e) {
+        eprintln(e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&bound)
+        << false
+    }
+    r3 := c.get("http://" + bound + "/containers/json") >>> (e) {
+        eprintln(e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&bound)
+        << false
+    }
+    empty_b := ""
+    r4 := c.do_extra("POST", "http://" + bound + "/containers/missing/restart", "", &empty_b) >>> (e) {
+        eprintln(e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&bound)
+        << false
+    }
+    stop_ch <- 1
+    core.wake_tcp_listener(&bound)
+    rest_ok := r1.status_code() == 200 && r1.body() == "OK" && r2.status_code() == 200 &&
+               strings.contains(&r2.body(), core.XUBOX_VERSION) && r3.status_code() == 200 &&
+               r4.status_code() == 404
+    << st_ok(rest_ok, "xubox serve Docker-compatible REST API (incl. /restart)")
+}
+
+fn test_vmm_fdt_and_virtio() bool {
+    dtb := vmm.build_arm64_virt_dtb(536870912, vmm.VMM_RAM_BASE + vmm.VMM_INITRD_OFF, vmm.VMM_RAM_BASE + vmm.VMM_INITRD_OFF + 1024, "console=ttyS0")
+    dtb_ok := dtb.len > 256 && vmm.vmm_u32_be(&dtb, 0) == 0xd00dfeed && strings.contains(&dtb, "arm,gic-v3") && strings.contains(&dtb, "ns16550a") && strings.contains(&dtb, "virtio,mmio")
+    if !st_ok(dtb_ok, "Pure-Xu VMM FDT v17 builder (GICv3 + UART + VirtIO-MMIO)") { << false }
+
+    $blk := vmm.new_virtio_blk_dev(vmm.VMM_VIRTIO_BLK_IRQ, 4096)
+    _ := vmm.vio_mmio_write($&blk, 0x014, 1)
+    vio_ok := vmm.vio_mmio_read($&blk, 0x000, 4) == 0x74726976 && vmm.vio_mmio_read($&blk, 0x004, 4) == 2 && vmm.vio_mmio_read($&blk, 0x010, 4) == 1
+    if !st_ok(vio_ok, "Pure-Xu VirtIO-MMIO v2 transport & VIRTIO_F_VERSION_1") { << false }
+
+    gmac := [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+    gwmac := [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]
+    arp := vmm.vmm_build_arp_reply(&gmac, &gwmac, vmm.VMM_NET_GUEST_IP, vmm.VMM_NET_GW_IP)
+    empty := ""
+    tcp := vmm.vmm_build_tcp_pkt(&gmac, &gwmac, vmm.VMM_NET_GW_IP, vmm.VMM_NET_GUEST_IP, 40001, 23750, 100, 0, vmm.VMM_TCP_SYN, &empty)
+    net_ok := arp.len == 42 && vmm.vmm_u16_be(&arp, 12) == 0x0806 && vmm.vmm_u16_be(&arp, 20) == 2 && tcp.len == 58 && vmm.vmm_u16_be(&tcp, 12) == 0x0800
+    << st_ok(net_ok, "Pure-Xu user-mode ARP / IPv4 / TCP packet framing")
+}
+
+fn test_live_microvm() bool {
+    if const @target_os == "linux" {
+        println("SKIP: --with-vm is for macOS/Windows hosts")
+        << true
+    }
+    cfg_p := core.default_root_dir()
+    $cfg := core.load_engine_config(cfg_p)
+    cfg.api_port = 23759
+    cfg.vm_memory_mb = 512
+    cfg.vm_cpus = 1
+    println("[vm-test] initializing & starting Pure-Xu HVF micro-VMM...")
+    _ := daemon.machine_init(&cfg) >>> (e) {
+        eprintln("vm init fail: " + e.msg())
+        << false
+    }
+
+    // Download/cache real Alpine 3.20.9 minirootfs in pure Xu & serve via local OCI v2 registry on 0.0.0.0:0
+    $alpine_arch := "aarch64"
+    $oci_arch := "arm64"
+    if const @target_os == "windows" {
+        alpine_arch = "x86_64"
+        oci_arch = "amd64"
+    } else if const @target_arch == "x64" {
+        alpine_arch = "x86_64"
+        oci_arch = "amd64"
+    }
+    csub := "machine/cache"
+    cdir := core.path_join2(&cfg.root_dir, &csub)
+    _ := core.try_mkdir_all(&cdir)
+    rf_name := "alpine-minirootfs-3.20.9-" + alpine_arch + ".tar.gz"
+    rf_path := core.path_join2(&cdir, &rf_name)
+    rel_rf := alpine_arch + "/" + rf_name
+    _ := daemon.download_from_mirrors(&cfg, &rel_rf, &rf_path) >>> (e) {
+        eprintln("minirootfs download fail: " + e.msg())
+        << false
+    }
+    l_gz := os.read(rf_path) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    l_dig := "sha256:" + sha256.sum256(l_gz + "")
+    l_raw := gzip.decompress(&l_gz) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    $icfg := core.empty_image_config()
+    icfg.arch = oci_arch + ""
+    icfg.os_name = "linux"
+    icfg.env = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+    icfg.cmd = ["/bin/sh"]
+    icfg.diff_ids = ["sha256:" + sha256.sum256(l_raw + "")]
+    cfg_raw := oci.encode_image_config_json(&icfg)
+    cfg_dig := "sha256:" + sha256.sum256(cfg_raw + "")
+    l_digs := [strings.clone(&l_dig)]
+    l_szs := [l_gz.len]
+    mf_raw := oci.encode_oci_manifest_json(&cfg_dig, cfg_raw.len, &l_digs, &l_szs)
+    mf_dig := "sha256:" + sha256.sum256(mf_raw + "")
+    idx_raw := "{\"schemaVersion\":2,\"manifests\":[{\"digest\":" + json.quote(&mf_dig) + ",\"platform\":{\"os\":\"linux\",\"architecture\":" + json.quote(&oci_arch) + "}}]}"
+
+    $lst := net.listen_on("tcp", "0.0.0.0:0") >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    bound_addr := lst.addr()
+    cl_pos := strings.last_index_byte(&bound_addr, 58)
+    reg_port := bound_addr[(cl_pos + 1):bound_addr.len]
+    lfd := lst.detach_fd()
+    reg_stop := chan int{cap: 1}
+    xu mock_registry_server(lfd, l_dig, l_gz, cfg_dig, cfg_raw, mf_raw, idx_raw, reg_stop)
+    wake_addr := "127.0.0.1:" + reg_port
+
+    ms := daemon.machine_start(&cfg) >>> (e) {
+        eprintln("vm start fail: " + e.msg())
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        << false
+    }
+    if !st_ok(ms.running, "Pure-Xu micro-VMM started (accel=" + ms.accel + ")") {
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        << false
+    }
+
+    img_pull_ref := "http://10.0.2.2:" + reg_port + "/test/app:v1"
+    img_norm := "10.0.2.2:" + reg_port + "/test/app:v1"
+    pull_body := "{\"image\":" + json.quote(&img_pull_ref) + "}"
+    pr := daemon.try_vm_post(&cfg, "/xubox/v1/pull", &pull_body)
+    if !st_ok(pr.status_code() == 200, "Pure-Xu VMM pulled real Alpine 3.20.9 via VirtIO-Net TCP NAT") {
+        eprintln("pull resp: HTTP " + strconv.itoa(pr.status_code()) + " " + pr.body())
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    sb := "{\"image\":" + json.quote(&img_norm) + "}"
+    sr := daemon.try_vm_post(&cfg, "/xubox/v1/sign", &sb)
+    vr := daemon.try_vm_post(&cfg, "/xubox/v1/verify", &sb)
+    if !st_ok(sr.status_code() == 200 && vr.status_code() == 200, "Pure-Xu VMM Ed25519+ML-DSA-65 sign & verify") {
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    run_body := "{\"image\":" + json.quote(&img_norm) + ",\"hostname\":\"xubox-demo\",\"auto_remove\":true,\"memory_bytes\":67108864,\"cmd\":[\"sh\",\"-c\",\"uname -s && hostname && cat /etc/alpine-release\"]}"
+    rr := daemon.try_vm_post(&cfg, "/xubox/v1/run", &run_body)
+    rb := rr.body()
+    ok_ctr := rr.status_code() == 200 && strings.contains(&rb, "Linux") && strings.contains(&rb, "xubox-demo") && strings.contains(&rb, "3.20")
+    if !st_ok(ok_ctr, "Pure-Xu VMM ran isolated Linux container (Linux / xubox-demo / 3.20)") {
+        eprintln("run response: " + rb)
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    home := os.home_dir()
+    bdir := home + "/.xubox_vm_build_test"
+    _ := core.try_mkdir_all(&bdir)
+    hf := bdir + "/hello.txt"
+    hv := "hello-from-xubox-boxfile\n"
+    _ := core.try_write_str(&hf, &hv)
+    bf_p := bdir + "/Boxfile.xun"
+    bf_v := "base: \"" + img_norm + "\"\nworkdir: /app\ncopy:\n  - src: ./hello.txt\n    dst: /app/hello.txt\ncmd:\n  - cat\n  - /app/hello.txt\n"
+    _ := core.try_write_str(&bf_p, &bf_v)
+    vm_bdir := daemon.translate_volume_for_vm(&bdir)
+    bb := "{\"context\":" + json.quote(&vm_bdir) + ",\"tag\":\"xubox-demo-img:v1\"}"
+    br := daemon.try_vm_post(&cfg, "/xubox/v1/build", &bb)
+    r2_body := "{\"image\":\"xubox-demo-img:v1\",\"auto_remove\":true}"
+    r2 := daemon.try_vm_post(&cfg, "/xubox/v1/run", &r2_body)
+    _ := core.try_remove_all(&bdir)
+    ok_bld := br.status_code() == 200 && r2.status_code() == 200 && strings.contains(&r2.body(), "hello-from-xubox-boxfile")
+    if !st_ok(ok_bld, "Pure-Xu VMM built Boxfile.xun over VirtIO-9P share & ran built image") {
+        eprintln("build resp: " + br.body() + " | run2 resp: " + r2.body())
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    // Outbound UDP DNS test via pure-Xu NAT (10.0.2.3:53)
+    dns_body := "{\"image\":" + json.quote(&img_norm) + ",\"auto_remove\":true,\"cmd\":[\"nslookup\",\"example.com\"]}"
+    dr := daemon.try_vm_post(&cfg, "/xubox/v1/run", &dns_body)
+    db := dr.body()
+    ok_dns := dr.status_code() == 200 && strings.contains(&db, "Address")
+    if !st_ok(ok_dns, "Pure-Xu VMM outbound UDP DNS NAT (10.0.2.3:53)") {
+        eprintln("dns resp: " + db)
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    // Security check inside live container: NoNewPrivs=1, Seccomp=2, CapBnd=00000000a80425fb
+    // + CVE-2024-21626 WORKDIR /proc/self/fd/3 neutralized to /
+    // + CVE-2025-9074 in-VM Engine API (10.0.2.15:23750) returns HTTP 401 without token
+    sec_body := "{\"image\":" + json.quote(&img_norm) + ",\"workdir\":\"/proc/self/fd/3\",\"auto_remove\":true,\"cmd\":[\"sh\",\"-c\",\"pwd && grep -E '^(CapBnd|NoNewPrivs|Seccomp):' /proc/self/status && (wget -S -O- http://10.0.2.15:23750/containers/json 2>&1 || true)\"]}"
+    secr := daemon.try_vm_post(&cfg, "/xubox/v1/run", &sec_body)
+    secb := secr.body()
+    ok_sec := secr.status_code() == 200 &&
+              strings.contains(&secb, "NoNewPrivs:\\t1") &&
+              strings.contains(&secb, "Seccomp:\\t2") &&
+              strings.contains(&secb, "00000000a80425fb") &&
+              strings.contains(&secb, "401")
+    if !st_ok(ok_sec, "Pure-Xu VMM anti-escalation (NoNewPrivs=1, Seccomp=2, CapBnd=a80425fb, API 401)") {
+        eprintln("sec resp: " + secb)
+        reg_stop <- 1
+        core.wake_tcp_listener(&wake_addr)
+        core.try_net_close(lfd)
+        _ := daemon.try_machine_stop(&cfg)
+        << false
+    }
+
+    reg_stop <- 1
+    core.wake_tcp_listener(&wake_addr)
+    core.try_net_close(lfd)
+    _ := daemon.try_machine_stop(&cfg)
+    << st_ok(!daemon.machine_ping(&cfg), "Pure-Xu micro-VMM stopped cleanly")
+}

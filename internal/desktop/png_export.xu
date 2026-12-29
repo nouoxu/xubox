@@ -261,8 +261,11 @@ fn raster_cjk_text_record(
     if !st.saw_path && dev_x > st.cx0 + 4.0 {
         w_cjk := measure_stack_width(&r.stack, txt, px_size)
         w_bi := measure_stack_width(&r.builtin_stack, txt, px_size)
-        if w_cjk > w_bi + 0.5 {
-            dev_x = math.max(st.cx0 + 2.0, dev_x - 0.5 * (w_cjk - w_bi))
+        left_gap := dev_x - st.cx0
+        right_gap := st.cx1 - (dev_x + w_bi)
+        is_centered := left_gap > 14.0 && right_gap > 4.0 && math.abs(left_gap - right_gap) <= 22.0
+        if is_centered && w_cjk > w_bi + 0.5 {
+            dev_x = math.max(st.cx0 + 4.0, dev_x - 0.5 * (w_cjk - w_bi))
         }
     }
 
@@ -499,10 +502,17 @@ pub fn populate_demo_desktop_snapshot(m $&DesktopUI, s $&widgets.Screen) {
     m.snap = sn
     m.selected_ctr_id = "9f6291f3d1433a0cdf4aac67028b45b6"
     m.selected_img_tag = "nginx:alpine-slim"
+    m.selected_clu_kind = "Deployment"
+    m.selected_clu_ns = "default"
+    m.selected_clu_name = "web"
     m.last_action_sig = ""
     m.last_badge_sig = ""
     _ := sync_snapshot_to_ui(m, s)
+    try_set_table_selected_row(s, m.tbl_ctrs, 0)
+    try_set_table_selected_row(s, m.tbl_imgs, 0)
+    try_set_table_selected_row(s, m.tbl_clu, 0)
     try_set_text(s, m.lbl_ctr_detail, "xubox-nginx (9f6291f3d143) · running · 172.20.0.2 · 0.0.0.0:18080->80/tcp")
+    try_set_text(s, m.lbl_clu_detail, "Deployment default/web · 3/3 · nginx:alpine-slim · hash:7a9f12c4b0e18832")
     sample_cfg := "# config: ~/.xubox/containers/9f6291f3d143/config.xun\nname: xubox-nginx\nimage: nginx:alpine-slim\nnetwork: bridge\nrestart_policy: unless-stopped\nlog_max_bytes: !i 10485760\nports:\n  - host_ip: 0.0.0.0\n    host_port: !i 18080\n    container_port: !i 80\n    proto: tcp"
     try_set_value(s, m.txt_ctr_output, sample_cfg)
     try_set_value(s, m.txt_clu_output, "Deployment: default/web  Ready: 3/3\n  - xb-default-web-0  running  ready=true  ip=172.20.0.3  probe=ok\n  - xb-default-web-1  running  ready=true  ip=172.20.0.4  probe=ok\n  - xb-default-web-2  running  ready=true  ip=172.20.0.5  probe=ok\nService: 0.0.0.0:18090 -> round-robin")

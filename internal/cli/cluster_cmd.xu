@@ -1,39 +1,13 @@
 @internal/cli
 
 #encoding/json
-#errors
 #internal/cluster
 #internal/core
 #internal/daemon
 #os
-#os/exec
 #path/filepath
 #strconv
 #strings
-#time
-
-pub fn ensure_engine_daemon_ready(cfg &core.EngineConfig) int {
-    if const @target_os == "linux" {
-        if daemon.machine_ping(cfg) { << 0 }
-        self_bin := os.args()[0] + ""
-        $cmd := exec.command(
-            self_bin,
-            "serve",
-            "--detach",
-            "--listen", "0.0.0.0:" + strconv.itoa(cfg.api_port),
-            "--root", cfg.root_dir + ""
-        )
-        _ := cmd.start() >>> (e) {
-            >> errors.new("failed starting local xubox daemon: " + e.msg())
-        }
-        for _ in 0:30 {
-            if daemon.machine_ping(cfg) { << 0 }
-            time.sleep(100 * 1000000)
-        }
-        >> errors.new("local xubox daemon did not respond on port " + strconv.itoa(cfg.api_port))
-    }
-    << ensure_vm_ready(cfg) >>>
-}
 
 fn print_cluster_status_summary(rb &string) {
     d := json.parse(rb)
@@ -82,7 +56,7 @@ pub fn cmd_apply(args &[]string, cfg &core.EngineConfig) int {
     $i := 2
     while i < args.len {
         a := args[i] + ""
-        if a == "-f" || a == "--file" { fp = cli_next(args, $&i) }
+        if a == "-f" || a == "--file" { fp = core.arg_next(args, $&i) }
         else if !strings.has_prefix(&a, "-") && fp.len == 0 { fp = a }
         i += 1
     }
@@ -96,25 +70,10 @@ pub fn cmd_apply(args &[]string, cfg &core.EngineConfig) int {
         << 1
     }
     bdir := filepath.dir(&abs_f)
-    _ := ensure_engine_daemon_ready(cfg) >>> (e) {
+    rb := daemon.engine_cluster_apply(cfg, &raw, &bdir) >>> (e) {
         eprintln(e.msg())
         << 1
     }
-    vm_bdir := daemon.translate_volume_for_vm(&bdir)
-    body := "{\"manifest_xun\":" + json.quote(&raw) +
-            ",\"base_dir\":" + json.quote(&vm_bdir) +
-            ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) +
-            ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
-    resp := daemon.vm_http_post_json(cfg, "/xubox/v1/cluster/apply", &body) >>> (e) {
-        eprintln("apply failed: " + e.msg())
-        << 1
-    }
-    if resp.status_code() != 200 {
-        eprintln("apply failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
-        << 1
-    }
-    daemon.reconcile_all_port_proxies(cfg)
-    rb := resp.body()
     print_cluster_status_summary(&rb)
     << 0
 }
@@ -228,7 +187,7 @@ pub fn cmd_get(args &[]string, cfg &core.EngineConfig) int {
     $i := 2
     while i < args.len {
         a := args[i] + ""
-        if a == "-n" || a == "--namespace" { ns = cli_next(args, $&i) }
+        if a == "-n" || a == "--namespace" { ns = core.arg_next(args, $&i) }
         else if a == "-A" || a == "--all-namespaces" { all_ns = true }
         else if !strings.has_prefix(&a, "-") { kind = a }
         i += 1
@@ -256,9 +215,9 @@ pub fn cmd_scale(args &[]string, cfg &core.EngineConfig) int {
     $i := 2
     while i < args.len {
         a := args[i] + ""
-        if a == "-n" || a == "--namespace" { ns = cli_next(args, $&i) }
+        if a == "-n" || a == "--namespace" { ns = core.arg_next(args, $&i) }
         else if a == "--replicas" {
-            rv := cli_next(args, $&i)
+            rv := core.arg_next(args, $&i)
             reps = core.try_atoi(&rv, -1)
         } else if !strings.has_prefix(&a, "-") {
             if target.len == 0 { target = a }
@@ -275,20 +234,10 @@ pub fn cmd_scale(args &[]string, cfg &core.EngineConfig) int {
         eprintln("usage: xubox scale <deployment> <replicas> [-n <ns>]")
         << 1
     }
-    _ := ensure_engine_daemon_ready(cfg) >>> (e) { eprintln(e.msg())
+    rb := daemon.engine_cluster_scale(cfg, &ns, &target, reps) >>> (e) {
+        eprintln(e.msg())
         << 1
     }
-    body := "{\"namespace\":" + json.quote(&ns) + ",\"name\":" + json.quote(&target) + ",\"replicas\":" + strconv.itoa(reps) + "}"
-    resp := daemon.vm_http_post_json(cfg, "/xubox/v1/cluster/scale", &body) >>> (e) {
-        eprintln("scale failed: " + e.msg())
-        << 1
-    }
-    if resp.status_code() != 200 {
-        eprintln("scale failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
-        << 1
-    }
-    daemon.reconcile_all_port_proxies(cfg)
-    rb := resp.body()
     print_cluster_status_summary(&rb)
     << 0
 }
@@ -299,7 +248,7 @@ pub fn cmd_describe(args &[]string, cfg &core.EngineConfig) int {
     $i := 2
     while i < args.len {
         a := args[i] + ""
-        if a == "-n" || a == "--namespace" { ns = cli_next(args, $&i) }
+        if a == "-n" || a == "--namespace" { ns = core.arg_next(args, $&i) }
         else if !strings.has_prefix(&a, "-") { pos.push(a) }
         i += 1
     }
@@ -309,21 +258,7 @@ pub fn cmd_describe(args &[]string, cfg &core.EngineConfig) int {
     }
     $nm := pos[0] + ""
     if pos.len >= 2 { nm = pos[1] + "" }
-    if daemon.machine_ping(cfg) {
-        r := daemon.vm_http_get(cfg, "/xubox/v1/cluster/describe?namespace=" + ns + "&name=" + nm) >>> (e) {
-            eprintln(e.msg())
-            << 1
-        }
-        rb := r.body()
-        d := json.parse(&rb)
-        if d.ok() && r.status_code() == 200 {
-            println(core.json_get_str(&d, d.root(), "Text", ""))
-            << 0
-        }
-        eprintln(rb)
-        << 1
-    }
-    txt := cluster.describe_cluster_resource(&cfg.root_dir, &ns, &nm) >>> (e) {
+    txt := daemon.engine_cluster_describe(cfg, &ns, &nm) >>> (e) {
         eprintln(e.msg())
         << 1
     }
@@ -338,39 +273,32 @@ pub fn cmd_delete(args &[]string, cfg &core.EngineConfig) int {
     $i := 2
     while i < args.len {
         a := args[i] + ""
-        if a == "-f" || a == "--file" { fp = cli_next(args, $&i) }
-        else if a == "-n" || a == "--namespace" { ns = cli_next(args, $&i) }
+        if a == "-f" || a == "--file" { fp = core.arg_next(args, $&i) }
+        else if a == "-n" || a == "--namespace" { ns = core.arg_next(args, $&i) }
         else if !strings.has_prefix(&a, "-") { pos.push(a) }
         i += 1
     }
-    _ := ensure_engine_daemon_ready(cfg) >>> (e) { eprintln(e.msg())
-        << 1
-    }
-    $body := ""
+    $rb := ""
     if fp.len > 0 {
         abs_f := core.try_abs_path(&fp)
-        raw := os.read(abs_f + "") >>> (e) { eprintln(e.msg())
-        << 1
-    }
+        raw := os.read(abs_f + "") >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
         bdir := filepath.dir(&abs_f)
-        vm_bdir := daemon.translate_volume_for_vm(&bdir)
-        body = "{\"manifest_xun\":" + json.quote(&raw) + ",\"base_dir\":" + json.quote(&vm_bdir) + "}"
+        rb = daemon.engine_cluster_delete(cfg, &raw, &bdir) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
     } else if pos.len >= 2 {
-        body = "{\"kind\":" + json.quote(&pos[0]) + ",\"namespace\":" + json.quote(&ns) + ",\"name\":" + json.quote(&pos[1]) + "}"
+        rb = daemon.engine_cluster_delete_resource(cfg, &pos[0], &ns, &pos[1]) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
     } else {
         eprintln("usage: xubox delete -f <cluster.xun>  OR  xubox delete <kind> <name> [-n <ns>]")
         << 1
     }
-    resp := daemon.vm_http_post_json(cfg, "/xubox/v1/cluster/delete", &body) >>> (e) {
-        eprintln("delete failed: " + e.msg())
-        << 1
-    }
-    if resp.status_code() != 200 {
-        eprintln("delete failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
-        << 1
-    }
-    daemon.reconcile_all_port_proxies(cfg)
-    rb := resp.body()
     print_cluster_status_summary(&rb)
     << 0
 }
@@ -384,10 +312,10 @@ pub fn cmd_cluster(args &[]string, cfg &core.EngineConfig) int {
         $peers := []string{}
         $i := 3
         while i < args.len {
-            if args[i] == "--name" { cname = cli_next(args, $&i) }
-            else if args[i] == "--advertise" { aurl = cli_next(args, $&i) }
+            if args[i] == "--name" { cname = core.arg_next(args, $&i) }
+            else if args[i] == "--advertise" { aurl = core.arg_next(args, $&i) }
             else if args[i] == "--peers" {
-                pcsv := cli_next(args, $&i)
+                pcsv := core.arg_next(args, $&i)
                 parts := strings.split(&pcsv, ",")
                 for pi in 0:parts.len {
                     pu := strings.trim_space(&parts[pi])
@@ -396,17 +324,12 @@ pub fn cmd_cluster(args &[]string, cfg &core.EngineConfig) int {
             }
             i += 1
         }
-        _ := ensure_engine_daemon_ready(cfg) >>> (e) { eprintln(e.msg())
-        << 1
-    }
-        body := "{\"cluster_name\":" + json.quote(&cname) + ",\"advertise_url\":" + json.quote(&aurl) + ",\"peers\":" + core.json_str_arr(&peers) + "}"
-        resp := daemon.vm_http_post_json(cfg, "/xubox/v1/cluster/init", &body) >>> (e) {
+        rb := daemon.engine_cluster_init(cfg, &cname, &aurl, &peers) >>> (e) {
             eprintln(e.msg())
             << 1
         }
-        rb := resp.body()
         d := json.parse(&rb)
-        if d.ok() && resp.status_code() == 200 {
+        if d.ok() {
             tok := core.json_get_str(&d, d.root(), "JoinToken", "")
             println("Cluster initialized: " + cname + " (role=leader)")
             if peers.len > 0 {
@@ -428,9 +351,9 @@ pub fn cmd_cluster(args &[]string, cfg &core.EngineConfig) int {
         $i := 3
         while i < args.len {
             a := args[i] + ""
-            if a == "--token" { tok = cli_next(args, $&i) }
-            else if a == "--name" { nname = cli_next(args, $&i) }
-            else if a == "--advertise" { aurl = cli_next(args, $&i) }
+            if a == "--token" { tok = core.arg_next(args, $&i) }
+            else if a == "--name" { nname = core.arg_next(args, $&i) }
+            else if a == "--advertise" { aurl = core.arg_next(args, $&i) }
             else if !strings.has_prefix(&a, "-") && lurl.len == 0 { lurl = a }
             i += 1
         }
@@ -438,7 +361,7 @@ pub fn cmd_cluster(args &[]string, cfg &core.EngineConfig) int {
             eprintln("usage: xubox cluster join <leader_url> --token <token> [--name N] [--advertise URL]")
             << 1
         }
-        _ := ensure_engine_daemon_ready(cfg) >>> (e) { eprintln(e.msg())
+        _ := daemon.ensure_engine_daemon_ready(cfg) >>> (e) { eprintln(e.msg())
         << 1
     }
         body := "{\"leader_url\":" + json.quote(&lurl) + ",\"token\":" + json.quote(&tok) + ",\"node_name\":" + json.quote(&nname) + ",\"advertise_url\":" + json.quote(&aurl) + "}"
@@ -453,7 +376,7 @@ pub fn cmd_cluster(args &[]string, cfg &core.EngineConfig) int {
         << 0
     }
     if sub == "leave" {
-        _ := ensure_engine_daemon_ready(cfg) >>> (e) { eprintln(e.msg())
+        _ := daemon.ensure_engine_daemon_ready(cfg) >>> (e) { eprintln(e.msg())
         << 1
     }
         empty := "{}"
@@ -465,16 +388,10 @@ pub fn cmd_cluster(args &[]string, cfg &core.EngineConfig) int {
         << 0
     }
     if sub == "reconcile" {
-        _ := ensure_engine_daemon_ready(cfg) >>> (e) { eprintln(e.msg())
-        << 1
-    }
-        empty := "{}"
-        resp := daemon.vm_http_post_json(cfg, "/xubox/v1/cluster/reconcile", &empty) >>> (e) {
+        rb := daemon.engine_cluster_reconcile(cfg) >>> (e) {
             eprintln(e.msg())
             << 1
         }
-        daemon.reconcile_all_port_proxies(cfg)
-        rb := resp.body()
         print_cluster_status_summary(&rb)
         << 0
     }

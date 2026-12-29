@@ -147,6 +147,62 @@ pub fn try_set_option_text(s $&widgets.Screen, id int, idx int, txt string) {
     }
 }
 
+pub fn try_set_table_selected_row(s $&widgets.Screen, id int, row int) {
+    s.set_table_selected_row(id, row) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_scroll_extent(s $&widgets.Screen, id int, extent f64) {
+    s.set_scroll_extent(id, extent) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_scroll_offset(s $&widgets.Screen, id int, offset f64) {
+    s.set_scroll_offset(id, offset) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_clear_control_patch(s $&widgets.Screen, id int) {
+    s.clear_control_style_patch(id) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_button_variant(s $&widgets.Screen, id int, variant int) {
+    s.set_button_variant(id, variant) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_button_vector_icon(s $&widgets.Screen, id int, icon_id int) {
+    s.set_button_vector_icon(id, icon_id) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn try_set_aria_label(s $&widgets.Screen, id int, txt string) {
+    s.set_aria_label(id, txt) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn try_add_patch_state(p $&widgets.ControlStylePatch, rule &widgets.StatePaint) {
+    _ := p.add_state(rule) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
 pub fn xb_field_dec(label string, helper string) widgets.FieldDecoration {
     $d := widgets.field_decoration(&label)
     d.helper = helper + ""
@@ -212,31 +268,32 @@ pub fn try_patch_control(s $&widgets.Screen, id int, patch &widgets.ControlStyle
 // ===== Ocean-Slate Developer Workbench Theme & Surface Patches =====
 
 fn apply_ocean_palette(c $&widgets.ControlStyle, is_input bool) {
-    c.palette.normal = draw.rgb(23, 31, 48)
-    c.palette.hovered = draw.rgb(32, 43, 66)
-    c.palette.pressed = draw.rgb(18, 24, 38)
-    c.palette.disabled = draw.rgb(18, 23, 35)
-    c.palette.foreground = draw.rgb(241, 245, 249)
+    c.palette.normal = draw.rgb(24, 34, 52)
+    c.palette.hovered = draw.rgb(33, 46, 70)
+    c.palette.pressed = draw.rgb(19, 27, 42)
+    c.palette.disabled = draw.rgb(18, 24, 38)
+    c.palette.foreground = draw.rgb(236, 242, 248)
     c.palette.muted = draw.rgb(148, 163, 184)
-    c.palette.placeholder = draw.rgb(138, 153, 176)
+    c.palette.placeholder = draw.rgb(120, 136, 160)
     c.palette.accent = draw.rgb(37, 99, 235)
     c.palette.on_accent = draw.rgb(255, 255, 255)
     c.palette.focus = draw.rgb(96, 165, 250)
     c.palette.selection = draw.rgb(37, 99, 235)
     c.palette.selection_text = draw.rgb(255, 255, 255)
-    c.palette.border = draw.rgb(44, 57, 80)
+    c.palette.border = draw.rgb(44, 58, 84)
     c.palette.invalid = draw.rgb(239, 68, 68)
     c.palette.invalid_fill = draw.rgb(69, 18, 24)
     if is_input {
-        c.palette.normal = draw.rgb(14, 20, 34)
-        c.palette.hovered = draw.rgb(19, 27, 45)
-        c.palette.read_only = draw.rgb(10, 14, 23)
+        c.palette.normal = draw.rgb(10, 14, 23)
+        c.palette.hovered = draw.rgb(14, 20, 33)
+        c.palette.read_only = draw.rgb(9, 13, 21)
+        c.palette.border = draw.rgb(38, 51, 76)
     }
 }
 
 pub fn xubox_dark_styles() widgets.Styles {
     $st := widgets.dark_styles()
-    st.background = draw.rgb(11, 15, 24)
+    st.background = draw.rgb(10, 14, 23)
     st.font = widgets.font_style(13.0)
     apply_ocean_palette($&st.button, false)
     apply_ocean_palette($&st.checkbox, false)
@@ -246,11 +303,11 @@ pub fn xubox_dark_styles() widgets.Styles {
     apply_ocean_palette($&st.scroll, false)
 
     st.button.font = widgets.font_style(13.0)
-    st.button.padding = layout.Insets{left: 10.0, top: 6.0, right: 10.0, bottom: 6.0}
-    st.button.icon_size = 15.0
+    st.button.padding = layout.Insets{left: 11.0, top: 6.0, right: 11.0, bottom: 6.0}
+    st.button.icon_size = 14.5
     st.button.gap = 6.0
     st.button.min_width = 56.0
-    st.button.min_height = 34.0
+    st.button.min_height = 32.0
 
     st.input.font = widgets.font_style(13.0)
     st.input.padding = layout.Insets{left: 10.0, top: 6.0, right: 10.0, bottom: 6.0}
@@ -260,17 +317,22 @@ pub fn xubox_dark_styles() widgets.Styles {
     st.checkbox.padding = layout.Insets{left: 8.0, top: 5.0, right: 8.0, bottom: 5.0}
 
     st.text_area.font = widgets.font_style(12.5)
-    st.text_area.padding = layout.Insets{left: 10.0, top: 8.0, right: 10.0, bottom: 8.0}
+    st.text_area.padding = layout.Insets{left: 12.0, top: 10.0, right: 12.0, bottom: 10.0}
 
     $hover := widgets.state_paint(widgets.STATE_HOVERED)
     hover.unless = widgets.STATE_DISABLED | widgets.STATE_INVALID | widgets.STATE_READ_ONLY
     hover.fields = widgets.PAINT_BORDER
-    hover.border = draw.rgb(96, 165, 250)
+    hover.border = draw.rgb(78, 108, 156)
     $focus := widgets.state_paint(widgets.STATE_FOCUSED)
     focus.unless = widgets.STATE_DISABLED | widgets.STATE_INVALID
     focus.fields = widgets.PAINT_BORDER
     focus.border = draw.rgb(96, 165, 250)
-    st.button.states = [hover, focus]
+    $dis_btn := widgets.state_paint(widgets.STATE_DISABLED)
+    dis_btn.fields = widgets.PAINT_BACKGROUND | widgets.PAINT_FOREGROUND | widgets.PAINT_BORDER
+    dis_btn.background = draw.rgb(18, 25, 39)
+    dis_btn.foreground = draw.rgb(92, 108, 134)
+    dis_btn.border = draw.rgb(34, 44, 64)
+    st.button.states = [hover, focus, dis_btn]
     st.input.states = [hover, focus]
     st.text_area.states = [hover, focus]
     st.button.radius = 7.0
@@ -282,18 +344,38 @@ pub fn xubox_dark_styles() widgets.Styles {
 pub fn patch_sidebar_card(s $&widgets.Screen, id int) {
     $p := widgets.control_style_patch()
     p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS
-    p.normal = draw.rgb(14, 20, 32)
-    p.border = draw.rgb(32, 43, 64)
+    p.normal = draw.rgb(13, 19, 31)
+    p.border = draw.rgb(28, 38, 58)
     p.border_width = 1.0
     p.radius = 0.0
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_brand_mark_card(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS
+    p.normal = draw.rgba(37, 99, 235, 42)
+    p.border = draw.rgba(96, 165, 250, 96)
+    p.border_width = 1.0
+    p.radius = 8.0
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_dock_card(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS
+    p.normal = draw.rgb(16, 24, 39)
+    p.border = draw.rgb(32, 44, 66)
+    p.border_width = 1.0
+    p.radius = 10.0
     try_patch_control(s, id, &p)
 }
 
 pub fn patch_panel_card(s $&widgets.Screen, id int) {
     $p := widgets.control_style_patch()
     p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS
-    p.normal = draw.rgb(17, 24, 39)
-    p.border = draw.rgb(38, 50, 72)
+    p.normal = draw.rgb(16, 23, 38)
+    p.border = draw.rgb(33, 45, 68)
     p.border_width = 1.0
     p.radius = 10.0
     try_patch_control(s, id, &p)
@@ -303,14 +385,45 @@ pub fn patch_console_area(s $&widgets.Screen, id int) {
     $p := widgets.control_style_patch()
     p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_FOREGROUND |
                widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS |
-               widgets.STYLE_PATCH_FONT_SIZE
+               widgets.STYLE_PATCH_PADDING | widgets.STYLE_PATCH_FONT_SIZE
     p.normal = draw.rgb(10, 14, 23)
     p.hovered = draw.rgb(12, 17, 28)
     p.foreground = draw.rgb(226, 232, 240)
-    p.border = draw.rgb(36, 48, 70)
+    p.border = draw.rgb(33, 45, 68)
     p.border_width = 1.0
     p.radius = 8.0
+    p.padding = layout.Insets{left: 12.0, top: 8.0, right: 12.0, bottom: 8.0}
     p.font_size = 12.5
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_data_table(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_BORDER |
+               widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS | widgets.STYLE_PATCH_PADDING |
+               widgets.STYLE_PATCH_FONT_SIZE
+    p.normal = draw.rgb(15, 22, 36)
+    p.hovered = draw.rgb(21, 31, 50)
+    p.border = draw.rgb(33, 45, 68)
+    p.border_width = 1.0
+    p.radius = 10.0
+    p.padding = layout.Insets{left: 10.0, top: 6.0, right: 10.0, bottom: 6.0}
+    p.font_size = 12.8
+    $sel := widgets.state_paint(widgets.STATE_SELECTED)
+    sel.unless = widgets.STATE_DISABLED
+    sel.fields = widgets.PAINT_BACKGROUND | widgets.PAINT_FOREGROUND
+    sel.background = draw.rgb(24, 42, 76)
+    sel.foreground = draw.rgb(248, 250, 252)
+    try_add_patch_state($&p, &sel)
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_hairline_divider(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_PADDING
+    p.border = draw.rgb(33, 45, 68)
+    p.border_width = 1.0
+    p.padding = layout.Insets{left: 0.0, top: 0.0, right: 0.0, bottom: 0.0}
     try_patch_control(s, id, &p)
 }
 
@@ -318,15 +431,23 @@ pub fn patch_primary_button(s $&widgets.Screen, id int) {
     $p := widgets.control_style_patch()
     p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_PRESSED |
                widgets.STYLE_PATCH_DISABLED | widgets.STYLE_PATCH_FOREGROUND |
-               widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS
+               widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS |
+               widgets.STYLE_PATCH_FONT_WEIGHT
     p.normal = draw.rgb(37, 99, 235)
     p.hovered = draw.rgb(59, 130, 246)
     p.pressed = draw.rgb(29, 78, 216)
-    p.disabled = draw.rgb(22, 32, 50)
+    p.disabled = draw.rgb(20, 27, 42)
     p.foreground = draw.rgb(255, 255, 255)
     p.border = draw.rgb(59, 130, 246)
     p.border_width = 1.0
     p.radius = 7.0
+    p.font_weight = 500
+    $dis := widgets.state_paint(widgets.STATE_DISABLED)
+    dis.fields = widgets.PAINT_BACKGROUND | widgets.PAINT_FOREGROUND | widgets.PAINT_BORDER
+    dis.background = draw.rgb(20, 27, 42)
+    dis.foreground = draw.rgb(92, 108, 134)
+    dis.border = draw.rgb(34, 45, 66)
+    try_add_patch_state($&p, &dis)
     try_patch_control(s, id, &p)
 }
 
@@ -335,13 +456,36 @@ pub fn patch_danger_outline_button(s $&widgets.Screen, id int) {
     p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_PRESSED |
                widgets.STYLE_PATCH_FOREGROUND | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH |
                widgets.STYLE_PATCH_RADIUS
-    p.normal = draw.rgba(127, 29, 29, 32)
+    p.normal = draw.rgba(127, 29, 29, 36)
     p.hovered = draw.rgba(185, 28, 28, 72)
     p.pressed = draw.rgba(153, 27, 27, 108)
     p.foreground = draw.rgb(252, 165, 165)
-    p.border = draw.rgb(153, 45, 58)
+    p.border = draw.rgb(134, 42, 54)
     p.border_width = 1.0
     p.radius = 7.0
+    $dis := widgets.state_paint(widgets.STATE_DISABLED)
+    dis.fields = widgets.PAINT_BACKGROUND | widgets.PAINT_FOREGROUND | widgets.PAINT_BORDER
+    dis.background = draw.rgb(18, 24, 38)
+    dis.foreground = draw.rgb(92, 108, 134)
+    dis.border = draw.rgb(34, 44, 64)
+    try_add_patch_state($&p, &dis)
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_preset_chip(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_PRESSED |
+               widgets.STYLE_PATCH_FOREGROUND | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH |
+               widgets.STYLE_PATCH_RADIUS | widgets.STYLE_PATCH_PADDING | widgets.STYLE_PATCH_FONT_SIZE
+    p.normal = draw.rgb(21, 30, 48)
+    p.hovered = draw.rgb(29, 42, 66)
+    p.pressed = draw.rgb(17, 25, 40)
+    p.foreground = draw.rgb(203, 213, 225)
+    p.border = draw.rgb(44, 59, 86)
+    p.border_width = 1.0
+    p.radius = 6.0
+    p.padding = layout.Insets{left: 10.0, top: 4.0, right: 10.0, bottom: 4.0}
+    p.font_size = 12.0
     try_patch_control(s, id, &p)
 }
 
@@ -349,26 +493,131 @@ pub fn style_sidebar_nav_button(s $&widgets.Screen, id int, active bool) {
     $p := widgets.control_style_patch()
     p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_PRESSED |
                widgets.STYLE_PATCH_FOREGROUND | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH |
-               widgets.STYLE_PATCH_RADIUS | widgets.STYLE_PATCH_PADDING | widgets.STYLE_PATCH_ALIGN
+               widgets.STYLE_PATCH_RADIUS | widgets.STYLE_PATCH_PADDING | widgets.STYLE_PATCH_ALIGN |
+               widgets.STYLE_PATCH_FONT_WEIGHT
     p.align_x = 0.0
     p.align_y = 0.5
     p.padding = layout.Insets{left: 12.0, top: 6.0, right: 10.0, bottom: 6.0}
     p.radius = 8.0
     if active {
-        p.normal = draw.rgb(26, 44, 80)
-        p.hovered = draw.rgb(33, 55, 98)
-        p.pressed = draw.rgb(22, 38, 70)
+        p.normal = draw.rgb(23, 42, 78)
+        p.hovered = draw.rgb(30, 52, 94)
+        p.pressed = draw.rgb(20, 36, 66)
         p.foreground = draw.rgb(248, 250, 252)
-        p.border = draw.rgb(59, 130, 246)
+        p.border = draw.rgb(52, 112, 218)
         p.border_width = 1.0
+        p.font_weight = 600
     } else {
         p.normal = draw.rgba(0, 0, 0, 0)
-        p.hovered = draw.rgb(22, 31, 48)
-        p.pressed = draw.rgb(26, 36, 56)
-        p.foreground = draw.rgb(156, 171, 194)
+        p.hovered = draw.rgb(20, 29, 46)
+        p.pressed = draw.rgb(24, 34, 54)
+        p.foreground = draw.rgb(148, 163, 184)
         p.border = draw.rgba(0, 0, 0, 0)
         p.border_width = 0.0
+        p.font_weight = 400
     }
+    try_patch_control(s, id, &p)
+}
+
+pub fn style_toggle_create_button(s $&widgets.Screen, id int, expanded bool) {
+    if expanded {
+        try_clear_control_patch(s, id)
+        try_set_button_variant(s, id, widgets.BUTTON_SECONDARY)
+        try_set_button_vector_icon(s, id, draw.ICON_MINUS)
+    } else {
+        try_set_button_variant(s, id, widgets.BUTTON_PRIMARY)
+        patch_primary_button(s, id)
+        try_set_button_vector_icon(s, id, draw.ICON_PLUS)
+    }
+}
+
+pub fn patch_label_role(s $&widgets.Screen, id int, weight int, fg draw.Color, align_x f64, align_y f64) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_FONT_WEIGHT | widgets.STYLE_PATCH_FOREGROUND | widgets.STYLE_PATCH_ALIGN
+    p.font_weight = weight
+    p.foreground = fg
+    p.align_x = align_x
+    p.align_y = align_y
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_dock_metrics_card(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS
+    p.normal = draw.rgb(10, 14, 23)
+    p.border = draw.rgb(28, 40, 62)
+    p.border_width = 1.0
+    p.radius = 7.0
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_engine_badge(s $&widgets.Screen, id int, online bool) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_FOREGROUND | widgets.STYLE_PATCH_ACCENT |
+               widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS |
+               widgets.STYLE_PATCH_PADDING | widgets.STYLE_PATCH_ALIGN | widgets.STYLE_PATCH_FONT_SIZE |
+               widgets.STYLE_PATCH_FONT_WEIGHT
+    p.align_x = 0.0
+    p.align_y = 0.5
+    p.padding = layout.Insets{left: 10.0, top: 3.0, right: 10.0, bottom: 3.0}
+    p.radius = 999.0
+    p.border_width = 1.0
+    p.font_size = 12.0
+    p.font_weight = 500
+    if online {
+        p.normal = draw.rgb(14, 46, 36)
+        p.border = draw.rgb(28, 96, 72)
+        p.foreground = draw.rgb(74, 222, 128)
+        p.accent = draw.rgb(52, 211, 153)
+    } else {
+        p.normal = draw.rgb(24, 34, 52)
+        p.border = draw.rgb(44, 59, 86)
+        p.foreground = draw.rgb(148, 163, 184)
+        p.accent = draw.rgb(100, 116, 139)
+    }
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_info_badge(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_FOREGROUND | widgets.STYLE_PATCH_ACCENT |
+               widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH | widgets.STYLE_PATCH_RADIUS |
+               widgets.STYLE_PATCH_PADDING | widgets.STYLE_PATCH_ALIGN | widgets.STYLE_PATCH_FONT_SIZE |
+               widgets.STYLE_PATCH_FONT_WEIGHT
+    p.align_x = 0.0
+    p.align_y = 0.5
+    p.padding = layout.Insets{left: 10.0, top: 3.0, right: 10.0, bottom: 3.0}
+    p.radius = 999.0
+    p.border_width = 1.0
+    p.font_size = 12.0
+    p.font_weight = 500
+    p.normal = draw.rgb(14, 39, 64)
+    p.border = draw.rgb(30, 82, 128)
+    p.foreground = draw.rgb(96, 165, 250)
+    p.accent = draw.rgb(56, 189, 248)
+    try_patch_control(s, id, &p)
+}
+
+pub fn patch_icon_square_button(s $&widgets.Screen, id int) {
+    $p := widgets.control_style_patch()
+    p.fields = widgets.STYLE_PATCH_NORMAL | widgets.STYLE_PATCH_HOVERED | widgets.STYLE_PATCH_PRESSED |
+               widgets.STYLE_PATCH_FOREGROUND | widgets.STYLE_PATCH_BORDER | widgets.STYLE_PATCH_BORDER_WIDTH |
+               widgets.STYLE_PATCH_RADIUS | widgets.STYLE_PATCH_PADDING | widgets.STYLE_PATCH_MIN_SIZE |
+               widgets.STYLE_PATCH_ALIGN | widgets.STYLE_PATCH_ICON
+    p.normal = draw.rgb(20, 29, 46)
+    p.hovered = draw.rgb(30, 42, 66)
+    p.pressed = draw.rgb(16, 24, 39)
+    p.foreground = draw.rgb(186, 200, 220)
+    p.border = draw.rgb(44, 58, 84)
+    p.border_width = 1.0
+    p.radius = 7.0
+    p.padding = layout.Insets{left: 0.0, top: 0.0, right: 0.0, bottom: 0.0}
+    p.min_width = 32.0
+    p.min_height = 32.0
+    p.align_x = 0.5
+    p.align_y = 0.5
+    p.icon_size = 15.0
+    p.icon_placement = widgets.ICON_LEADING
     try_patch_control(s, id, &p)
 }
 
@@ -388,10 +637,9 @@ pub fn cjk_aware_badge_size(s $&widgets.Screen, id int, txt &string, is_hostless
             cjk_chars += 1.0
         }
     }
-    w_cjk := cjk_chars * 13.0 + ascii_chars * 7.2
-    w_builtin := cjk_chars * 7.3 + ascii_chars * 7.2
+    w_cjk := cjk_chars * 12.6 + ascii_chars * 7.0
     << layout.Size{
-        width: math.max(b.width, 38.0 + 2.0 * w_cjk - w_builtin),
+        width: math.max(b.width, 32.0 + w_cjk),
         height: math.max(b.height, 24.0)
     }
 }

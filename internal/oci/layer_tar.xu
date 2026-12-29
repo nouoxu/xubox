@@ -21,24 +21,7 @@ pub struct LayerPackResult {
 
 // Validate & normalize archive member path to prevent zip-slip / tar-slip escapes.
 pub fn sanitize_tar_path(raw_name &string) string {
-    $p := strings.trim_space(raw_name)
-    // Normalize backslashes on all platforms
-    p = strings.replace_all(&p, "\\", "/")
-    while strings.has_prefix(&p, "./") { p = p[2:p.len] }
-    p = strings.trim_left(&p, "/")
-    if p.len == 0 || p == "." { << "" }
-    parts := strings.split(&p, "/")
-    $clean := []string{}
-    for i in 0:parts.len {
-        seg := parts[i] + ""
-        if seg.len == 0 || seg == "." { -> }
-        if seg == ".." {
-            >> errors.new("tar path traversal rejected: " + *raw_name)
-        }
-        clean.push(seg)
-    }
-    if clean.len == 0 { << "" }
-    << strings.join(clean, "/")
+    << core.sanitize_archive_rel_path(raw_name, false) >>>
 }
 
 fn remove_dir_children(dir &string) {

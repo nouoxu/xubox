@@ -1,0 +1,210 @@
+@internal/cli
+
+#encoding/json
+#internal/core
+#internal/daemon
+#os
+#strconv
+#strings
+
+fn count_inventory_from_engine(cfg &core.EngineConfig, running_out $&int, total_out $&int, imgs_out $&int, nets_out $&int) {
+    $use_local := true
+    if const @target_os != "linux" {
+        if daemon.machine_ping(cfg) {
+            use_local = false
+            cr := daemon.try_vm_get(cfg, "/containers/json?all=1")
+            if cr.status_code() == 200 {
+                cb := cr.body()
+                cd := json.parse(&cb)
+                if cd.ok() && cd.is_list(cd.root()) {
+                    *total_out = cd.count(cd.root())
+                    $rc := 0
+                    for i in 0:cd.count(cd.root()) {
+                        it := cd.at(cd.root(), i)
+                        if core.json_get_str(&cd, it, "State", "") == core.CTR_RUNNING { rc += 1 }
+                    }
+                    *running_out = rc
+                }
+            }
+            ir := daemon.try_vm_get(cfg, "/images/json")
+            if ir.status_code() == 200 {
+                ib := ir.body()
+                id := json.parse(&ib)
+                if id.ok() && id.is_list(id.root()) { *imgs_out = id.count(id.root()) }
+            }
+            nr := daemon.try_vm_get(cfg, "/networks")
+            if nr.status_code() == 200 {
+                nb := nr.body()
+                nd := json.parse(&nb)
+                if nd.ok() && nd.is_list(nd.root()) { *nets_out = nd.count(nd.root()) }
+            }
+        }
+    }
+    if use_local {
+        cids := core.list_container_ids(&cfg.root_dir)
+        *total_out = cids.len
+        $rc := 0
+        for i in 0:cids.len {
+            cid := cids[i] + ""
+            st := core.load_container_state(&cfg.root_dir, &cid)
+            if st.status == core.CTR_RUNNING { rc += 1 }
+        }
+        *running_out = rc
+        *imgs_out = core.load_images_index(&cfg.root_dir).len
+        *nets_out = core.load_networks_index(&cfg.root_dir).len
+    }
+}
+
+pub fn cmd_doctor(cfg &core.EngineConfig) int {
+    println("XuBox v" + core.XUBOX_VERSION + " (" + core.current_host_os_name() + "/" + core.default_container_arch() + ", backend=" + core.current_host_backend() + ", MIT)")
+    ms := daemon.machine_status(cfg)
+    if const @target_os == "linux" {
+        println("Engine:     native Linux runtime (ready)")
+    } else {
+        if ms.running {
+            println("Engine/VM:  running (" + ms.api_url + ", " + strconv.itoa(ms.cpus) + " vCPU / " + strconv.itoa(ms.memory_mb) + " MiB)")
+        } else {
+            println("Engine/VM:  stopped (auto-starts on 'xubox run', or run 'xubox machine start')")
+        }
+    }
+    cp := core.config_path_for(&cfg.root_dir)
+    if cfg.registry_mirrors.len > 0 {
+        println("Config:     " + cp + " (" + strconv.itoa(cfg.registry_mirrors.len) + " registry mirror(s) configured)")
+    } else {
+        println("Config:     " + cp + " (default Docker Hub)")
+    }
+    $tok_lbl := "loopback"
+    if cfg.api_token.len > 0 { tok_lbl = "configured" }
+    else if daemon.resolve_vm_auth_token(cfg).len >= 32 { tok_lbl = "auto" }
+    println("Security:   no_new_privileges=" + core.bool_to_str(cfg.default_no_new_privs) +
+            ", seccomp=" + cfg.default_seccomp +
+            ", privileged=" + core.bool_to_str(cfg.allow_privileged) +
+            ", api_token=" + tok_lbl)
+
+    $running := 0
+    $total := 0
+    $imgs := 0
+    $nets := 0
+    count_inventory_from_engine(cfg, $&running, $&total, $&imgs, $&nets)
+    println("Inventory:  " + strconv.itoa(running) + "/" + strconv.itoa(total) + " container(s), " +
+            strconv.itoa(imgs) + " image(s), " + strconv.itoa(nets) + " network(s)")
+    if total == 0 {
+        println("")
+        println("Quick Start: Try 'xubox run -d -p 8080:80 nginx:alpine-slim' or 'xubox init'.")
+    }
+    << 0
+}
+
+fn template_for_kind(kind &string, default_file $&string, next_cmd $&string) string {
+    if *kind == "compose" {
+        *default_file = "compose.xun"
+        *next_cmd = "xubox up -f "
+        << "# XuBox declarative Compose stack\n" +
+           "name: demo-stack\n" +
+           "services:\n" +
+           "  web:\n" +
+           "    image: nginx:alpine-slim\n" +
+           "    ports:\n" +
+           "      - \"18080:80\"\n" +
+           "    restart: unless-stopped\n" +
+           "    depends_on:\n" +
+           "      - cache\n" +
+           "  cache:\n" +
+           "    image: redis:alpine\n" +
+           "    restart: unless-stopped\n"
+    }
+    if *kind == "boxfile" || *kind == "build" {
+        *default_file = "Boxfile.xun"
+        *next_cmd = "xubox build -t myapp:latest -f "
+        << "# XuBox declarative image build file\n" +
+           "base: alpine:3.20\n" +
+           "workdir: /app\n" +
+           "env:\n" +
+           "  APP_ENV: production\n" +
+           "copy:\n" +
+           "  - src: .\n" +
+           "    dst: /app\n" +
+           "run:\n" +
+           "  - echo \"image ready\"\n" +
+           "cmd:\n" +
+           "  - /bin/sh\n"
+    }
+    if *kind == "cluster" {
+        *default_file = "cluster.xun"
+        *next_cmd = "xubox apply -f "
+        << "# XuBox K8s-style cluster manifest\n" +
+           "namespace: default\n" +
+           "deployments:\n" +
+           "  web:\n" +
+           "    image: nginx:alpine-slim\n" +
+           "    replicas: !i 2\n" +
+           "    labels:\n" +
+           "      app: web\n" +
+           "services:\n" +
+           "  web-svc:\n" +
+           "    selector:\n" +
+           "      app: web\n" +
+           "    port: !i 18090\n" +
+           "    target_port: !i 80\n"
+    }
+    *default_file = "container.xun"
+    *next_cmd = "xubox run -d -c "
+    << "# XuBox declarative container config\n" +
+       "name: xubox-nginx\n" +
+       "image: nginx:alpine-slim\n" +
+       "network: bridge\n" +
+       "restart: unless-stopped\n" +
+       "ports:\n" +
+       "  - \"18080:80\"\n" +
+       "limits:\n" +
+       "  memory: !sz 128MiB\n" +
+       "  cpus: !f 1.0\n"
+}
+
+pub fn cmd_init(args &[]string) int {
+    if has_help_flag(args) {
+        println("usage: xubox init [container|compose|boxfile|cluster] [-o file] [--force]")
+        << 0
+    }
+    $kind := "container"
+    $out_p := ""
+    $force := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "-o" || a == "--output" { out_p = core.arg_next(args, $&i) }
+        else if a == "--force" || a == "-f" { force = true }
+        else if !strings.has_prefix(&a, "-") { kind = strings.to_lower(&a) }
+        else {
+            eprintln("unknown init flag: " + a)
+            eprintln("usage: xubox init [container|compose|boxfile|cluster] [-o file] [--force]")
+            << 1
+        }
+        i += 1
+    }
+    if kind != "container" && kind != "compose" && kind != "boxfile" && kind != "build" && kind != "cluster" {
+        eprintln("unknown template kind: '" + kind + "' (expected container, compose, boxfile, or cluster)")
+        << 1
+    }
+    $def_file := ""
+    $next_pfx := ""
+    content := template_for_kind(&kind, $&def_file, $&next_pfx)
+    $dst := out_p + ""
+    if dst.len == 0 { dst = def_file }
+    st := core.try_stat_ex(&dst)
+    if !force && !st.is_dir && st.size > 0 {
+        eprintln("refusing to overwrite existing file '" + dst + "' (pass --force to replace)")
+        << 1
+    }
+    _ := os.write(dst + "", content) >>> (e) {
+        eprintln("failed writing '" + dst + "': " + e.msg())
+        << 1
+    }
+    println("Created " + dst)
+    if kind == "boxfile" || kind == "build" {
+        println("Next: " + next_pfx + dst + " .")
+    } else {
+        println("Next: " + next_pfx + dst)
+    }
+    << 0
+}

@@ -4,7 +4,7 @@
 
 **使用纯 Xu 语言编写的零 GC、单二进制、跨平台容器引擎与原生桌面端。**
 
-XuBox 是一个兼容 Docker/OCI 标准的容器引擎，基于 [Xu](https://xulang.org) 语言（`v0.21.2+`）构建，面向 **macOS**、**Linux** 与 **Windows**，并提供零 WebView 的原生桌面应用（`XuBox.app`、`XuBox.exe` 及 Linux 桌面端）。
+XuBox 是一个兼容 Docker/OCI 标准的容器引擎，基于 [Xu](https://xulang.org) 语言（`v0.21.3+`）构建，面向 **macOS**、**Linux** 与 **Windows**，并提供零 WebView 的原生桌面应用（`XuBox.app`、`XuBox.exe` 及 Linux 桌面端）。
 
 > 学术论文、协议与技术标准致谢：请参阅 [REFERENCES.md](REFERENCES.md)。
 
@@ -34,17 +34,19 @@ main.xu                 # 单二进制入口分发（__shim、__vmm、__proxy、
 config.xun              # 默认 XUN 配置模板（镜像源、VM、代理、容器默认策略）
 examples/               # 声明式配置模板（container.xun、compose.xun、Boxfile.xun、cluster.xun）
 internal/
-  core/                 # 核心类型、@obligation StoreLock、XUN 配置/索引/规范解析、JSON 与系统辅助
+  core/                 # 核心类型、@obligation StoreLock/SemPermit、XUN 解析、安全策略、JSON 编解码与系统辅助
   oci/                  # 内容寻址 Blob、tar/whiteout 层、save/load、后量子签名、Registry v2
-  vmm/                  # 纯 Xu micro-VMM：FDT v17/zboot/bzImage、UART、VirtIO-MMIO、9P、NAT、HVF/WHPX/KVM
-  runtime/              # Linux FFI 与 @obligation MountObligation、cgroups v2、ioctl 网络、容器、构建、Compose
-  cluster/              # 纯 Xu 类 K8s 编排器：清单、调度器、L4 轮询 LB、期望状态协调器
-  daemon/               # 纯 Xu initramfs 叠加层、VM 生命周期、宿主机<->VM 配置同步、端口代理、REST API
-  updater/              # 纯 Xu 自更新器（GitHub/镜像源、SHA-256 校验、安全解包、原子替换与回滚）
-  cli/                  # CLI 子命令（run -c、ps、inspect、update、self-update、apply/get/scale/cluster、config）
-  desktop/              # 原生零 WebView Ocean-Slate 桌面工作台（辅助、模型、布局、事件、i18n、应用）
-  selftest/             # 离线自测、无头 UI PNG 导出与真实 micro-VM 端到端验证套件
+  vmm/                  # 纯 Xu micro-VMM：FDT v17/zboot/bzImage、UART、VirtIO-MMIO、ext2、9P、NAT、HVF/WHPX/KVM
+  runtime/              # Linux FFI、MountObligation、cgroups v2、ioctl 网络、container/container_exec、构建、Compose
+  cluster/              # 纯 Xu 类 K8s 编排器：清单、Raft、ML-KEM-768、调度器、L4 LB、期望状态协调器
+  daemon/               # 模块化 REST API（server、api_system/images/containers/cluster）、engine_client 统一门面、VM 与代理
+  updater/              # 纯 Xu 自更新器（discovery、install — 重试、SHA-256 校验、安全解包、原子替换与回滚）
+  cli/                  # 模块化 CLI 子命令（cli、container_cmd、image_cmd、cluster_cmd、update_cmd、scaffold_cmd）
+  desktop/              # 原生零 WebView 桌面工作台（helpers、i18n/i18n_locales、model、layout、snapshot、workers、events、app）
+  selftest/             # 模块化自测套件（selftest、test_core_oci、test_vmm_daemon、test_cluster_ha、test_updater_ui）
 ```
+
+> `scripts/check_version.py` 强制校验无环分层包依赖 DAG：`core` → `oci`、`vmm` → `runtime` → `cluster` → `daemon` → `updater` → `cli`、`desktop` → `selftest` → `main.xu`。
 
 ## 构建与测试
 
@@ -75,9 +77,14 @@ GitHub Actions（`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`�
 ./xubox machine init
 ./xubox machine start
 
-# 从声明式 XUN 配置文件运行容器
+# 一键体检引擎/配置/库存，或生成开箱即用的 .xun 模板
+./xubox doctor
+./xubox init container
+
+# 从声明式 XUN 配置文件运行容器并按名称重启
 ./xubox run -d --config examples/container.xun
 ./xubox ps
+./xubox restart xubox-nginx
 ./xubox inspect xubox-nginx
 ./xubox logs xubox-nginx
 ./xubox exec xubox-nginx nginx -v

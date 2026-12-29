@@ -310,3 +310,27 @@ pub fn secure_join_rootfs(root_dir &string, unsafe_rel &string, follow_final boo
     }
     << out
 }
+
+// Validate & normalize archive member path to prevent zip-slip / tar-slip escapes.
+pub fn sanitize_archive_rel_path(raw_name &string, reject_colon bool) string {
+    $p := strings.trim_space(raw_name)
+    p = strings.replace_all(&p, "\\", "/")
+    while strings.has_prefix(&p, "./") { p = p[2:p.len] }
+    p = strings.trim_left(&p, "/")
+    if p.len == 0 || p == "." { << "" }
+    if reject_colon && strings.contains(&p, ":") {
+        >> errors.new("archive entry rejected (drive/colon path): " + *raw_name)
+    }
+    parts := strings.split(&p, "/")
+    $clean := []string{}
+    for i in 0:parts.len {
+        seg := parts[i] + ""
+        if seg.len == 0 || seg == "." { -> }
+        if seg == ".." {
+            >> errors.new("archive path traversal rejected: " + *raw_name)
+        }
+        clean.push(seg)
+    }
+    if clean.len == 0 { << "" }
+    << strings.join(clean, "/")
+}

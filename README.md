@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md) | [Website](https://xubox.xulang.org)
 
 **Zero-GC, Single-Binary, Cross-Platform Container Engine & Native Desktop App Written in Pure Xu.**
 
-XuBox is a Docker/OCI-compatible container engine built with the [Xu](https://xulang.org) programming language (`v0.21.2+`), targeting **macOS**, **Linux**, and **Windows** with a native zero-WebView Desktop GUI (`XuBox.app`, `XuBox.exe`, Linux desktop).
+XuBox is a Docker/OCI-compatible container engine built with the [Xu](https://xulang.org) programming language (`v0.21.3+`), targeting **macOS**, **Linux**, and **Windows** with a native zero-WebView Desktop GUI (`XuBox.app`, `XuBox.exe`, Linux desktop).
 
 > Academic papers, protocols, and standards acknowledgments: see [REFERENCES.md](REFERENCES.md).
 
@@ -34,17 +34,19 @@ main.xu                 # Single-binary entry dispatcher (__shim, __vmm, __proxy
 config.xun              # Default XUN config template (mirrors, VM, proxy, containers defaults)
 examples/               # Declarative config templates (container.xun, compose.xun, Boxfile.xun, cluster.xun)
 internal/
-  core/                 # Types, @obligation StoreLock, XUN config/index/spec parsers, JSON & OS helpers
+  core/                 # Types, @obligation StoreLock/SemPermit, XUN parsers, security policy, JSON codec, OS helpers
   oci/                  # Content-addressable blobs, tar/whiteout layers, save/load, PQ sign, Registry v2
-  vmm/                  # Pure-Xu micro-VMM: FDT v17/zboot/bzImage, UART, VirtIO-MMIO, 9P, NAT, HVF/WHPX/KVM
-  runtime/              # Linux FFI & @obligation MountObligation, cgroups v2, net ioctl, container, build, compose
-  cluster/              # Pure-Xu K8s-style orchestrator: manifests, scheduler, L4 round-robin LB, reconciler
-  daemon/               # Pure-Xu initramfs overlay, VM lifecycle, host<->VM config sync, port proxy, REST API
-  updater/              # Pure-Xu self-updater (GitHub/mirror, SHA-256 verify, archive extract, atomic swap/rollback)
-  cli/                  # CLI subcommands (run -c, ps, inspect, update, self-update, apply/get/scale/cluster, config)
-  desktop/              # Native zero-WebView Ocean-Slate Workbench GUI (helpers, model, layout, events, app)
-  selftest/             # Offline, headless UI PNG export & live micro-VMM verification suite
+  vmm/                  # Pure-Xu micro-VMM: FDT v17/zboot/bzImage, UART, VirtIO-MMIO, ext2, 9P, NAT, HVF/WHPX/KVM
+  runtime/              # Linux FFI, MountObligation, cgroups v2, net ioctl, container/container_exec, build, compose
+  cluster/              # Pure-Xu K8s-style orchestrator: manifests, Raft, ML-KEM-768, scheduler, L4 LB, reconciler
+  daemon/               # Modular REST API (server, api_system/images/containers/cluster), engine_client facade, VM & proxy
+  updater/              # Pure-Xu self-updater (discovery, install — retry, SHA-256 verify, atomic swap/rollback)
+  cli/                  # Modular CLI subcommands (cli, container_cmd, image_cmd, cluster_cmd, update_cmd, scaffold_cmd)
+  desktop/              # Native zero-WebView workbench (helpers, i18n/i18n_locales, model, layout, snapshot, workers, events, app)
+  selftest/             # Modular test suite (selftest, test_core_oci, test_vmm_daemon, test_cluster_ha, test_updater_ui)
 ```
+
+> Strict acyclic layered package DAG enforced by `scripts/check_version.py`: `core` → `oci`, `vmm` → `runtime` → `cluster` → `daemon` → `updater` → `cli`, `desktop` → `selftest` → `main.xu`.
 
 ## Build & Test
 
@@ -75,9 +77,14 @@ GitHub Actions (`.github/workflows/ci.yml` and `.github/workflows/release.yml`) 
 ./xubox machine init
 ./xubox machine start
 
-# Run a container from a declarative XUN config file
+# Check engine health, config & inventory, or scaffold a starter .xun template
+./xubox doctor
+./xubox init container
+
+# Run a container from a declarative XUN config file & restart by name
 ./xubox run -d --config examples/container.xun
 ./xubox ps
+./xubox restart xubox-nginx
 ./xubox inspect xubox-nginx
 ./xubox logs xubox-nginx
 ./xubox exec xubox-nginx nginx -v

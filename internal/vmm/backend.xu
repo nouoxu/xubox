@@ -2,7 +2,6 @@
 
 #errors
 #ffi
-#internal/cli
 #internal/core
 #os
 #strconv
@@ -547,15 +546,15 @@ pub fn run_vmm_daemon(args &[]string) int {
     $i := 2
     while i < args.len {
         a := args[i] + ""
-        if a == "--root" { root = cli.cli_next(args, $&i) }
+        if a == "--root" { root = core.arg_next(args, $&i) }
         else if a == "--api-port" {
-            ap_s := cli.cli_next(args, $&i)
+            ap_s := core.arg_next(args, $&i)
             api_port = core.try_atoi(&ap_s, core.XUBOX_DEFAULT_API_PORT)
         } else if a == "--mem" {
-            mm_s := cli.cli_next(args, $&i)
+            mm_s := core.arg_next(args, $&i)
             mem_mb = core.try_atoi(&mm_s, 1024)
         } else if a == "--cpus" {
-            _ := cli.cli_next(args, $&i)
+            _ := core.arg_next(args, $&i)
         }
         i += 1
     }

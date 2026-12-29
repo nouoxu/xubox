@@ -1,0 +1,413 @@
+@internal/daemon
+
+#encoding/json
+#errors
+#internal/cluster
+#internal/core
+#internal/oci
+xrt #internal/runtime
+#os
+#os/exec
+#strconv
+#strings
+#time
+
+// Unified EngineClient facade shared by both internal/cli and internal/desktop.
+// Eliminates duplicated Linux-native vs micro-VM HTTP RPC dispatch and JSON drift.
+
+pub fn ensure_vm_ready(cfg &core.EngineConfig) int {
+    if const @target_os == "linux" { << 0 }
+    if machine_ping(cfg) { << 0 }
+    if !cfg.auto_start_vm {
+        >> errors.new("Linux micro-VM is not running (run 'xubox machine start')")
+    }
+    println("[xubox] auto-starting Linux micro-VM...")
+    _ := machine_start(cfg) >>>
+    << 0
+}
+
+pub fn ensure_engine_daemon_ready(cfg &core.EngineConfig) int {
+    if const @target_os == "linux" {
+        if machine_ping(cfg) { << 0 }
+        self_bin := os.args()[0] + ""
+        $cmd := exec.command(
+            self_bin,
+            "serve",
+            "--detach",
+            "--listen", "0.0.0.0:" + strconv.itoa(cfg.api_port),
+            "--root", cfg.root_dir + ""
+        )
+        _ := cmd.start() >>> (e) {
+            >> errors.new("failed starting local xubox daemon: " + e.msg())
+        }
+        for _ in 0:30 {
+            if machine_ping(cfg) { << 0 }
+            time.sleep(100 * 1000000)
+        }
+        >> errors.new("local xubox daemon did not respond on port " + strconv.itoa(cfg.api_port))
+    }
+    << ensure_vm_ready(cfg) >>>
+}
+
+pub fn engine_pull_image(cfg &core.EngineConfig, img_ref &string, local_only bool) string {
+    $is_lx := false
+    if const @target_os == "linux" { is_lx = true }
+    if is_lx || local_only {
+        wa := core.default_container_arch()
+        im := oci.registry_pull(&cfg.root_dir, img_ref, &wa, &cfg.proxy) >>>
+        << im.repo_tag + " (" + core.short_id(&im.id) + ", " + core.format_bytes_human(im.size) + ", " + strconv.itoa(im.layers.len) + " layers)"
+    }
+    _ := ensure_vm_ready(cfg) >>>
+    body := "{\"image\":" + json.quote(img_ref) +
+            ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) +
+            ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
+    resp := vm_http_post_json(cfg, "/xubox/v1/pull", &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("pull failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    << resp.body()
+}
+
+pub fn engine_run_container_spec(cfg &core.EngineConfig, sp_in &core.ContainerSpec, detached bool) string {
+    _ := core.validate_container_security_policy(cfg, sp_in) >>>
+    if const @target_os == "linux" {
+        existing_im := oci.try_find_local_image(&cfg.root_dir, &sp_in.image)
+        if existing_im.digest.len == 0 {
+            wa := core.default_container_arch()
+            _ := oci.registry_pull(&cfg.root_dir, &sp_in.image, &wa, &cfg.proxy) >>>
+        }
+        cr := xrt.create_container_record(&cfg.root_dir, sp_in) >>>
+        if detached {
+            _ := xrt.linux_spawn_detached_shim(&cfg.root_dir, &cr.id) >>>
+            if cr.name.len > 0 {
+                << cr.name + " (" + core.short_id(&cr.id) + ")"
+            }
+            << core.short_id(&cr.id)
+        }
+        _ := xrt.linux_run_container_sync(&cfg.root_dir, &cr.id, false) >>>
+        << core.short_id(&cr.id)
+    }
+    _ := ensure_vm_ready(cfg) >>>
+    $vols := []string{}
+    for i in 0:sp_in.volumes.len {
+        vs := core.format_volume_spec(&sp_in.volumes[i])
+        vols.push(translate_volume_for_vm(&vs))
+    }
+    body := core.encode_container_run_rpc_json(sp_in, cfg, detached, &vols)
+    resp := vm_http_post_json(cfg, "/xubox/v1/run", &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("HTTP " + strconv.itoa(resp.status_code()) + ": " + resp.body())
+    }
+    if detached {
+        sync_vm_containers_to_host(cfg)
+        reconcile_all_port_proxies(cfg)
+    }
+    << resp.body()
+}
+
+pub fn engine_container_lifecycle(cfg &core.EngineConfig, id_q &string, action &string) int {
+    if const @target_os == "linux" {
+        if *action == "start" {
+            _ := xrt.linux_spawn_detached_shim(&cfg.root_dir, id_q) >>>
+        } else {
+            _ := xrt.linux_stop_container(&cfg.root_dir, id_q, *action == "kill") >>>
+        }
+        << 0
+    }
+    empty := ""
+    resp := vm_http_post_json(cfg, "/containers/" + *id_q + "/" + *action, &empty) >>>
+    if resp.status_code() >= 400 {
+        >> errors.new(*action + " failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    if *action != "start" {
+        cleanup_container_port_proxies(&cfg.root_dir, id_q)
+    }
+    reconcile_all_port_proxies(cfg)
+    << 0
+}
+
+pub fn engine_remove_container(cfg &core.EngineConfig, id_q &string, force bool) int {
+    if const @target_os == "linux" {
+        _ := xrt.linux_remove_container(&cfg.root_dir, id_q, force) >>>
+        << 0
+    }
+    $q := "/containers/" + *id_q
+    if force { q = q + "?force=1" }
+    resp := vm_http_delete(cfg, q) >>>
+    if resp.status_code() >= 400 {
+        >> errors.new("rm failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    cleanup_container_port_proxies(&cfg.root_dir, id_q)
+    reconcile_all_port_proxies(cfg)
+    << 0
+}
+
+pub fn engine_update_container(cfg &core.EngineConfig, id_q &string, ureq &core.ContainerUpdateReq) string {
+    if const @target_os == "linux" {
+        sp := xrt.update_container_resources(&cfg.root_dir, id_q, ureq) >>>
+        << core.short_id(&sp.id) + " (" + sp.name + ")"
+    }
+    _ := ensure_vm_ready(cfg) >>>
+    body := core.encode_container_update_rpc_json(ureq)
+    resp := vm_http_post_json(cfg, "/containers/" + *id_q + "/update", &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("HTTP " + strconv.itoa(resp.status_code()) + ": " + resp.body())
+    }
+    $loc_err := ""
+    _ := xrt.try_update_container_resources(&cfg.root_dir, id_q, ureq, $&loc_err)
+    << *id_q + ""
+}
+
+pub fn engine_container_logs(cfg &core.EngineConfig, id_q &string, tail_n int) string {
+    if const @target_os == "linux" {
+        << xrt.read_container_logs(&cfg.root_dir, id_q, tail_n) >>>
+    }
+    resp := vm_http_get(cfg, "/containers/" + *id_q + "/logs?tail=" + strconv.itoa(tail_n)) >>>
+    if resp.status_code() >= 400 {
+        >> errors.new("logs failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    << resp.body()
+}
+
+pub fn engine_exec_container(cfg &core.EngineConfig, id_q &string, argv &[]string) core.ExecResult {
+    if const @target_os == "linux" {
+        << xrt.linux_exec_in_container(&cfg.root_dir, id_q, argv) >>>
+    }
+    body := "{\"id\":" + json.quote(id_q) + ",\"cmd\":" + core.json_str_arr(argv) + "}"
+    resp := vm_http_post_json(cfg, "/xubox/v1/exec", &body) >>>
+    rb := resp.body()
+    d := json.parse(&rb)
+    if d.ok() {
+        << core.ExecResult{
+            exit_code: core.json_get_int(&d, d.root(), "ExitCode", resp.status_code()),
+            output: core.json_get_str(&d, d.root(), "Output", "")
+        }
+    }
+    << core.ExecResult{exit_code: resp.status_code(), output: rb}
+}
+
+pub fn engine_sign_verify_image(cfg &core.EngineConfig, img_ref &string, is_sign bool) string {
+    if const @target_os == "linux" {
+        if is_sign {
+            rec := oci.xubox_sign_image(&cfg.root_dir, img_ref) >>>
+            << "Signed " + rec.repo_tag + " (ed25519+mldsa65) digest=" + rec.manifest_digest
+        }
+        _ := oci.xubox_verify_image(&cfg.root_dir, img_ref) >>>
+        << "Verified OK (ed25519+mldsa65): " + *img_ref
+    }
+    _ := ensure_vm_ready(cfg) >>>
+    $ep := "/xubox/v1/verify"
+    if is_sign { ep = "/xubox/v1/sign" }
+    b := "{\"image\":" + json.quote(img_ref) + "}"
+    r := vm_http_post_json(cfg, ep, &b) >>>
+    if r.status_code() != 200 {
+        >> errors.new(r.body())
+    }
+    << r.body()
+}
+
+pub fn engine_remove_image(cfg &core.EngineConfig, img_ref &string) int {
+    if const @target_os == "linux" {
+        _ := oci.remove_local_image(&cfg.root_dir, img_ref) >>>
+        << 0
+    }
+    resp := vm_http_delete(cfg, "/images/" + *img_ref) >>>
+    if resp.status_code() >= 400 {
+        >> errors.new("rmi failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    << 0
+}
+
+pub fn engine_compose_action(cfg &core.EngineConfig, abs_file &string, is_up bool) string {
+    if const @target_os == "linux" {
+        if is_up {
+            ids := xrt.compose_up_local(&cfg.root_dir, abs_file, &cfg.proxy) >>>
+            << "Started " + strconv.itoa(ids.len) + " service(s)"
+        }
+        cnt := xrt.compose_down_local(&cfg.root_dir, abs_file) >>>
+        << "Removed " + strconv.itoa(cnt) + " service(s)"
+    }
+    _ := ensure_vm_ready(cfg) >>>
+    tf := translate_volume_for_vm(abs_file)
+    $b := "{\"file\":" + json.quote(&tf) + "}"
+    $ep := "/xubox/v1/compose_down"
+    if is_up {
+        ep = "/xubox/v1/compose_up"
+        b = "{\"file\":" + json.quote(&tf) +
+            ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) +
+            ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
+    }
+    r := vm_http_post_json(cfg, ep, &b) >>>
+    if r.status_code() >= 400 {
+        >> errors.new("compose failed (HTTP " + strconv.itoa(r.status_code()) + "): " + r.body())
+    }
+    reconcile_all_port_proxies(cfg)
+    << r.body()
+}
+
+pub fn engine_create_network(cfg &core.EngineConfig, name &string) string {
+    empty := ""
+    if const @target_os == "linux" {
+        ni := xrt.create_user_network(&cfg.root_dir, name, &empty) >>>
+        << "Created network " + ni.name + " (" + ni.subnet + ")"
+    }
+    b := "{\"Name\":" + json.quote(name) + "}"
+    r := vm_http_post_json(cfg, "/networks/create", &b) >>>
+    if r.status_code() >= 400 {
+        >> errors.new("network create failed (HTTP " + strconv.itoa(r.status_code()) + "): " + r.body())
+    }
+    << "Created network " + *name
+}
+
+pub fn engine_container_restart(cfg &core.EngineConfig, id_q &string) int {
+    if const @target_os == "linux" {
+        id := core.find_container_id(&cfg.root_dir, id_q) >>>
+        _ := xrt.try_linux_stop_container(&cfg.root_dir, &id, false)
+        _ := xrt.linux_spawn_detached_shim(&cfg.root_dir, &id) >>>
+        << 0
+    }
+    _ := ensure_vm_ready(cfg) >>>
+    empty := ""
+    resp := vm_http_post_json(cfg, "/containers/" + *id_q + "/restart", &empty) >>>
+    if resp.status_code() >= 400 {
+        >> errors.new("restart failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    reconcile_all_port_proxies(cfg)
+    << 0
+}
+
+pub fn engine_build_image(cfg &core.EngineConfig, abs_ctx &string, file_p &string, tag &string) string {
+    if const @target_os == "linux" {
+        im := xrt.build_image_from_dir(&cfg.root_dir, abs_ctx, file_p, tag, &cfg.proxy) >>>
+        << im.repo_tag + " (" + core.short_id(&im.id) + ", " + core.format_bytes_human(im.size) + ")"
+    }
+    _ := ensure_vm_ready(cfg) >>>
+    vm_ctx := translate_volume_for_vm(abs_ctx)
+    $vm_file := ""
+    if file_p.len > 0 {
+        abs_f := core.try_abs_path(file_p)
+        vm_file = translate_volume_for_vm(&abs_f)
+    }
+    body := "{\"context\":" + json.quote(&vm_ctx) + ",\"file\":" + json.quote(&vm_file) +
+            ",\"tag\":" + json.quote(tag) + ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) +
+            ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
+    resp := vm_http_post_json(cfg, "/xubox/v1/build", &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("build failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    << resp.body()
+}
+
+pub fn engine_cluster_init(cfg &core.EngineConfig, cluster_name &string, adv_url &string, peers &[]string) string {
+    if const @target_os == "linux" {
+        st := cluster.init_leader_cluster_with_peers(&cfg.root_dir, cluster_name + "", adv_url + "", peers) >>>
+        << cluster.encode_cluster_status_json(&st)
+    }
+    _ := ensure_engine_daemon_ready(cfg) >>>
+    body := "{\"cluster_name\":" + json.quote(cluster_name) + ",\"advertise_url\":" + json.quote(adv_url) +
+            ",\"peers\":" + core.json_str_arr(peers) + "}"
+    resp := vm_http_post_json(cfg, "/xubox/v1/cluster/init", &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("cluster init failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    << resp.body()
+}
+
+pub fn engine_cluster_apply(cfg &core.EngineConfig, raw_xun &string, abs_base_dir &string) string {
+    if const @target_os == "linux" {
+        st := cluster.apply_manifest_raw(&cfg.root_dir, raw_xun, abs_base_dir, &cfg.proxy) >>>
+        << cluster.encode_cluster_status_json(&st)
+    }
+    _ := ensure_engine_daemon_ready(cfg) >>>
+    vm_bdir := translate_volume_for_vm(abs_base_dir)
+    body := "{\"manifest_xun\":" + json.quote(raw_xun) +
+            ",\"base_dir\":" + json.quote(&vm_bdir) +
+            ",\"registry_mirrors\":" + core.json_str_arr(&cfg.registry_mirrors) +
+            ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
+    resp := vm_http_post_json(cfg, "/xubox/v1/cluster/apply", &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("apply failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    reconcile_all_port_proxies(cfg)
+    << resp.body()
+}
+
+pub fn engine_cluster_delete(cfg &core.EngineConfig, raw_xun &string, abs_base_dir &string) string {
+    if const @target_os == "linux" {
+        st := cluster.delete_by_manifest_raw(&cfg.root_dir, raw_xun, abs_base_dir, &cfg.proxy) >>>
+        << cluster.encode_cluster_status_json(&st)
+    }
+    _ := ensure_engine_daemon_ready(cfg) >>>
+    vm_bdir := translate_volume_for_vm(abs_base_dir)
+    body := "{\"manifest_xun\":" + json.quote(raw_xun) + ",\"base_dir\":" + json.quote(&vm_bdir) + "}"
+    resp := vm_http_post_json(cfg, "/xubox/v1/cluster/delete", &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("delete failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    reconcile_all_port_proxies(cfg)
+    << resp.body()
+}
+
+pub fn engine_cluster_delete_resource(cfg &core.EngineConfig, kind &string, ns &string, name &string) string {
+    if const @target_os == "linux" {
+        st := cluster.delete_resource(&cfg.root_dir, kind, ns, name, &cfg.proxy) >>>
+        << cluster.encode_cluster_status_json(&st)
+    }
+    _ := ensure_engine_daemon_ready(cfg) >>>
+    body := "{\"kind\":" + json.quote(kind) + ",\"namespace\":" + json.quote(ns) + ",\"name\":" + json.quote(name) + "}"
+    resp := vm_http_post_json(cfg, "/xubox/v1/cluster/delete", &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("delete failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    reconcile_all_port_proxies(cfg)
+    << resp.body()
+}
+
+pub fn engine_cluster_scale(cfg &core.EngineConfig, ns &string, name &string, replicas int) string {
+    if const @target_os == "linux" {
+        st := cluster.scale_deployment(&cfg.root_dir, ns, name, replicas, &cfg.proxy) >>>
+        << cluster.encode_cluster_status_json(&st)
+    }
+    _ := ensure_engine_daemon_ready(cfg) >>>
+    body := "{\"namespace\":" + json.quote(ns) + ",\"name\":" + json.quote(name) + ",\"replicas\":" + strconv.itoa(replicas) + "}"
+    resp := vm_http_post_json(cfg, "/xubox/v1/cluster/scale", &body) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("scale failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    reconcile_all_port_proxies(cfg)
+    << resp.body()
+}
+
+pub fn engine_cluster_reconcile(cfg &core.EngineConfig) string {
+    if const @target_os == "linux" {
+        st := cluster.reconcile_once(&cfg.root_dir, &cfg.proxy)
+        << cluster.encode_cluster_status_json(&st)
+    }
+    _ := ensure_engine_daemon_ready(cfg) >>>
+    empty := "{}"
+    resp := vm_http_post_json(cfg, "/xubox/v1/cluster/reconcile", &empty) >>>
+    if resp.status_code() != 200 {
+        >> errors.new("reconcile failed (HTTP " + strconv.itoa(resp.status_code()) + "): " + resp.body())
+    }
+    reconcile_all_port_proxies(cfg)
+    << resp.body()
+}
+
+pub fn engine_cluster_describe(cfg &core.EngineConfig, ns &string, name &string) string {
+    if const @target_os == "linux" {
+        << cluster.describe_cluster_resource(&cfg.root_dir, ns, name) >>>
+    }
+    if machine_ping(cfg) {
+        r := vm_http_get(cfg, "/xubox/v1/cluster/describe?namespace=" + *ns + "&name=" + *name) >>>
+        rb := r.body()
+        d := json.parse(&rb)
+        if d.ok() && r.status_code() == 200 {
+            << core.json_get_str(&d, d.root(), "Text", rb)
+        }
+        if r.status_code() >= 400 {
+            >> errors.new(rb)
+        }
+        << rb
+    }
+    << cluster.describe_cluster_resource(&cfg.root_dir, ns, name) >>>
+}

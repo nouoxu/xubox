@@ -22,8 +22,8 @@ fn main() int {
         $id := ""
         $i := 2
         while i < args.len {
-            if args[i] == "--root" { root = cli.cli_next(&args, $&i) }
-            else if args[i] == "--id" { id = cli.cli_next(&args, $&i) }
+            if args[i] == "--root" { root = core.arg_next(&args, $&i) }
+            else if args[i] == "--id" { id = core.arg_next(&args, $&i) }
             i += 1
         }
         if id.len == 0 { << 1 }
@@ -49,19 +49,19 @@ fn main() int {
         $i := 2
         while i < args.len {
             if args[i] == "--root" {
-                root = cli.cli_next(&args, $&i)
+                root = core.arg_next(&args, $&i)
             } else if args[i] == "--host-ip" {
-                hip = cli.cli_next(&args, $&i)
+                hip = core.arg_next(&args, $&i)
             } else if args[i] == "--host-port" {
-                hv := cli.cli_next(&args, $&i)
+                hv := core.arg_next(&args, $&i)
                 hp = core.try_atoi(&hv, 0)
             } else if args[i] == "--api-port" {
-                av := cli.cli_next(&args, $&i)
+                av := core.arg_next(&args, $&i)
                 ap = core.try_atoi(&av, core.XUBOX_DEFAULT_API_PORT)
             } else if args[i] == "--target" {
-                tgt = cli.cli_next(&args, $&i)
+                tgt = core.arg_next(&args, $&i)
             } else if args[i] == "--pid-file" {
-                pid_f = cli.cli_next(&args, $&i)
+                pid_f = core.arg_next(&args, $&i)
             }
             i += 1
         }
@@ -92,7 +92,7 @@ fn main() int {
         $i := 2
         while i < args.len {
             if args[i] == "--with-vm" { with_vm = true }
-            else if args[i] == "--dump-ui" { dump_ui = cli.cli_next(&args, $&i) }
+            else if args[i] == "--dump-ui" { dump_ui = core.arg_next(&args, $&i) }
             i += 1
         }
         << selftest.run_selftest(with_vm, dump_ui)

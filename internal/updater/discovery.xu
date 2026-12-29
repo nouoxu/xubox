@@ -1,0 +1,523 @@
+@internal/updater
+
+#encoding/json
+#errors
+#internal/core
+#net/http
+#strconv
+#strings
+#time
+
+pub const GITHUB_REPO = "xulang-org/xubox"
+pub const GITHUB_API_BASE = "https://api.github.com/repos/xulang-org/xubox/releases"
+pub const GITHUB_WEB_BASE = "https://github.com/xulang-org/xubox/releases"
+
+const MAX_ARCHIVE_BYTES = 134217728
+const MAX_EXTRACT_ENTRIES = 512
+
+pub struct UpdateInfo {
+    pub current_version string
+    pub latest_version string
+    pub tag string
+    pub target string
+    pub update_available bool
+    pub is_desktop bool
+    pub archive_name string
+    pub archive_url string
+    pub expected_sha256 string
+    pub checksums_url string
+    pub release_url string
+    pub source string
+}
+
+pub struct UpdateApplyResult {
+    pub from_version string
+    pub to_version string
+    pub target string
+    pub install_path string
+    pub backup_path string
+    pub guest_updated bool
+    pub desktop_updated bool
+    pub vm_restarted bool
+    pub sha256 string
+}
+
+pub fn empty_update_info() UpdateInfo {
+    << UpdateInfo{
+        current_version: core.XUBOX_VERSION,
+        latest_version: "",
+        tag: "",
+        target: current_target_triple(),
+        update_available: false,
+        is_desktop: false,
+        archive_name: "",
+        archive_url: "",
+        expected_sha256: "",
+        checksums_url: "",
+        release_url: "",
+        source: ""
+    }
+}
+
+pub fn current_target_triple() string {
+    $os_s := "linux"
+    if const @target_os == "macos" { os_s = "macos" }
+    else if const @target_os == "windows" { os_s = "windows" }
+    $arch_s := "x64"
+    if const @target_arch == "arm64" { arch_s = "arm64" }
+    else if const @target_arch == "x64" { arch_s = "x64" }
+    else if const @target_arch == "riscv64" { arch_s = "riscv64" }
+    else if const @target_arch == "loong64" { arch_s = "loongarch64" }
+    << os_s + "-" + arch_s
+}
+
+pub fn cli_archive_for(ver &string, target &string) string {
+    $ext := ".tar.gz"
+    if strings.has_prefix(target, "windows-") { ext = ".zip" }
+    << "xubox-" + *ver + "-" + *target + ext
+}
+
+pub fn desktop_archive_for(ver &string, target &string) string {
+    if strings.has_prefix(target, "macos-") {
+        << "XuBox-" + *ver + "-" + *target + "-app.tar.gz"
+    }
+    if strings.has_prefix(target, "windows-") {
+        << "XuBox-" + *ver + "-" + *target + "-desktop.zip"
+    }
+    if *target == "linux-x64" || *target == "linux-arm64" {
+        << "XuBox-" + *ver + "-" + *target + "-desktop.tar.gz"
+    }
+    << ""
+}
+
+fn companion_guest_arch(target &string) string {
+    if *target == "macos-arm64" { << "arm64" }
+    if *target == "macos-x64" || strings.has_prefix(target, "windows-") { << "x64" }
+    << ""
+}
+
+fn strip_v_prefix(raw &string) string {
+    $s := strings.trim_space(raw)
+    if strings.has_prefix(&s, "v") || strings.has_prefix(&s, "V") {
+        s = s[1:s.len]
+    }
+    << s
+}
+
+fn parse_semver_core(ver &string, maj $&int, min $&int, pat $&int, pre $&string) bool {
+    $s := strip_v_prefix(ver)
+    if s.len == 0 { << false }
+    plus := strings.index_byte(&s, 43) // '+'
+    if plus >= 0 { s = s[0:plus] }
+    dash := strings.index_byte(&s, 45) // '-'
+    if dash >= 0 {
+        *pre = s[(dash + 1):s.len]
+        s = s[0:dash]
+    } else {
+        *pre = ""
+    }
+    parts := strings.split(&s, ".")
+    if parts.len < 2 || parts.len > 3 { << false }
+    m0 := core.try_atoi(&parts[0], -1)
+    m1 := core.try_atoi(&parts[1], -1)
+    $m2 := 0
+    if parts.len == 3 { m2 = core.try_atoi(&parts[2], -1) }
+    if m0 < 0 || m1 < 0 || m2 < 0 { << false }
+    *maj = m0
+    *min = m1
+    *pat = m2
+    << true
+}
+
+// Returns -1 if a < b, 0 if equal, 1 if a > b.
+pub fn compare_semver(a_raw &string, b_raw &string) int {
+    $am := 0
+    $an := 0
+    $ap := 0
+    $apr := ""
+    $bm := 0
+    $bn := 0
+    $bp := 0
+    $bpr := ""
+    ok_a := parse_semver_core(a_raw, $&am, $&an, $&ap, $&apr)
+    ok_b := parse_semver_core(b_raw, $&bm, $&bn, $&bp, $&bpr)
+    if !ok_a || !ok_b {
+        sa := strip_v_prefix(a_raw)
+        sb := strip_v_prefix(b_raw)
+        if sa == sb { << 0 }
+        if strings.compare(&sa, &sb) < 0 { << -1 }
+        << 1
+    }
+    if am < bm { << -1 }
+    if am > bm { << 1 }
+    if an < bn { << -1 }
+    if an > bn { << 1 }
+    if ap < bp { << -1 }
+    if ap > bp { << 1 }
+    if apr.len == 0 && bpr.len > 0 { << 1 }
+    if apr.len > 0 && bpr.len == 0 { << -1 }
+    if apr == bpr { << 0 }
+    if strings.compare(&apr, &bpr) < 0 { << -1 }
+    << 1
+}
+
+fn is_loopback_http_url(u &string) bool {
+    low := strings.to_lower(u)
+    << strings.has_prefix(&low, "http://127.0.0.1:") ||
+       strings.has_prefix(&low, "http://127.0.0.1/") ||
+       strings.has_prefix(&low, "http://localhost:") ||
+       strings.has_prefix(&low, "http://localhost/") ||
+       strings.has_prefix(&low, "http://[::1]:") ||
+       strings.has_prefix(&low, "http://[::1]/") ||
+       low == "http://127.0.0.1" ||
+       low == "http://localhost" ||
+       low == "http://[::1]"
+}
+
+pub fn validate_update_url(raw &string, allow_insecure_http bool) int {
+    low := strings.to_lower(&strings.trim_space(raw))
+    if strings.has_prefix(&low, "https://") { << 0 }
+    if strings.has_prefix(&low, "http://") {
+        if allow_insecure_http || is_loopback_http_url(&low) { << 0 }
+        >> errors.new("insecure HTTP update URL refused (use https:// or pass --allow-insecure-http): " + *raw)
+    }
+    >> errors.new("unsupported update URL scheme (expected https://): " + *raw)
+}
+
+fn is_retryable_http_status(code int) bool {
+    << code == 400 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+}
+
+fn do_http_get_once(c $&http.Client, raw_url &string, hdrs &string, err_out $&string) http.Response {
+    empty := ""
+    << c.do_extra("GET", raw_url + "", hdrs + "", &empty) >>> (e) {
+        *err_out = e.msg()
+        << http.new_response()
+    }
+}
+
+fn update_http_get(raw_url &string, proxy &string, allow_insecure_http bool, accept_hdr string, timeout_sec int) http.Response {
+    _ := validate_update_url(raw_url, allow_insecure_http) >>>
+    $hdrs := ""
+    if accept_hdr.len > 0 {
+        hdrs = "Accept: " + accept_hdr + "\r\n"
+    }
+    $last_err := "unreachable"
+    for attempt in 0:3 {
+        $c := http.new_client()
+        c.set_timeout(timeout_sec * 1000000000)
+        c.set_dial_timeout(12 * 1000000000)
+        c.set_disable_compression(true)
+        if proxy.len > 0 { c.set_proxy(proxy + "") }
+        $err_s := ""
+        r := do_http_get_once($&c, raw_url, &hdrs, $&err_s)
+        if err_s.len == 0 {
+            code := r.status_code()
+            if !is_retryable_http_status(code) || attempt == 2 {
+                << r
+            }
+            last_err = "HTTP " + strconv.itoa(code)
+        } else {
+            last_err = err_s
+            if attempt == 2 {
+                >> errors.new(last_err)
+            }
+        }
+        if attempt == 0 { time.sleep(400 * 1000000) }
+        else { time.sleep(1000 * 1000000) }
+    }
+    >> errors.new("HTTP GET failed (" + *raw_url + "): " + last_err)
+}
+
+fn try_http_get_ok(raw_url &string, proxy &string, allow_insecure_http bool, accept_hdr string, timeout_sec int, body_out $&string, err_out $&string) int {
+    r := update_http_get(raw_url, proxy, allow_insecure_http, accept_hdr, timeout_sec) >>> (e) {
+        *err_out = e.msg()
+        << 0
+    }
+    *body_out = r.body()
+    << r.status_code()
+}
+
+fn find_sha256_entry(sums_raw &string, asset_name &string) string {
+    lines := strings.split(sums_raw, "\n")
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len < 66 { -> }
+        hx := strings.to_lower(&ln[0:64])
+        if !core.is_valid_hex_digest(&hx) { -> }
+        rest := strings.trim_space(&ln[64:ln.len])
+        $fname := rest + ""
+        if strings.has_prefix(&fname, "*") {
+            fname = strings.trim_space(&fname[1:fname.len])
+        }
+        if fname == *asset_name || strings.has_suffix(&fname, "/" + *asset_name) {
+            << hx
+        }
+    }
+    << ""
+}
+
+fn discover_version_from_sums(sums_raw &string, target &string) string {
+    lines := strings.split(sums_raw, "\n")
+    $ext := ".tar.gz"
+    if strings.has_prefix(target, "windows-") { ext = ".zip" }
+    suf := "-" + *target + ext
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len < 66 { -> }
+        rest := strings.trim_space(&ln[64:ln.len])
+        $fname := rest + ""
+        if strings.has_prefix(&fname, "*") {
+            fname = strings.trim_space(&fname[1:fname.len])
+        }
+        if strings.has_prefix(&fname, "xubox-") && strings.has_suffix(&fname, suf) {
+            mid := fname[6:(fname.len - suf.len)]
+            if mid.len > 0 && (mid[0] & 255) >= 48 && (mid[0] & 255) <= 57 {
+                << mid
+            }
+        }
+    }
+    << ""
+}
+
+fn parse_tag_from_release_json(raw &string) string {
+    d := json.parse(raw)
+    if !d.ok() || !d.is_dict(d.root()) { << "" }
+    rt := d.root()
+    t := core.json_get_str(&d, rt, "tag_name", "")
+    if t.len > 0 { << strings.trim_space(&t) }
+    << ""
+}
+
+fn parse_asset_url_from_release_json(raw &string, asset_name &string) string {
+    d := json.parse(raw)
+    if !d.ok() || !d.is_dict(d.root()) { << "" }
+    rt := d.root()
+    arr := d.get(rt, "assets")
+    if arr < 0 || !d.is_list(arr) { << "" }
+    for i in 0:d.count(arr) {
+        it := d.at(arr, i)
+        nm := core.json_get_str(&d, it, "name", "")
+        if nm == *asset_name {
+            << core.json_get_str(&d, it, "browser_download_url", "")
+        }
+    }
+    << ""
+}
+
+fn populate_info_assets(
+    info $&UpdateInfo,
+    sums_raw &string,
+    dl_base &string,
+    rel_json &string,
+    want_desktop bool
+) int {
+    ver := strip_v_prefix(&info.tag)
+    if ver.len == 0 {
+        >> errors.new("could not determine release version from " + info.checksums_url)
+    }
+    info.latest_version = ver + ""
+    info.tag = "v" + ver
+    $aname := cli_archive_for(&ver, &info.target)
+    $use_desk := want_desktop
+    if use_desk {
+        dname := desktop_archive_for(&ver, &info.target)
+        if dname.len > 0 && find_sha256_entry(sums_raw, &dname).len == 64 {
+            aname = dname
+        } else {
+            use_desk = false
+        }
+    }
+    info.is_desktop = use_desk
+    info.archive_name = aname + ""
+    digest := find_sha256_entry(sums_raw, &aname)
+    if digest.len != 64 {
+        >> errors.new("SHA256SUMS.txt missing valid SHA-256 entry for " + aname)
+    }
+    info.expected_sha256 = digest
+    $aurl := ""
+    if rel_json.len > 0 {
+        aurl = parse_asset_url_from_release_json(rel_json, &aname)
+    }
+    if aurl.len == 0 {
+        aurl = strings.trim_right(dl_base, "/") + "/" + aname
+    }
+    info.archive_url = aurl
+    info.update_available = compare_semver(&info.current_version, &ver) < 0
+    << 0
+}
+
+fn try_fetch_json_release(
+    api_url &string,
+    proxy &string,
+    allow_insecure_http bool,
+    accept_hdr string,
+    tag_out $&string,
+    json_out $&string
+) bool {
+    $body := ""
+    $err := ""
+    st := try_http_get_ok(api_url, proxy, allow_insecure_http, accept_hdr, 20, $&body, $&err)
+    if st == 200 && strings.has_prefix(&strings.trim_space(&body), "{") {
+        t := parse_tag_from_release_json(&body)
+        if t.len > 0 {
+            *tag_out = t
+            *json_out = body
+            << true
+        }
+    }
+    << false
+}
+
+fn try_fetch_sums_from_candidates(
+    cands &[]string,
+    bases &[]string,
+    proxy &string,
+    allow_insecure_http bool,
+    sums_out $&string,
+    sums_url_out $&string,
+    dl_base_out $&string,
+    err_out $&string
+) bool {
+    $last_e := "unreachable"
+    for i in 0:cands.len {
+        $sb := ""
+        $se := ""
+        st := try_http_get_ok(&cands[i], proxy, allow_insecure_http, "text/plain", 25, $&sb, $&se)
+        if st == 200 && sb.len >= 66 {
+            *sums_out = sb
+            *sums_url_out = cands[i] + ""
+            *dl_base_out = bases[i] + ""
+            << true
+        }
+        last_e = "HTTP " + strconv.itoa(st) + " " + se
+    }
+    *err_out = last_e
+    << false
+}
+
+pub fn check_for_update(
+    cfg &core.EngineConfig,
+    requested_tag &string,
+    url_override &string,
+    want_desktop bool,
+    allow_insecure_http bool
+) UpdateInfo {
+    $info := empty_update_info()
+    $req_tag := strings.trim_space(requested_tag)
+    if req_tag.len > 0 && !strings.has_prefix(&req_tag, "v") && !strings.has_prefix(&req_tag, "V") {
+        req_tag = "v" + req_tag
+    }
+    $mirror := strings.trim_right(&strings.trim_space(url_override), "/")
+    if mirror.len == 0 {
+        mirror = strings.trim_right(&strings.trim_space(&cfg.update_mirror), "/")
+    }
+    $is_custom := mirror.len > 0
+    $api_base := GITHUB_API_BASE
+    $web_base := GITHUB_WEB_BASE
+    $accept := "application/vnd.github+json"
+    if is_custom {
+        _ := validate_update_url(&mirror, allow_insecure_http) >>>
+        info.source = mirror + ""
+        api_base = mirror + ""
+        web_base = mirror + ""
+        accept = "application/json"
+    } else {
+        info.source = "github:" + GITHUB_REPO
+    }
+
+    $api_url := api_base + "/latest"
+    if req_tag.len > 0 { api_url = api_base + "/tags/" + req_tag }
+    $rel_tag := ""
+    $rel_json := ""
+    _ := try_fetch_json_release(&api_url, &cfg.proxy, allow_insecure_http, accept, $&rel_tag, $&rel_json)
+    if rel_tag.len > 0 { info.tag = rel_tag + "" }
+
+    $cands := []string{}
+    $bases := []string{}
+    $seen_su := ""
+    if rel_json.len > 0 {
+        su := parse_asset_url_from_release_json(&rel_json, &"SHA256SUMS.txt")
+        if su.len > 0 {
+            seen_su = su + ""
+            cands.push(su)
+            bases.push(web_base + "/download/" + info.tag)
+        }
+    }
+    if info.tag.len > 0 {
+        fallback_su := web_base + "/download/" + info.tag + "/SHA256SUMS.txt"
+        if fallback_su != seen_su {
+            cands.push(fallback_su)
+            bases.push(web_base + "/download/" + info.tag)
+        }
+        if is_custom {
+            cands.push(web_base + "/" + info.tag + "/SHA256SUMS.txt")
+            bases.push(web_base + "/" + info.tag)
+        }
+    } else if req_tag.len > 0 {
+        cands.push(web_base + "/download/" + req_tag + "/SHA256SUMS.txt")
+        bases.push(web_base + "/download/" + req_tag)
+        if is_custom {
+            cands.push(web_base + "/" + req_tag + "/SHA256SUMS.txt")
+            bases.push(web_base + "/" + req_tag)
+        }
+    } else {
+        cands.push(web_base + "/latest/download/SHA256SUMS.txt")
+        bases.push(web_base + "/latest/download")
+    }
+    if is_custom {
+        cands.push(web_base + "/SHA256SUMS.txt")
+        bases.push(web_base + "")
+    }
+
+    $sums_raw := ""
+    $dl_base := ""
+    $fetch_err := ""
+    if !try_fetch_sums_from_candidates(&cands, &bases, &cfg.proxy, allow_insecure_http, $&sums_raw, $&info.checksums_url, $&dl_base, $&fetch_err) {
+        >> errors.new("failed downloading SHA256SUMS.txt from " + info.source + ": " + fetch_err)
+    }
+    if info.tag.len == 0 {
+        if req_tag.len > 0 {
+            info.tag = req_tag + ""
+        } else {
+            dv := discover_version_from_sums(&sums_raw, &info.target)
+            if dv.len == 0 {
+                >> errors.new("unable to determine latest XuBox version from " + info.checksums_url)
+            }
+            info.tag = "v" + dv
+        }
+    }
+    if strings.has_suffix(&dl_base, "/latest/download") {
+        dl_base = web_base + "/download/" + info.tag
+    }
+    info.release_url = web_base + "/tag/" + info.tag
+    _ := populate_info_assets($&info, &sums_raw, &dl_base, &rel_json, want_desktop) >>>
+    << info
+}
+
+pub fn encode_update_info_json(info &UpdateInfo) string {
+    << "{\"current_version\":" + json.quote(&info.current_version) +
+       ",\"latest_version\":" + json.quote(&info.latest_version) +
+       ",\"tag\":" + json.quote(&info.tag) +
+       ",\"target\":" + json.quote(&info.target) +
+       ",\"update_available\":" + core.bool_to_str(info.update_available) +
+       ",\"is_desktop\":" + core.bool_to_str(info.is_desktop) +
+       ",\"archive_name\":" + json.quote(&info.archive_name) +
+       ",\"archive_url\":" + json.quote(&info.archive_url) +
+       ",\"expected_sha256\":" + json.quote(&info.expected_sha256) +
+       ",\"checksums_url\":" + json.quote(&info.checksums_url) +
+       ",\"release_url\":" + json.quote(&info.release_url) +
+       ",\"source\":" + json.quote(&info.source) + "}"
+}
+
+pub fn encode_update_apply_json(r &UpdateApplyResult) string {
+    << "{\"from_version\":" + json.quote(&r.from_version) +
+       ",\"to_version\":" + json.quote(&r.to_version) +
+       ",\"target\":" + json.quote(&r.target) +
+       ",\"install_path\":" + json.quote(&r.install_path) +
+       ",\"backup_path\":" + json.quote(&r.backup_path) +
+       ",\"guest_updated\":" + core.bool_to_str(r.guest_updated) +
+       ",\"desktop_updated\":" + core.bool_to_str(r.desktop_updated) +
+       ",\"vm_restarted\":" + core.bool_to_str(r.vm_restarted) +
+       ",\"sha256\":" + json.quote(&r.sha256) + "}"
+}

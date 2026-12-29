@@ -1,0 +1,107 @@
+@internal/daemon
+
+#encoding/json
+#internal/core
+#internal/oci
+xrt #internal/runtime
+#net/http
+#strings
+
+fn handle_image_routes(ctx &DaemonReqCtx, req &http.Request, rt $&DaemonRuntime) int {
+    fd := ctx.fd
+    method := &ctx.method
+    path := &ctx.path
+    root := &ctx.root
+    proxy := &ctx.proxy
+
+    if *path == "/images/json" && *method == "GET" {
+        imgs := core.load_images_index(root)
+        $out := "["
+        for i in 0:imgs.len {
+            if i > 0 { out = out + "," }
+            out = out + core.encode_image_summary_json(&imgs[i])
+        }
+        daemon_write_json(fd, 200, out + "]")
+        << ROUTE_HANDLED
+    }
+    if (*path == "/images/create" || *path == "/xubox/v1/pull") && *method == "POST" {
+        $ref_s := req.query_value("fromImage")
+        tag_q := req.query_value("tag")
+        if ref_s.len > 0 && tag_q.len > 0 && !strings.contains(&ref_s, ":") {
+            ref_s = ref_s + ":" + tag_q
+        }
+        $arch_s := core.default_container_arch()
+        if ref_s.len == 0 {
+            b := req.body()
+            d := json.parse(&b)
+            if d.ok() {
+                sync_daemon_mirrors_from_json(root, &d, d.root())
+                ref_s = core.json_get_str(&d, d.root(), "image", "")
+                a2 := core.json_get_str(&d, d.root(), "arch", "")
+                if a2.len > 0 { arch_s = a2 }
+            }
+        }
+        if ref_s.len == 0 {
+            daemon_write_err(fd, 400, "missing image reference")
+            << ROUTE_HANDLED
+        }
+        $was_shared := false
+        im := oci.registry_pull_coalesced($&rt.pull_fg, root, &ref_s, &arch_s, proxy, $&was_shared) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        metrics_record_pull(rt, was_shared)
+        daemon_write_json(fd, 200, core.encode_image_summary_json(&im))
+        << ROUTE_HANDLED
+    }
+    if strings.has_prefix(path, "/images/") && *method == "DELETE" {
+        name := (*path)[8:path.len]
+        _ := oci.remove_local_image(root, &name) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, "{\"Deleted\":" + json.quote(&name) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/build" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        ctx_dir := core.json_get_str(&d, d.root(), "context", "")
+        sync_daemon_mirrors_from_json(root, &d, d.root())
+        file_p := core.json_get_str(&d, d.root(), "file", "")
+        tag_s := core.json_get_str(&d, d.root(), "tag", "xubox-built:latest")
+        im := xrt.build_image_from_dir(root, &ctx_dir, &file_p, &tag_s, proxy) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, core.encode_image_summary_json(&im))
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/sign" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        img_tag := core.json_get_str(&d, d.root(), "image", "")
+        rec := oci.xubox_sign_image(root, &img_tag) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, "{\"Scheme\":\"ed25519+mldsa65\",\"RepoTag\":" + json.quote(&rec.repo_tag) + ",\"Digest\":" + json.quote(&rec.manifest_digest) + ",\"SignedAt\":" + json.quote(&rec.signed_at) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/verify" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        img_tag := core.json_get_str(&d, d.root(), "image", "")
+        _ := oci.xubox_verify_image(root, &img_tag) >>> (e) {
+            daemon_write_err(fd, 400, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, "{\"Verified\":true,\"Scheme\":\"ed25519+mldsa65\",\"Image\":" + json.quote(&img_tag) + "}")
+        << ROUTE_HANDLED
+    }
+    << ROUTE_UNMATCHED
+}

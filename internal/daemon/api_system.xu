@@ -1,0 +1,219 @@
+@internal/daemon
+
+#encoding/json
+#internal/cluster
+#internal/core
+xrt #internal/runtime
+#net/http
+#os
+#strconv
+#strings
+
+fn is_allowed_tunnel_target(root &string, target &string) bool {
+    cl := strings.last_index_byte(target, 58)
+    if cl <= 0 || cl + 1 >= target.len { << false }
+    host := strings.to_lower(&strings.trim_space(&(*target)[0:cl]))
+    port_s := (*target)[(cl + 1):target.len]
+    port := core.try_atoi(&port_s, 0)
+    if port <= 0 || port > 65535 { << false }
+    is_local := host == "127.0.0.1" || host == "localhost"
+    is_pod_net := strings.has_prefix(&host, "172.20.")
+    if !is_local && !is_pod_net { << false }
+
+    cids := core.list_container_ids(root)
+    for i in 0:cids.len {
+        id := cids[i] + ""
+        sp := core.try_load_container_spec(root, &id)
+        if sp.id.len == 0 { -> }
+        st := core.load_container_state(root, &id)
+        $cip := st.ip_addr + ""
+        if cip.len == 0 { cip = sp.ip_addr + "" }
+        for j in 0:sp.ports.len {
+            pm := &sp.ports[j]
+            if is_local && (pm.host_port == port || pm.container_port == port) { << true }
+            if is_pod_net && cip == host && (pm.container_port == port || pm.host_port == port) { << true }
+        }
+        if is_pod_net && cip == host {
+            << true
+        }
+    }
+    cst := cluster.load_cluster_state(root)
+    for i in 0:cst.services.len {
+        sv := &cst.services[i]
+        if is_local && (sv.port == port || sv.target_port == port) { << true }
+    }
+    << false
+}
+
+fn handle_system_routes(ctx &DaemonReqCtx, req &http.Request, rt $&DaemonRuntime) int {
+    fd := ctx.fd
+    method := &ctx.method
+    path := &ctx.path
+    root := &ctx.root
+
+    if *path == "/metrics" && *method == "GET" {
+        m := metrics_snapshot(rt)
+        prom := "# TYPE xubox_api_requests_total counter\n" +
+                "xubox_api_requests_total " + strconv.itoa(m.requests_total) + "\n" +
+                "# TYPE xubox_api_active_connections gauge\n" +
+                "xubox_api_active_connections " + strconv.itoa(m.active_conns) + "\n" +
+                "# TYPE xubox_api_auth_failures_total counter\n" +
+                "xubox_api_auth_failures_total " + strconv.itoa(m.auth_failures_total) + "\n" +
+                "# TYPE xubox_api_rate_limited_total counter\n" +
+                "xubox_api_rate_limited_total " + strconv.itoa(m.rate_limited_total) + "\n" +
+                "# TYPE xubox_oci_pulls_total counter\n" +
+                "xubox_oci_pulls_total " + strconv.itoa(m.pulls_total) + "\n" +
+                "# TYPE xubox_oci_pulls_coalesced_total counter\n" +
+                "xubox_oci_pulls_coalesced_total " + strconv.itoa(m.pulls_coalesced_total) + "\n" +
+                "# TYPE xubox_tunnels_total counter\n" +
+                "xubox_tunnels_total " + strconv.itoa(m.tunnels_total) + "\n" +
+                "# TYPE xubox_raft_rpcs_total counter\n" +
+                "xubox_raft_rpcs_total " + strconv.itoa(m.raft_rpcs_total) + "\n"
+        _ := core.try_http_write(fd, 200, "text/plain; version=0.0.4; charset=utf-8", &prom)
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/metrics" && *method == "GET" {
+        m := metrics_snapshot(rt)
+        body := "{\"requests_total\":" + strconv.itoa(m.requests_total) +
+                ",\"active_connections\":" + strconv.itoa(m.active_conns) +
+                ",\"auth_failures_total\":" + strconv.itoa(m.auth_failures_total) +
+                ",\"rate_limited_total\":" + strconv.itoa(m.rate_limited_total) +
+                ",\"oci_pulls_total\":" + strconv.itoa(m.pulls_total) +
+                ",\"oci_pulls_coalesced_total\":" + strconv.itoa(m.pulls_coalesced_total) +
+                ",\"tunnels_total\":" + strconv.itoa(m.tunnels_total) +
+                ",\"raft_rpcs_total\":" + strconv.itoa(m.raft_rpcs_total) + "}"
+        daemon_write_json(fd, 200, body)
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/tunnel" {
+        metrics_inc_tunnel(rt)
+        target := req.query_value("target")
+        if target.len == 0 {
+            daemon_write_err(fd, 400, "missing target query parameter")
+            << ROUTE_HANDLED
+        }
+        if !is_allowed_tunnel_target(root, &target) {
+            daemon_write_err(fd, 403, "tunnel target denied by security policy: " + target)
+            << ROUTE_HANDLED
+        }
+        $up_fd := core.try_net_dial_ns(&target, 500 * 1000000)
+        if up_fd < 0 {
+            cl := strings.last_index_byte(&target, 58)
+            if cl >= 0 && cl + 1 < target.len {
+                local_tgt := "127.0.0.1:" + target[(cl + 1):target.len]
+                up_fd = core.try_net_dial_ns(&local_tgt, 4 * 1000000000)
+            }
+        }
+        if up_fd < 0 {
+            daemon_write_err(fd, 502, "failed to connect to tunnel target: " + target)
+            << ROUTE_HANDLED
+        }
+        upgrade_hdr := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: tcp-tunnel\r\nConnection: Upgrade\r\n\r\n"
+        _ := core.try_net_write(fd, &upgrade_hdr)
+        core.tcp_bidirectional_relay(fd, up_fd)
+        << ROUTE_HIJACKED
+    }
+    if *path == "/xubox/v1/config_sync" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        cfg_xun := core.json_get_str(&d, d.root(), "config_xun", "")
+        if cfg_xun.len == 0 {
+            daemon_write_err(fd, 400, "missing config_xun")
+            << ROUTE_HANDLED
+        }
+        base := core.default_engine_config(*root + "")
+        $ncfg := core.parse_engine_config_doc(&cfg_xun, &base)
+        ncfg.root_dir = *root + ""
+        _ := core.try_save_engine_config(root, &ncfg)
+        daemon_write_json(fd, 200, "{\"Synced\":true}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/version" {
+        body := "{\"Platform\":{\"Name\":\"XuBox/" + core.XUBOX_VERSION + "\"},\"Version\":" +
+                json.quote(&core.XUBOX_VERSION) + ",\"ApiVersion\":" +
+                json.quote(&core.XUBOX_DOCKER_API_VERSION) + ",\"Os\":\"linux\",\"Arch\":" +
+                json.quote(&core.default_container_arch()) + "}"
+        daemon_write_json(fd, 200, body)
+        << ROUTE_HANDLED
+    }
+    if *path == "/info" || *path == "/xubox/v1/status" {
+        imgs := core.load_images_index(root)
+        cids := core.list_container_ids(root)
+        $running := 0
+        for i in 0:cids.len {
+            st := xrt.heal_container_state_if_dead(root, &cids[i])
+            if st.status == core.CTR_RUNNING { running += 1 }
+        }
+        body := "{\"Name\":\"xubox\",\"ServerVersion\":" + json.quote(&core.XUBOX_VERSION) +
+                ",\"OSType\":\"linux\",\"Architecture\":" + json.quote(&core.default_container_arch()) +
+                ",\"Containers\":" + strconv.itoa(cids.len) +
+                ",\"ContainersRunning\":" + strconv.itoa(running) +
+                ",\"Images\":" + strconv.itoa(imgs.len) +
+                ",\"NCPU\":" + strconv.itoa(os.num_cpu()) +
+                ",\"Backend\":" + json.quote(&core.current_host_backend()) + "}"
+        daemon_write_json(fd, 200, body)
+        << ROUTE_HANDLED
+    }
+    if *path == "/networks" && *method == "GET" {
+        core.try_ensure_default_net_vols(root)
+        nets := core.load_networks_index(root)
+        $out := "["
+        for i in 0:nets.len {
+            if i > 0 { out = out + "," }
+            nw := &nets[i]
+            out = out + "{\"Name\":" + json.quote(&nw.name) + ",\"Driver\":" + json.quote(&nw.driver) +
+                  ",\"Bridge\":" + json.quote(&nw.bridge) + ",\"Subnet\":" + json.quote(&nw.subnet) +
+                  ",\"Gateway\":" + json.quote(&nw.gateway) + "}"
+        }
+        daemon_write_json(fd, 200, out + "]")
+        << ROUTE_HANDLED
+    }
+    if *path == "/networks/create" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        nm := core.json_get_str(&d, d.root(), "Name", "")
+        sn := core.json_get_str(&d, d.root(), "Subnet", "")
+        if nm.len == 0 {
+            daemon_write_err(fd, 400, "missing Name")
+            << ROUTE_HANDLED
+        }
+        ni := xrt.create_user_network(root, &nm, &sn) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 201, "{\"Id\":" + json.quote(&ni.name) + ",\"Name\":" + json.quote(&ni.name) + ",\"Subnet\":" + json.quote(&ni.subnet) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/volumes" && *method == "GET" {
+        vols := core.load_volumes_index(root)
+        $out := "{\"Volumes\":["
+        for i in 0:vols.len {
+            if i > 0 { out = out + "," }
+            v := &vols[i]
+            out = out + "{\"Name\":" + json.quote(&v.name) + ",\"Driver\":" + json.quote(&v.driver) +
+                  ",\"Mountpoint\":" + json.quote(&v.mountpoint) + "}"
+        }
+        daemon_write_json(fd, 200, out + "]}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/volumes/create" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        nm := core.json_get_str(&d, d.root(), "Name", "")
+        if nm.len == 0 {
+            daemon_write_err(fd, 400, "missing Name")
+            << ROUTE_HANDLED
+        }
+        v := core.create_named_volume(root, &nm) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 201, "{\"Name\":" + json.quote(&v.name) + ",\"Mountpoint\":" + json.quote(&v.mountpoint) + "}")
+        << ROUTE_HANDLED
+    }
+    << ROUTE_UNMATCHED
+}

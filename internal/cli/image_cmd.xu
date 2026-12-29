@@ -1,0 +1,306 @@
+@internal/cli
+
+#encoding/json
+#internal/core
+#internal/daemon
+#internal/oci
+xrt #internal/runtime
+#strings
+
+fn has_help_flag(args &[]string) bool {
+    for i in 2:args.len {
+        if args[i] == "-h" || args[i] == "--help" { << true }
+    }
+    << false
+}
+
+fn cmd_pull(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) || args.len < 3 {
+        println("usage: xubox pull [--local] <image>")
+        if has_help_flag(args) { << 0 }
+        << 1
+    }
+    img_ref := args[2] + ""
+    $local_mode := false
+    for i in 3:args.len { if args[i] == "--local" { local_mode = true } }
+    out := daemon.engine_pull_image(cfg, &img_ref, local_mode) >>> (e) {
+        eprintln("pull failed: " + e.msg())
+        << 1
+    }
+    println("Pulled: " + out)
+    << 0
+}
+
+fn append_local_image_rows(root_dir &string, rows $&[][]string) {
+    imgs := core.load_images_index(root_dir)
+    for i in 0:imgs.len {
+        im := &imgs[i]
+        rows.push([
+            im.repo_tag + "",
+            core.short_id(&im.id),
+            im.os_name + "/" + im.arch,
+            core.format_bytes_human(im.size),
+            core.bool_to_str(im.signed)
+        ])
+    }
+}
+
+fn cmd_images(cfg &core.EngineConfig) int {
+    headers := ["REPOSITORY:TAG", "IMAGE ID", "ARCH", "SIZE", "SIGNED"]
+    $rows := [][]string{}
+    $use_local := true
+    if const @target_os != "linux" {
+        if daemon.machine_ping(cfg) {
+            use_local = false
+            r := daemon.vm_http_get(cfg, "/images/json") >>> (e) {
+                eprintln(e.msg())
+                << 1
+            }
+            rb := r.body()
+            d := json.parse(&rb)
+            if d.ok() && d.is_list(d.root()) {
+                for i in 0:d.count(d.root()) {
+                    it := d.at(d.root(), i)
+                    tags := core.json_get_str_list(&d, it, "RepoTags")
+                    $tg := "<none>"
+                    if tags.len > 0 { tg = tags[0] + "" }
+                    id := core.json_get_str(&d, it, "Id", "")
+                    arch_s := core.json_get_str(&d, it, "Architecture", "")
+                    os_s := core.json_get_str(&d, it, "Os", "linux")
+                    rows.push([
+                        tg,
+                        core.short_id(&id),
+                        os_s + "/" + arch_s,
+                        core.format_bytes_human(core.json_get_int(&d, it, "Size", 0)),
+                        core.bool_to_str(core.json_get_bool(&d, it, "Signed", false))
+                    ])
+                }
+            }
+        }
+    }
+    if use_local {
+        append_local_image_rows(&cfg.root_dir, $&rows)
+    }
+    println(core.format_aligned_table(&headers, &rows))
+    if rows.len == 0 {
+        println("No local images yet. Run 'xubox pull nginx:alpine-slim' or 'xubox build -t myapp:latest .'.")
+    }
+    << 0
+}
+
+fn cmd_build(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox build [-f Boxfile.xun|Dockerfile] [-t tag] [dir]")
+        << 0
+    }
+    $file_p := ""
+    $tag := "xubox-built:latest"
+    $ctx_dir := "."
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "-f" || a == "--file" { file_p = core.arg_next(args, $&i) }
+        else if a == "-t" || a == "--tag" { tag = core.arg_next(args, $&i) }
+        else if !strings.has_prefix(&a, "-") { ctx_dir = a }
+        i += 1
+    }
+    abs_ctx := core.try_abs_path(&ctx_dir)
+    out := daemon.engine_build_image(cfg, &abs_ctx, &file_p, &tag) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println("Built: " + out)
+    << 0
+}
+
+fn cmd_sign_verify(args &[]string, cfg &core.EngineConfig, is_sign bool) int {
+    if args.len < 3 {
+        $nm := "verify"
+        if is_sign { nm = "sign" }
+        eprintln("usage: xubox " + nm + " <image>")
+        << 1
+    }
+    iref := args[2] + ""
+    out := daemon.engine_sign_verify_image(cfg, &iref, is_sign) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println(out)
+    << 0
+}
+
+fn cmd_rmi(args &[]string, cfg &core.EngineConfig) int {
+    if args.len < 3 {
+        eprintln("usage: xubox rmi <image>")
+        << 1
+    }
+    iref := args[2] + ""
+    _ := daemon.engine_remove_image(cfg, &iref) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println("Removed: " + iref)
+    << 0
+}
+
+fn cmd_tag(args &[]string, cfg &core.EngineConfig) int {
+    if args.len < 4 {
+        eprintln("usage: xubox tag <src> <dst>")
+        << 1
+    }
+    src := args[2] + ""
+    dst := args[3] + ""
+    _ := oci.tag_local_image(&cfg.root_dir, &src, &dst) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println("Tagged " + src + " -> " + dst)
+    << 0
+}
+
+fn cmd_save(args &[]string, cfg &core.EngineConfig) int {
+    if args.len < 5 {
+        eprintln("usage: xubox save -o <file.tar> <image>")
+        << 1
+    }
+    $out_p := ""
+    $iref := ""
+    $i := 2
+    while i < args.len {
+        if args[i] == "-o" || args[i] == "--output" { out_p = core.arg_next(args, $&i) }
+        else { iref = args[i] + "" }
+        i += 1
+    }
+    n := oci.image_save_tar(&cfg.root_dir, &iref, &out_p) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println("Saved " + iref + " -> " + out_p + " (" + core.format_bytes_human(n) + ")")
+    << 0
+}
+
+fn cmd_load(args &[]string, cfg &core.EngineConfig) int {
+    if args.len < 4 {
+        eprintln("usage: xubox load -i <file.tar>")
+        << 1
+    }
+    $in_p := ""
+    $i := 2
+    while i < args.len {
+        if args[i] == "-i" || args[i] == "--input" { in_p = core.arg_next(args, $&i) }
+        else { in_p = args[i] + "" }
+        i += 1
+    }
+    loaded := oci.image_load_tar(&cfg.root_dir, &in_p) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println("Loaded image: " + loaded)
+    << 0
+}
+
+fn cmd_push(args &[]string, cfg &core.EngineConfig) int {
+    if args.len < 3 {
+        eprintln("usage: xubox push <image>")
+        << 1
+    }
+    iref := args[2] + ""
+    dg := oci.registry_push(&cfg.root_dir, &iref, &cfg.proxy) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println("Pushed " + iref + " digest=" + dg)
+    << 0
+}
+
+fn cmd_compose(args &[]string, cfg &core.EngineConfig, is_up bool) int {
+    if has_help_flag(args) {
+        $act := "down"
+        if is_up { act = "up" }
+        println("usage: xubox " + act + " [-f compose.xun]")
+        << 0
+    }
+    $fp := "compose.xun"
+    $i := 2
+    while i < args.len {
+        if args[i] == "-f" || args[i] == "--file" { fp = core.arg_next(args, $&i) }
+        i += 1
+    }
+    abs_f := core.try_abs_path(&fp)
+    out := daemon.engine_compose_action(cfg, &abs_f, is_up) >>> (e) {
+        eprintln(e.msg())
+        << 1
+    }
+    println(out)
+    << 0
+}
+
+fn cmd_network(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox network [ls | create <name> | rm <name>]")
+        << 0
+    }
+    $act := "ls"
+    if args.len >= 3 { act = args[2] + "" }
+    if act == "create" && args.len >= 4 {
+        nm := args[3] + ""
+        msg := daemon.engine_create_network(cfg, &nm) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        println(msg)
+        << 0
+    }
+    if act == "rm" && args.len >= 4 {
+        nm := args[3] + ""
+        _ := xrt.remove_user_network(&cfg.root_dir, &nm) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        println("Removed network " + nm)
+        << 0
+    }
+    core.try_ensure_default_net_vols(&cfg.root_dir)
+    nets := core.load_networks_index(&cfg.root_dir)
+    headers := ["NAME", "DRIVER", "BRIDGE", "SUBNET", "GATEWAY"]
+    $rows := [][]string{}
+    for i in 0:nets.len {
+        nw := &nets[i]
+        rows.push([nw.name + "", nw.driver + "", nw.bridge + "", nw.subnet + "", nw.gateway + ""])
+    }
+    println(core.format_aligned_table(&headers, &rows))
+    if rows.len == 0 {
+        println("No networks found. Run 'xubox network create appnet'.")
+    }
+    << 0
+}
+
+fn cmd_volume(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox volume [ls | create <name>]")
+        << 0
+    }
+    $act := "ls"
+    if args.len >= 3 { act = args[2] + "" }
+    if act == "create" && args.len >= 4 {
+        nm := args[3] + ""
+        v := core.create_named_volume(&cfg.root_dir, &nm) >>> (e) {
+            eprintln(e.msg())
+            << 1
+        }
+        println("Created volume " + v.name + " -> " + v.mountpoint)
+        << 0
+    }
+    vols := core.load_volumes_index(&cfg.root_dir)
+    headers := ["NAME", "DRIVER", "MOUNTPOINT"]
+    $rows := [][]string{}
+    for i in 0:vols.len {
+        v := &vols[i]
+        rows.push([v.name + "", v.driver + "", v.mountpoint + ""])
+    }
+    println(core.format_aligned_table(&headers, &rows))
+    if rows.len == 0 {
+        println("No named volumes yet. Run 'xubox volume create data'.")
+    }
+    << 0
+}

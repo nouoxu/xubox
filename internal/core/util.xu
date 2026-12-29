@@ -361,3 +361,93 @@ pub fn linux_lchown_if_root(path &string, uid int, gid int) {
         ffi.free(cp)
     }
 }
+
+pub fn arg_next(args &[]string, i $&int) string {
+    if *i + 1 < args.len {
+        *i += 1
+        << args[*i] + ""
+    }
+    << ""
+}
+
+pub fn format_aligned_table(headers &[]string, rows &[][]string) string {
+    ncols := headers.len
+    if ncols == 0 { << "" }
+    $widths := []int{}
+    for c in 0:ncols {
+        widths.push(headers[c].len)
+    }
+    for r in 0:rows.len {
+        row := &rows[r]
+        for c in 0:ncols {
+            if c < row.len && row[c].len > widths[c] {
+                widths[c] = row[c].len
+            }
+        }
+    }
+    $lines := []string{}
+    $hline := ""
+    for c in 0:ncols {
+        if c + 1 < ncols {
+            hline = hline + pad_col(headers[c] + "", widths[c])
+        } else {
+            hline = hline + headers[c]
+        }
+    }
+    lines.push(hline)
+    for r in 0:rows.len {
+        row := &rows[r]
+        $line := ""
+        for c in 0:ncols {
+            $cell := ""
+            if c < row.len { cell = row[c] + "" }
+            if c + 1 < ncols {
+                line = line + pad_col(cell, widths[c])
+            } else {
+                line = line + cell
+            }
+        }
+        lines.push(line)
+    }
+    << strings.join(lines, "\n")
+}
+
+pub fn edit_distance(a &string, b &string) int {
+    na := a.len
+    nb := b.len
+    if na == 0 { << nb }
+    if nb == 0 { << na }
+    if na > 64 || nb > 64 { << 99 }
+    $prev := []int{}
+    for j in 0:(nb + 1) { prev.push(j) }
+    for i in 1:(na + 1) {
+        $cur := []int{}
+        cur.push(i)
+        ca := (*a)[i - 1] & 255
+        for j in 1:(nb + 1) {
+            cb := (*b)[j - 1] & 255
+            $cost := 1
+            if ca == cb { cost = 0 }
+            $best := prev[j] + 1
+            if cur[j - 1] + 1 < best { best = cur[j - 1] + 1 }
+            if prev[j - 1] + cost < best { best = prev[j - 1] + cost }
+            cur.push(best)
+        }
+        prev = cur
+    }
+    << prev[nb]
+}
+
+pub fn first_published_http_url(ports &[]PortMapping) string {
+    for i in 0:ports.len {
+        p := &ports[i]
+        if p.host_port > 0 && (p.proto.len == 0 || strings.to_lower(&p.proto) == "tcp") {
+            $h := strings.trim_space(&p.host_ip)
+            if h.len == 0 || h == "0.0.0.0" || h == "::" {
+                h = "127.0.0.1"
+            }
+            << "http://" + h + ":" + strconv.itoa(p.host_port)
+        }
+    }
+    << ""
+}

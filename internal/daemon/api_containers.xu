@@ -1,0 +1,479 @@
+@internal/daemon
+
+#encoding/json
+#internal/core
+#internal/oci
+xrt #internal/runtime
+#net/http
+#strconv
+#strings
+
+fn handle_container_routes(ctx &DaemonReqCtx, req &http.Request) int {
+    fd := ctx.fd
+    method := &ctx.method
+    path := &ctx.path
+    root := &ctx.root
+    proxy := &ctx.proxy
+
+    if *path == "/xubox/v1/containers/export" && *method == "GET" {
+        cids := core.list_container_ids(root)
+        $out := "["
+        $n := 0
+        for i in 0:cids.len {
+            id := cids[i] + ""
+            sp := core.load_container_spec(root, &id) >>> (e) {
+                _ := e.msg()
+                ->
+            }
+            st := core.load_container_state(root, &id)
+            cfg_xun := core.encode_container_spec_xun(&sp)
+            st_xun := core.encode_container_state_xun(&st)
+            if n > 0 { out = out + "," }
+            out = out + "{\"Id\":" + json.quote(&sp.id) +
+                  ",\"Name\":" + json.quote(&sp.name) +
+                  ",\"ConfigXun\":" + json.quote(&cfg_xun) +
+                  ",\"StateXun\":" + json.quote(&st_xun) + "}"
+            n += 1
+        }
+        daemon_write_json(fd, 200, out + "]")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/containers/import" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        cid := core.json_get_str(&d, d.root(), "id", "")
+        cfg_xun := core.json_get_str(&d, d.root(), "config_xun", "")
+        st_xun := core.json_get_str(&d, d.root(), "state_xun", "")
+        if cfg_xun.len == 0 {
+            daemon_write_err(fd, 400, "missing config_xun")
+            << ROUTE_HANDLED
+        }
+        $sp := core.parse_container_spec_xun(&cfg_xun, &cid) >>> (e) {
+            daemon_write_err(fd, 400, e.msg())
+            << ROUTE_HANDLED
+        }
+        if sp.id.len == 0 {
+            daemon_write_err(fd, 400, "missing container id")
+            << ROUTE_HANDLED
+        }
+        ecfg_imp := core.load_engine_config(*root + "")
+        _ := core.validate_container_security_policy(&ecfg_imp, &sp) >>> (e) {
+            daemon_write_err(fd, 403, e.msg())
+            << ROUTE_HANDLED
+        }
+        cp := core.container_config_path(root, &sp.id)
+        cst := core.try_stat_ex(&cp)
+        if cst.is_dir || cst.size == 0 {
+            $st := core.parse_container_state_xun(&st_xun, &sp.id)
+            if st.status == core.CTR_RUNNING {
+                st.status = core.CTR_STOPPED
+                st.pid = 0
+                st.shim_pid = 0
+            }
+            csub := "containers/" + sp.id
+            cdir := core.path_join2(root, &csub)
+            _ := core.try_mkdir_all(&cdir)
+            _ := core.try_save_container_spec(root, &sp)
+            _ := core.try_save_container_state(root, &st)
+        }
+        daemon_write_json(fd, 200, "{\"Imported\":true,\"Id\":" + json.quote(&sp.id) + "}")
+        << ROUTE_HANDLED
+    }
+    if strings.has_prefix(path, "/xubox/v1/inspect/") && *method == "GET" {
+        q := (*path)[18:path.len]
+        id := core.find_container_id(root, &q) >>> (e) {
+            daemon_write_err(fd, 404, e.msg())
+            << ROUTE_HANDLED
+        }
+        sp := core.load_container_spec(root, &id) >>> (e) {
+            daemon_write_err(fd, 404, e.msg())
+            << ROUTE_HANDLED
+        }
+        st := core.load_container_state(root, &id)
+        cfg_xun := core.encode_container_spec_xun(&sp)
+        st_xun := core.encode_container_state_xun(&st)
+        sum_j := core.encode_container_summary_json(&sp, &st)
+        daemon_write_json(fd, 200, "{\"Id\":" + json.quote(&sp.id) +
+            ",\"Name\":" + json.quote(&sp.name) +
+            ",\"ConfigXun\":" + json.quote(&cfg_xun) +
+            ",\"StateXun\":" + json.quote(&st_xun) +
+            ",\"Summary\":" + sum_j + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/containers/json" && *method == "GET" {
+        all := req.query_value("all") == "1" || req.query_value("all") == "true"
+        cids := core.list_container_ids(root)
+        $out := "["
+        $n := 0
+        for i in 0:cids.len {
+            id := cids[i] + ""
+            sp := core.load_container_spec(root, &id) >>> (e) {
+                _ := e.msg()
+                ->
+            }
+            st := xrt.heal_container_state_if_dead(root, &id)
+            if !all && st.status != core.CTR_RUNNING && req.query_value("all").len > 0 {
+                ->
+            }
+            if n > 0 { out = out + "," }
+            out = out + core.encode_container_summary_json(&sp, &st)
+            n += 1
+        }
+        daemon_write_json(fd, 200, out + "]")
+        << ROUTE_HANDLED
+    }
+    if (*path == "/xubox/v1/run" || *path == "/xubox/v1/sandbox/run") && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON body")
+            << ROUTE_HANDLED
+        }
+        drt := d.root()
+        sync_daemon_mirrors_from_json(root, &d, drt)
+        $spec := core.empty_container_spec()
+        spec.image = core.json_get_str(&d, drt, "image", "")
+        spec.name = core.json_get_str(&d, drt, "name", "")
+        spec.hostname = core.json_get_str(&d, drt, "hostname", "")
+        spec.workdir = core.json_get_str(&d, drt, "workdir", "")
+        spec.user = core.json_get_str(&d, drt, "user", "")
+        spec.network = core.json_get_str(&d, drt, "network", "")
+        spec.restart_policy = core.json_get_str(&d, drt, "restart_policy", "")
+        spec.log_max_bytes = core.json_get_int(&d, drt, "log_max_bytes", 0)
+        spec.dns = core.json_get_str_list(&d, drt, "dns")
+        spec.cmd = core.json_get_str_list(&d, drt, "cmd")
+        spec.entrypoint = core.json_get_str_list(&d, drt, "entrypoint")
+        spec.env = core.json_get_str_list(&d, drt, "env")
+        lbl_strs := core.json_get_str_list(&d, drt, "labels")
+        for i in 0:lbl_strs.len {
+            kv_s := lbl_strs[i] + ""
+            eq := strings.index_byte(&kv_s, 61)
+            if eq > 0 {
+                spec.labels.push(core.KeyVal{key: kv_s[0:eq], val: kv_s[(eq + 1):kv_s.len]})
+            }
+        }
+        spec.auto_remove = core.json_get_bool(&d, drt, "auto_remove", false)
+        ecfg_r := core.load_engine_config(*root + "")
+        spec.privileged = core.json_get_bool(&d, drt, "privileged", false)
+        spec.read_only_rootfs = core.json_get_bool(&d, drt, "read_only_rootfs", false)
+        spec.no_new_privs = core.json_get_bool(&d, drt, "no_new_privs", ecfg_r.default_no_new_privs)
+        spec.seccomp_profile = core.json_get_str(&d, drt, "seccomp_profile", ecfg_r.default_seccomp + "")
+        spec.cap_drop = core.json_get_str_list(&d, drt, "cap_drop")
+        spec.cap_add = core.json_get_str_list(&d, drt, "cap_add")
+        publish_all := core.json_get_bool(&d, drt, "publish_all", false)
+        detached := core.json_get_bool(&d, drt, "detached", false)
+        spec.limits.memory_bytes = core.json_get_int(&d, drt, "memory_bytes", 0)
+        spec.limits.cpus_milli = core.json_get_int(&d, drt, "cpus_milli", 0)
+        spec.limits.pids_limit = core.json_get_int(&d, drt, "pids_limit", 0)
+        spec.limits.io_read_bps = core.json_get_int(&d, drt, "io_read_bps", 0)
+        spec.limits.io_write_bps = core.json_get_int(&d, drt, "io_write_bps", 0)
+        p_strs := core.json_get_str_list(&d, drt, "ports")
+        for i in 0:p_strs.len {
+            pm := core.try_parse_port_spec(&p_strs[i])
+            if pm.container_port > 0 {
+                spec.ports.push(core.PortMapping{host_ip: pm.host_ip + "", host_port: pm.host_port, container_port: pm.container_port, proto: pm.proto + ""})
+            }
+        }
+        v_strs := core.json_get_str_list(&d, drt, "volumes")
+        for i in 0:v_strs.len {
+            vm := core.try_parse_volume_spec(&v_strs[i])
+            if vm.target.len > 0 {
+                spec.volumes.push(core.VolumeMount{source: vm.source + "", target: vm.target + "", read_only: vm.read_only, is_named: vm.is_named})
+            }
+        }
+        if spec.image.len == 0 {
+            daemon_write_err(fd, 400, "missing image field")
+            << ROUTE_HANDLED
+        }
+        existing_im := oci.try_find_local_image(root, &spec.image)
+        if existing_im.digest.len == 0 {
+            wa := core.default_container_arch()
+            _ := oci.registry_pull(root, &spec.image, &wa, proxy) >>> (e2) {
+                daemon_write_err(fd, 500, e2.msg())
+                << ROUTE_HANDLED
+            }
+        }
+        $created := xrt.create_container_record(root, &spec) >>> (e) {
+            emsg := e.msg()
+            $code := 500
+            if strings.has_prefix(&emsg, "security policy denied:") { code = 403 }
+            daemon_write_err(fd, code, emsg)
+            << ROUTE_HANDLED
+        }
+        if publish_all {
+            xrt.assign_publish_all_ports(root, $&created.ports)
+            _ := core.try_save_container_spec(root, &created)
+        }
+        if const @target_os == "linux" {
+            if detached {
+                _ := xrt.linux_spawn_detached_shim(root, &created.id) >>> (e) {
+                    daemon_write_err(fd, 500, e.msg())
+                    << ROUTE_HANDLED
+                }
+                st := core.load_container_state(root, &created.id)
+                cfg_xun := core.encode_container_spec_xun(&created)
+                st_xun := core.encode_container_state_xun(&st)
+                daemon_write_json(fd, 200, "{\"Id\":" + json.quote(&created.id) +
+                    ",\"Status\":" + json.quote(&st.status) +
+                    ",\"IpAddr\":" + json.quote(&st.ip_addr) +
+                    ",\"Ports\":" + core.encode_ports_json(&created.ports) +
+                    ",\"ConfigXun\":" + json.quote(&cfg_xun) +
+                    ",\"StateXun\":" + json.quote(&st_xun) +
+                    ",\"ExitCode\":0,\"Logs\":\"\"}")
+                << ROUTE_HANDLED
+            }
+            keep_for_log := created.auto_remove
+            if keep_for_log {
+                created.auto_remove = false
+                _ := core.try_save_container_spec(root, &created)
+            }
+            ecode := xrt.linux_run_container_sync(root, &created.id, true) >>> (e) {
+                daemon_write_err(fd, 500, e.msg())
+                << ROUTE_HANDLED
+            }
+            logs := xrt.try_read_container_logs(root, &created.id, 0)
+            if keep_for_log {
+                _ := xrt.try_linux_remove_container(root, &created.id, true)
+            }
+            daemon_write_json(fd, 200, "{\"Id\":" + json.quote(&created.id) + ",\"Status\":\"exited\",\"ExitCode\":" + strconv.itoa(ecode) + ",\"Logs\":" + json.quote(&logs) + "}")
+            << ROUTE_HANDLED
+        }
+        daemon_write_err(fd, 501, "native container run requires Linux daemon")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/exec" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        cid := core.json_get_str(&d, d.root(), "id", "")
+        cmd := core.json_get_str_list(&d, d.root(), "cmd")
+        if cid.len == 0 || cmd.len == 0 {
+            daemon_write_err(fd, 400, "missing id or cmd")
+            << ROUTE_HANDLED
+        }
+        res := xrt.linux_exec_in_container(root, &cid, &cmd) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, "{\"ExitCode\":" + strconv.itoa(res.exit_code) + ",\"Output\":" + json.quote(&res.output) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/compose_up" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        fp := core.json_get_str(&d, d.root(), "file", "")
+        sync_daemon_mirrors_from_json(root, &d, d.root())
+        ids := xrt.compose_up_local(root, &fp, proxy) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, "{\"Started\":" + core.json_str_arr(&ids) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/compose_down" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        fp := core.json_get_str(&d, d.root(), "file", "")
+        cnt := xrt.compose_down_local(root, &fp) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, "{\"Removed\":" + strconv.itoa(cnt) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/containers/create" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        $spec := core.empty_container_spec()
+        spec.image = core.json_get_str(&d, d.root(), "Image", "")
+        spec.name = req.query_value("name")
+        spec.cmd = core.json_get_str_list(&d, d.root(), "Cmd")
+        spec.env = core.json_get_str_list(&d, d.root(), "Env")
+        created := xrt.create_container_record(root, &spec) >>> (e) {
+            emsg := e.msg()
+            $code := 500
+            if strings.has_prefix(&emsg, "security policy denied:") { code = 403 }
+            daemon_write_err(fd, code, emsg)
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 201, "{\"Id\":" + json.quote(&created.id) + ",\"Warnings\":[]}")
+        << ROUTE_HANDLED
+    }
+    if strings.has_prefix(path, "/containers/") {
+        rest := (*path)[12:path.len]
+        sl := strings.index_byte(&rest, 47)
+        if sl < 0 {
+            if *method == "DELETE" {
+                force := req.query_value("force") == "1" || req.query_value("force") == "true"
+                _ := xrt.linux_remove_container(root, &rest, force) >>> (e) {
+                    daemon_write_err(fd, 500, e.msg())
+                    << ROUTE_HANDLED
+                }
+                empty := ""
+                _ := core.try_http_write(fd, 204, "text/plain", &empty)
+                << ROUTE_HANDLED
+            }
+            id := core.find_container_id(root, &rest) >>> (e) {
+                daemon_write_err(fd, 404, e.msg())
+                << ROUTE_HANDLED
+            }
+            sp := core.load_container_spec(root, &id) >>> (e) {
+                daemon_write_err(fd, 404, e.msg())
+                << ROUTE_HANDLED
+            }
+            st := core.load_container_state(root, &id)
+            daemon_write_json(fd, 200, core.encode_container_summary_json(&sp, &st))
+            << ROUTE_HANDLED
+        }
+        id_q := rest[0:sl]
+        action := rest[(sl + 1):rest.len]
+        if action == "start" && *method == "POST" {
+            id := core.find_container_id(root, &id_q) >>> (e) {
+                daemon_write_err(fd, 404, e.msg())
+                << ROUTE_HANDLED
+            }
+            if const @target_os == "linux" {
+                sp := core.try_load_container_spec(root, &id)
+                if sp.image.len > 0 {
+                    existing_im := oci.try_find_local_image(root, &sp.image)
+                    if existing_im.digest.len == 0 {
+                        wa := core.default_container_arch()
+                        _ := oci.registry_pull(root, &sp.image, &wa, proxy) >>> (e2) {
+                            daemon_write_err(fd, 500, e2.msg())
+                            << ROUTE_HANDLED
+                        }
+                    }
+                }
+                _ := xrt.linux_spawn_detached_shim(root, &id) >>> (e) {
+                    daemon_write_err(fd, 500, e.msg())
+                    << ROUTE_HANDLED
+                }
+            }
+            empty := ""
+            _ := core.try_http_write(fd, 204, "text/plain", &empty)
+            << ROUTE_HANDLED
+        }
+        if (action == "stop" || action == "kill") && *method == "POST" {
+            _ := xrt.linux_stop_container(root, &id_q, action == "kill") >>> (e) {
+                daemon_write_err(fd, 404, e.msg())
+                << ROUTE_HANDLED
+            }
+            empty := ""
+            _ := core.try_http_write(fd, 204, "text/plain", &empty)
+            << ROUTE_HANDLED
+        }
+        if action == "restart" && *method == "POST" {
+            id := core.find_container_id(root, &id_q) >>> (e) {
+                daemon_write_err(fd, 404, e.msg())
+                << ROUTE_HANDLED
+            }
+            if const @target_os == "linux" {
+                _ := xrt.try_linux_stop_container(root, &id, false)
+                _ := xrt.linux_spawn_detached_shim(root, &id) >>> (e) {
+                    daemon_write_err(fd, 500, e.msg())
+                    << ROUTE_HANDLED
+                }
+            }
+            empty := ""
+            _ := core.try_http_write(fd, 204, "text/plain", &empty)
+            << ROUTE_HANDLED
+        }
+        if action == "logs" && *method == "GET" {
+            tail_s := req.query_value("tail")
+            $tail_n := 200
+            if tail_s.len > 0 && tail_s != "all" {
+                tail_n = core.try_atoi(&tail_s, 200)
+            }
+            logs := xrt.read_container_logs(root, &id_q, tail_n) >>> (e) {
+                daemon_write_err(fd, 404, e.msg())
+                << ROUTE_HANDLED
+            }
+            _ := core.try_http_write(fd, 200, "text/plain; charset=utf-8", &logs)
+            << ROUTE_HANDLED
+        }
+        if action == "update" && *method == "POST" {
+            b := req.body()
+            d := json.parse(&b)
+            if !d.ok() || !d.is_dict(d.root()) {
+                daemon_write_err(fd, 400, "invalid JSON update payload")
+                << ROUTE_HANDLED
+            }
+            drt := d.root()
+            $ureq := core.empty_container_update_req()
+            if d.get(drt, "HasMemory") >= 0 && core.json_get_bool(&d, drt, "HasMemory", false) {
+                ureq.has_memory = true
+                ureq.memory_bytes = core.json_get_int(&d, drt, "MemoryBytes", 0)
+            } else if d.get(drt, "Memory") >= 0 {
+                ureq.has_memory = true
+                ureq.memory_bytes = core.json_get_int(&d, drt, "Memory", 0)
+            }
+            if d.get(drt, "HasCpus") >= 0 && core.json_get_bool(&d, drt, "HasCpus", false) {
+                ureq.has_cpus = true
+                ureq.cpus_milli = core.json_get_int(&d, drt, "CpusMilli", 0)
+            }
+            if d.get(drt, "HasPids") >= 0 && core.json_get_bool(&d, drt, "HasPids", false) {
+                ureq.has_pids = true
+                ureq.pids_limit = core.json_get_int(&d, drt, "PidsLimit", 0)
+            } else if d.get(drt, "PidsLimit") >= 0 {
+                ureq.has_pids = true
+                ureq.pids_limit = core.json_get_int(&d, drt, "PidsLimit", 0)
+            }
+            if d.get(drt, "HasIoRead") >= 0 && core.json_get_bool(&d, drt, "HasIoRead", false) {
+                ureq.has_io_read = true
+                ureq.io_read_bps = core.json_get_int(&d, drt, "IoReadBps", 0)
+            }
+            if d.get(drt, "HasIoWrite") >= 0 && core.json_get_bool(&d, drt, "HasIoWrite", false) {
+                ureq.has_io_write = true
+                ureq.io_write_bps = core.json_get_int(&d, drt, "IoWriteBps", 0)
+            }
+            if d.get(drt, "HasRestart") >= 0 && core.json_get_bool(&d, drt, "HasRestart", false) {
+                ureq.has_restart = true
+                ureq.restart_policy = core.json_get_str(&d, drt, "RestartPolicy", "no")
+            }
+            sp := xrt.update_container_resources(root, &id_q, &ureq) >>> (e) {
+                daemon_write_err(fd, 400, e.msg())
+                << ROUTE_HANDLED
+            }
+            daemon_write_json(fd, 200, "{\"Id\":" + json.quote(&sp.id) + ",\"Name\":" + json.quote(&sp.name) + ",\"Warnings\":[]}")
+            << ROUTE_HANDLED
+        }
+        if action == "stats" && *method == "GET" {
+            id := core.find_container_id(root, &id_q) >>> (e) {
+                daemon_write_err(fd, 404, e.msg())
+                << ROUTE_HANDLED
+            }
+            sp := core.load_container_spec(root, &id) >>> (e) {
+                daemon_write_err(fd, 404, e.msg())
+                << ROUTE_HANDLED
+            }
+            st := xrt.cgroup_read_stats(&id, &sp.name, &sp.limits)
+            body := "{\"id\":" + json.quote(&st.id) + ",\"name\":" + json.quote(&st.name) +
+                    ",\"cpu_usec\":" + strconv.itoa(st.cpu_usec) +
+                    ",\"mem_current\":" + strconv.itoa(st.mem_current) +
+                    ",\"mem_limit\":" + strconv.itoa(st.mem_limit) +
+                    ",\"pids_current\":" + strconv.itoa(st.pids_current) + "}"
+            daemon_write_json(fd, 200, body)
+            << ROUTE_HANDLED
+        }
+    }
+    << ROUTE_UNMATCHED
+}

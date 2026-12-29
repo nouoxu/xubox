@@ -1,0 +1,419 @@
+@internal/cli
+
+#internal/core
+#internal/daemon
+xrt #internal/runtime
+#strconv
+#strings
+
+pub fn print_help() {
+    println("xubox " + core.XUBOX_VERSION + " — Zero-GC Cross-Platform Container Engine (Pure Xu, MIT)")
+    println("")
+    println("Quick Start:")
+    println("  xubox                                   Launch native Desktop App")
+    println("  xubox run -d -p 8080:80 nginx:alpine-slim  Run Nginx in background")
+    println("  xubox doctor                            Check engine, config & inventory")
+    println("")
+    println("Containers:")
+    println("  run [-c file.xun] [opts] [image] [cmd]  Create and start a container")
+    println("  ps | ls [-a]                            List containers")
+    println("  start|stop|restart|kill <id...>         Lifecycle operations")
+    println("  rm [-f] <id...>                         Remove container(s)")
+    println("  logs [-n N] <id>                        Fetch container logs")
+    println("  exec <id> <cmd...>                      Run command inside container")
+    println("  inspect [--path|--json|--state] <id>    Inspect config.xun & state.xun")
+    println("  stats <id>                              Show live cgroups v2 stats")
+    println("  update [opts] <id...>                   Live-update CPU/mem/PIDs/IO/restart")
+    println("")
+    println("Images & Builds:")
+    println("  pull | push <image>                     Pull or push OCI registry image")
+    println("  images | img                            List local images")
+    println("  build [-f file] [-t tag] [dir]          Build from Boxfile.xun/Dockerfile")
+    println("  tag <src> <dst>  |  rmi <image>         Tag or remove image")
+    println("  save -o <file> <img> | load -i <file>   Export or import OCI tar")
+    println("  sign | verify <image>                   Hybrid Ed25519 + ML-DSA-65 signing")
+    println("")
+    println("Compose & Cluster:")
+    println("  up | down [-f compose.xun]              Start/stop Compose stack (alias: compose)")
+    println("  network ls|create|rm                    Manage bridge networks")
+    println("  volume ls|create                        Manage named volumes")
+    println("  apply [-f] <cluster.xun>                Apply K8s-style manifest")
+    println("  get [all|deploy|pods|svc|nodes] [-n ns] List cluster resources")
+    println("  scale <deploy> <N> | describe <name>    Scale or inspect deployment")
+    println("  delete -f <cluster.xun>                 Remove cluster resources")
+    println("  cluster init|join|nodes|status|reconcile|leave")
+    println("")
+    println("System & Diagnostics:")
+    println("  init [container|compose|boxfile|cluster]  Generate starter .xun template")
+    println("  doctor | status | info                  Show health & quick summary")
+    println("  config [show|path|set|set-mirrors|init] Manage config.xun (alias: cfg)")
+    println("  security                                Show anti-escalation posture")
+    println("  self-update [--check|--rollback]        Update XuBox CLI/VM/Desktop")
+    println("  machine init|start|stop|status          Control pure-Xu Linux micro-VM")
+    println("  serve [--listen addr] [--unix sock]     Start Docker-compatible API")
+    println("  selftest [--with-vm] | version          Verify installation or print version")
+    println("")
+    println("Tip: run 'xubox <cmd> --help' for command options.")
+}
+
+fn suggest_cli_command(bad &string) string {
+    cmds := [
+        "run", "ps", "ls", "start", "stop", "restart", "kill", "rm", "remove",
+        "logs", "exec", "inspect", "stats", "update", "pull", "push", "images",
+        "img", "build", "tag", "rmi", "save", "load", "sign", "verify", "up",
+        "down", "compose", "network", "volume", "apply", "get", "scale",
+        "describe", "delete", "cluster", "init", "doctor", "status", "info",
+        "config", "cfg", "security", "self-update", "machine", "serve",
+        "selftest", "version", "help"
+    ]
+    low := strings.to_lower(bad)
+    $best := ""
+    $best_d := 3
+    for i in 0:cmds.len {
+        cand := cmds[i] + ""
+        d := core.edit_distance(&low, &cand)
+        if d < best_d {
+            best_d = d
+            best = cand
+        }
+    }
+    << best
+}
+
+fn cmd_machine(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox machine [init|start|stop|status]")
+        << 0
+    }
+    $sub := "status"
+    if args.len >= 3 { sub = args[2] + "" }
+    if sub == "init" {
+        _ := daemon.machine_init(cfg) >>> (e) {
+            eprintln("machine init failed: " + e.msg())
+            << 1
+        }
+        << 0
+    }
+    if sub == "start" {
+        ms := daemon.machine_start(cfg) >>> (e) {
+            eprintln("machine start failed: " + e.msg())
+            << 1
+        }
+        println("XuBox VM running: " + ms.api_url + " (accel=" + ms.accel + ", cpus=" + strconv.itoa(ms.cpus) + ", mem=" + strconv.itoa(ms.memory_mb) + "MiB)")
+        << 0
+    }
+    if sub == "stop" {
+        _ := daemon.machine_stop(cfg) >>> (e) {
+            eprintln("machine stop failed: " + e.msg())
+            << 1
+        }
+        println("XuBox VM stopped.")
+        << 0
+    }
+    ms := daemon.machine_status(cfg)
+    println("Backend: " + ms.backend)
+    println("Running: " + core.bool_to_str(ms.running))
+    println("API URL: " + ms.api_url)
+    println("Initrd ready: " + core.bool_to_str(ms.initrd_ready))
+    println("Resources: " + strconv.itoa(ms.cpus) + " vCPU / " + strconv.itoa(ms.memory_mb) + " MiB")
+    << 0
+}
+
+fn cmd_config(args &[]string, cfg_in &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox config [show|path|set <key> <value>|set-mirrors <csv>|add-mirror <url>|clear-mirrors|init [--force]]")
+        << 0
+    }
+    $sub := "show"
+    if args.len >= 3 { sub = args[2] + "" }
+    cp := core.config_path_for(&cfg_in.root_dir)
+    if sub == "path" {
+        println(cp)
+        << 0
+    }
+    if sub == "init" {
+        $force := false
+        for i in 3:args.len {
+            if args[i] == "--force" || args[i] == "-f" { force = true }
+        }
+        st := core.try_stat_ex(&cp)
+        if !force && !st.is_dir && st.size > 0 {
+            println("Config already exists at " + cp + " (pass --force to overwrite)")
+            << 0
+        }
+        base := core.default_engine_config(cfg_in.root_dir + "")
+        $seeded := core.clone_engine_config(&base)
+        tpl_p := core.find_bundled_config_template()
+        if tpl_p.len > 0 {
+            tpl_raw := core.try_read_str(&tpl_p)
+            if tpl_raw.len > 0 {
+                seeded = core.parse_engine_config_doc(&tpl_raw, &base)
+                seeded.root_dir = cfg_in.root_dir + ""
+            }
+        }
+        _ := core.save_engine_config(&seeded.root_dir, &seeded) >>> (e) {
+            eprintln("failed saving config: " + e.msg())
+            << 1
+        }
+        daemon.sync_config_to_vm(&seeded)
+        println("Initialized " + cp)
+        << 0
+    }
+    if sub == "set" {
+        if args.len < 5 {
+            eprintln("usage: xubox config set <key> <value>")
+            << 1
+        }
+        key := args[3] + ""
+        val := args[4] + ""
+        $cfg := core.clone_engine_config(cfg_in)
+        if key == "default_network" { cfg.default_network = val }
+        else if key == "language" || key == "lang" { cfg.language = core.normalize_lang_setting(&val) }
+        else if key == "default_host_ip" || key == "containers.default_host_ip" { cfg.default_host_ip = val }
+        else if key == "dns" || key == "containers.dns" { cfg.container_dns = core.parse_dns_csv(&val) }
+        else if key == "default_memory" || key == "containers.default_memory" {
+            t := strings.trim_space(&val)
+            if t.len == 0 || t == "0" { cfg.default_memory_bytes = 0 }
+            else {
+                cfg.default_memory_bytes = core.parse_byte_size(&t) >>> (e) {
+                    eprintln(e.msg())
+                    << 1
+                }
+            }
+        } else if key == "default_cpus" || key == "containers.default_cpus" {
+            t := strings.trim_space(&val)
+            if t.len == 0 || t == "0" { cfg.default_cpus_milli = 0 }
+            else {
+                cfg.default_cpus_milli = core.parse_cpus_milli(&t) >>> (e) {
+                    eprintln(e.msg())
+                    << 1
+                }
+            }
+        } else if key == "default_pids_limit" || key == "containers.default_pids_limit" {
+            cfg.default_pids_limit = core.try_atoi(&val, 0)
+            if cfg.default_pids_limit < 0 { cfg.default_pids_limit = 0 }
+        } else if key == "default_restart" || key == "containers.default_restart" {
+            cfg.default_restart = val
+        } else if key == "log_max_size" || key == "containers.log_max_size" {
+            t := strings.trim_space(&val)
+            if t.len == 0 || t == "0" { cfg.log_max_bytes = 0 }
+            else {
+                cfg.log_max_bytes = core.parse_byte_size(&t) >>> (e) {
+                    eprintln(e.msg())
+                    << 1
+                }
+            }
+        } else if key == "vm_cpus" {
+            $c := core.try_atoi(&val, cfg.vm_cpus)
+            if c < 1 { c = 1 }
+            if c > 16 { c = 16 }
+            cfg.vm_cpus = c
+        } else if key == "vm_memory_mb" {
+            $mm := core.try_atoi(&val, cfg.vm_memory_mb)
+            if mm < 256 { mm = 256 }
+            cfg.vm_memory_mb = mm
+        } else if key == "api_port" {
+            $ap := core.try_atoi(&val, cfg.api_port)
+            if ap > 0 && ap <= 65535 { cfg.api_port = ap }
+        } else if key == "proxy" {
+            cfg.proxy = val
+        } else if key == "update_mirror" {
+            t := strings.trim_space(&val)
+            if t.len == 0 { cfg.update_mirror = "" }
+            else { cfg.update_mirror = core.normalize_mirror_url(&t, false) }
+        } else if key == "security.allow_privileged" {
+            cfg.allow_privileged = strings.to_lower(&val) == "true" || val == "1"
+        } else if key == "security.allow_host_network" {
+            cfg.allow_host_network = strings.to_lower(&val) == "true" || val == "1"
+        } else if key == "security.allow_host_root_mounts" {
+            cfg.allow_host_root_mounts = strings.to_lower(&val) == "true" || val == "1"
+        } else if key == "security.no_new_privileges" {
+            cfg.default_no_new_privs = !(strings.to_lower(&val) == "false" || val == "0")
+        } else if key == "security.seccomp_profile" {
+            if strings.to_lower(&val) == "unconfined" { cfg.default_seccomp = "unconfined" }
+            else { cfg.default_seccomp = "default" }
+        } else if key == "security.api_token" {
+            cfg.api_token = val
+        } else {
+            eprintln("unknown config key: " + key)
+            << 1
+        }
+        _ := core.save_engine_config(&cfg.root_dir, &cfg) >>> (e) {
+            eprintln("failed saving config: " + e.msg())
+            << 1
+        }
+        daemon.sync_config_to_vm(&cfg)
+        println("Updated " + key + " = " + val + " in " + cp)
+        << 0
+    }
+    if sub == "set-mirrors" || sub == "add-mirror" || sub == "clear-mirrors" {
+        $cfg := core.clone_engine_config(cfg_in)
+        if sub == "clear-mirrors" {
+            cfg.registry_mirrors = []string{}
+            cfg.registry_mirror = ""
+        } else {
+            if args.len < 4 {
+                eprintln("usage: xubox config " + sub + " <url>")
+                << 1
+            }
+            raw_u := args[3] + ""
+            if sub == "set-mirrors" {
+                cfg.registry_mirrors = core.parse_mirror_csv(&raw_u, false)
+            } else {
+                u := core.normalize_mirror_url(&raw_u, false)
+                if u.len == 0 {
+                    eprintln("invalid mirror url")
+                    << 1
+                }
+                $exists := false
+                for i in 0:cfg.registry_mirrors.len {
+                    if cfg.registry_mirrors[i] == u { exists = true <- }
+                }
+                if !exists { cfg.registry_mirrors.push(u) }
+            }
+            cfg.registry_mirror = strings.join(core.clone_strings(&cfg.registry_mirrors), ", ")
+        }
+        _ := core.save_engine_config(&cfg.root_dir, &cfg) >>> (e) {
+            eprintln("failed saving config: " + e.msg())
+            << 1
+        }
+        daemon.sync_config_to_vm(&cfg)
+        println("Saved registry_mirrors to " + cp + ": " + cfg.registry_mirror)
+        << 0
+    }
+    _ := core.try_save_engine_config(&cfg_in.root_dir, cfg_in)
+    raw := core.try_read_str(&cp)
+    println("# config: " + cp)
+    if raw.len > 0 { println(raw) }
+    << 0
+}
+
+fn cmd_security(cfg &core.EngineConfig) int {
+    blocked := xrt.seccomp_blocked_syscalls()
+    $tok_state := "disabled (loopback-only default)"
+    if cfg.api_token.len > 0 {
+        tok_state = "configured (config.xun / XUBOX_API_TOKEN)"
+    } else if daemon.resolve_vm_auth_token(cfg).len >= 32 {
+        tok_state = "auto-enabled (256-bit machine/vm.token, 0600)"
+    }
+    println("XuBox Security & Anti-Privilege-Escalation Posture (v" + core.XUBOX_VERSION + ")")
+    println("  config.xun:                " + core.config_path_for(&cfg.root_dir))
+    println("  allow_privileged:          " + core.bool_to_str(cfg.allow_privileged))
+    println("  allow_host_network:        " + core.bool_to_str(cfg.allow_host_network))
+    println("  allow_host_root_mounts:    " + core.bool_to_str(cfg.allow_host_root_mounts))
+    println("  default_no_new_privileges: " + core.bool_to_str(cfg.default_no_new_privs))
+    println("  default_seccomp_profile:   " + cfg.default_seccomp)
+    println("  api_token:                 " + tok_state)
+    println("  default_cap_mask:          0x" + core.try_format_hex32(core.DEFAULT_CAP_MASK) + " (14 non-escalation caps)")
+    println("  seccomp_blocked_syscalls:  " + strconv.itoa(blocked.len))
+    println("  default_pids_ceiling:      4096 (config.xun default=" + strconv.itoa(cfg.default_pids_limit) + ")")
+    << 0
+}
+
+fn cmd_serve(args &[]string, cfg &core.EngineConfig) int {
+    if has_help_flag(args) {
+        println("usage: xubox serve [--listen addr] [--unix sock] [--root dir] [--detach] [--allow-remote]")
+        << 0
+    }
+    $listen := "127.0.0.1:" + strconv.itoa(cfg.api_port)
+    $unix_p := ""
+    $root := cfg.root_dir + ""
+    $in_vm := false
+    $allow_remote := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--listen" || a == "-l" { listen = core.arg_next(args, $&i) }
+        else if a == "--unix" { unix_p = core.arg_next(args, $&i) }
+        else if a == "--root" { root = core.arg_next(args, $&i) }
+        else if a == "--detach" { core.detach_process_session() }
+        else if a == "--allow-remote" { allow_remote = true }
+        else if a == "--in-vm" { in_vm = true }
+        i += 1
+    }
+    is_loopback := strings.has_prefix(&listen, "127.0.0.1:") ||
+                   strings.has_prefix(&listen, "localhost:") ||
+                   strings.has_prefix(&listen, "[::1]:")
+    if !in_vm && !allow_remote && !is_loopback && cfg.api_token.len == 0 && unix_p.len == 0 {
+        eprintln("security policy denied: refusing unauthenticated non-loopback serve on " + listen)
+        eprintln("  bind 127.0.0.1:<port>, set security.api_token in config.xun, or pass --allow-remote")
+        << 1
+    }
+    ready_ch := chan string{cap: 1}
+    stop_ch := chan int{cap: 1}
+    println("xubox daemon listening on " + listen)
+    _ := daemon.serve_daemon(root, listen, unix_p, cfg.proxy + "", ready_ch, stop_ch) >>> (e) {
+        eprintln("serve failed: " + e.msg())
+        << 1
+    }
+    << 0
+}
+
+pub fn run_cli(args &[]string) int {
+    sub := args[1] + ""
+    if sub == "help" || sub == "--help" || sub == "-h" {
+        print_help()
+        << 0
+    }
+    if sub == "version" || sub == "--version" || sub == "-v" {
+        println("xubox " + core.XUBOX_VERSION + " (" + core.current_host_os_name() + "/" + core.default_container_arch() + ", backend=" + core.current_host_backend() + ", MIT)")
+        << 0
+    }
+    root := core.default_root_dir()
+    cfg := core.load_engine_config(root)
+
+    if sub == "config" || sub == "cfg" { << cmd_config(args, &cfg) }
+    if sub == "doctor" || sub == "status" || sub == "info" { << cmd_doctor(&cfg) }
+    if sub == "init" { << cmd_init(args) }
+    if sub == "self-update" || sub == "selfupdate" || sub == "upgrade" { << cmd_self_update(args, &cfg) }
+    if sub == "update" { << cmd_update_dispatch(args, &cfg) }
+    if sub == "security" { << cmd_security(&cfg) }
+    if sub == "apply" { << cmd_apply(args, &cfg) }
+    if sub == "get" { << cmd_get(args, &cfg) }
+    if sub == "scale" { << cmd_scale(args, &cfg) }
+    if sub == "describe" { << cmd_describe(args, &cfg) }
+    if sub == "delete" { << cmd_delete(args, &cfg) }
+    if sub == "cluster" { << cmd_cluster(args, &cfg) }
+    if sub == "machine" { << cmd_machine(args, &cfg) }
+    if sub == "serve" { << cmd_serve(args, &cfg) }
+    if sub == "pull" { << cmd_pull(args, &cfg) }
+    if sub == "push" { << cmd_push(args, &cfg) }
+    if sub == "run" { << cmd_run(args, &cfg) }
+    if sub == "ps" || sub == "ls" { << cmd_ps(args, &cfg) }
+    if sub == "inspect" { << cmd_inspect(args, &cfg) }
+    if sub == "images" || sub == "img" || sub == "image" { << cmd_images(&cfg) }
+    if sub == "build" { << cmd_build(args, &cfg) }
+    if sub == "restart" { << cmd_restart(args, &cfg) }
+    if sub == "stop" || sub == "kill" || sub == "start" { << cmd_lifecycle(args, &cfg, &sub) }
+    if sub == "rm" || sub == "remove" { << cmd_rm(args, &cfg) }
+    if sub == "logs" { << cmd_logs(args, &cfg) }
+    if sub == "exec" { << cmd_exec(args, &cfg) }
+    if sub == "stats" { << cmd_stats(args, &cfg) }
+    if sub == "sign" || sub == "verify" { << cmd_sign_verify(args, &cfg, sub == "sign") }
+    if sub == "rmi" { << cmd_rmi(args, &cfg) }
+    if sub == "tag" { << cmd_tag(args, &cfg) }
+    if sub == "save" { << cmd_save(args, &cfg) }
+    if sub == "load" { << cmd_load(args, &cfg) }
+    if sub == "up" || sub == "down" { << cmd_compose(args, &cfg, sub == "up") }
+    if sub == "compose" {
+        if args.len >= 3 && (args[2] == "up" || args[2] == "down") {
+            sub2 := args[2] + ""
+            $shifted := ["xubox", sub2 + ""]
+            for i in 3:args.len { shifted.push(args[i] + "") }
+            << cmd_compose(&shifted, &cfg, sub2 == "up")
+        }
+        eprintln("usage: xubox compose up|down [-f compose.xun]")
+        << 1
+    }
+    if sub == "network" { << cmd_network(args, &cfg) }
+    if sub == "volume" { << cmd_volume(args, &cfg) }
+
+    eprintln("unknown command: '" + sub + "'")
+    sug := suggest_cli_command(&sub)
+    if sug.len > 0 {
+        eprintln("  Did you mean '" + sug + "'? Run 'xubox help' for all commands.")
+    } else {
+        eprintln("  Run 'xubox help' to see available commands.")
+    }
+    << 1
+}

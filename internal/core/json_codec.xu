@@ -166,3 +166,82 @@ pub fn json_get_str_list(d &json.Doc, n int, key string) []string {
     }
     << out
 }
+
+pub fn format_port_spec(pm &PortMapping) string {
+    $pr := pm.proto + ""
+    if pr.len == 0 { pr = "tcp" }
+    if pm.host_port > 0 {
+        $base := strconv.itoa(pm.host_port) + ":" + strconv.itoa(pm.container_port)
+        if pm.host_ip.len > 0 {
+            base = pm.host_ip + ":" + base
+        }
+        if pr != "tcp" { base = base + "/" + pr }
+        << base
+    }
+    $only := strconv.itoa(pm.container_port)
+    if pr != "tcp" { only = only + "/" + pr }
+    << only
+}
+
+pub fn format_volume_spec(vm &VolumeMount) string {
+    $s := vm.source + ":" + vm.target
+    if vm.read_only { s = s + ":ro" }
+    << s
+}
+
+pub fn encode_container_run_rpc_json(
+    sp &ContainerSpec,
+    cfg &EngineConfig,
+    detached bool,
+    translated_vols &[]string
+) string {
+    $ports := []string{}
+    for i in 0:sp.ports.len { ports.push(format_port_spec(&sp.ports[i])) }
+    $lbls := []string{}
+    for i in 0:sp.labels.len { lbls.push(sp.labels[i].key + "=" + sp.labels[i].val) }
+    << "{\"image\":" + json.quote(&sp.image) +
+       ",\"name\":" + json.quote(&sp.name) +
+       ",\"hostname\":" + json.quote(&sp.hostname) +
+       ",\"workdir\":" + json.quote(&sp.workdir) +
+       ",\"user\":" + json.quote(&sp.user) +
+       ",\"network\":" + json.quote(&sp.network) +
+       ",\"restart_policy\":" + json.quote(&sp.restart_policy) +
+       ",\"log_max_bytes\":" + strconv.itoa(sp.log_max_bytes) +
+       ",\"dns\":" + json_str_arr(&sp.dns) +
+       ",\"entrypoint\":" + json_str_arr(&sp.entrypoint) +
+       ",\"cmd\":" + json_str_arr(&sp.cmd) +
+       ",\"env\":" + json_str_arr(&sp.env) +
+       ",\"labels\":" + json_str_arr(&lbls) +
+       ",\"ports\":" + json_str_arr(&ports) +
+       ",\"volumes\":" + json_str_arr(translated_vols) +
+       ",\"memory_bytes\":" + strconv.itoa(sp.limits.memory_bytes) +
+       ",\"cpus_milli\":" + strconv.itoa(sp.limits.cpus_milli) +
+       ",\"pids_limit\":" + strconv.itoa(sp.limits.pids_limit) +
+       ",\"io_read_bps\":" + strconv.itoa(sp.limits.io_read_bps) +
+       ",\"io_write_bps\":" + strconv.itoa(sp.limits.io_write_bps) +
+       ",\"detached\":" + bool_to_str(detached) +
+       ",\"auto_remove\":" + bool_to_str(sp.auto_remove) +
+       ",\"privileged\":" + bool_to_str(sp.privileged) +
+       ",\"read_only_rootfs\":" + bool_to_str(sp.read_only_rootfs) +
+       ",\"no_new_privs\":" + bool_to_str(sp.no_new_privs) +
+       ",\"seccomp_profile\":" + json.quote(&sp.seccomp_profile) +
+       ",\"cap_drop\":" + json_str_arr(&sp.cap_drop) +
+       ",\"cap_add\":" + json_str_arr(&sp.cap_add) +
+       ",\"registry_mirrors\":" + json_str_arr(&cfg.registry_mirrors) +
+       ",\"proxy\":" + json.quote(&cfg.proxy) + "}"
+}
+
+pub fn encode_container_update_rpc_json(u &ContainerUpdateReq) string {
+    << "{\"HasMemory\":" + bool_to_str(u.has_memory) +
+       ",\"MemoryBytes\":" + strconv.itoa(u.memory_bytes) +
+       ",\"HasCpus\":" + bool_to_str(u.has_cpus) +
+       ",\"CpusMilli\":" + strconv.itoa(u.cpus_milli) +
+       ",\"HasPids\":" + bool_to_str(u.has_pids) +
+       ",\"PidsLimit\":" + strconv.itoa(u.pids_limit) +
+       ",\"HasIoRead\":" + bool_to_str(u.has_io_read) +
+       ",\"IoReadBps\":" + strconv.itoa(u.io_read_bps) +
+       ",\"HasIoWrite\":" + bool_to_str(u.has_io_write) +
+       ",\"IoWriteBps\":" + strconv.itoa(u.io_write_bps) +
+       ",\"HasRestart\":" + bool_to_str(u.has_restart) +
+       ",\"RestartPolicy\":" + json.quote(&u.restart_policy) + "}"
+}

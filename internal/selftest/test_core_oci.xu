@@ -1,0 +1,353 @@
+@internal/selftest
+
+#crypto/sha256
+#encoding/json
+#internal/core
+#internal/oci
+#net
+#strings
+#time
+
+fn try_topo_sort(proj &core.ComposeProject) []int {
+    << core.topo_sort_services(proj) >>> (e) {
+        _ := e.msg()
+        << []int{}
+    }
+}
+
+fn try_sanitize_path(p &string) bool {
+    _ := oci.sanitize_tar_path(p) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn test_parsers() bool {
+    df := "FROM golang:1.22 AS builder\n" +
+          "WORKDIR /src\n" +
+          "RUN echo hello \\\n" +
+          "  world\n" +
+          "FROM alpine:3.20\n" +
+          "ENV APP_PORT=8080\n" +
+          "COPY --from=builder /src/app /usr/local/bin/app\n" +
+          "ENTRYPOINT [\"/usr/local/bin/app\"]\n"
+    stages := core.parse_dockerfile(&df) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(stages.len == 2 && stages[0].name == "builder" && stages[1].base_image == "alpine:3.20", "Dockerfile multi-stage parser") { << false }
+    if !st_ok(stages[1].instrs[1].from_stage == "builder", "Dockerfile COPY --from parser") { << false }
+
+    bf := "base: alpine:3.20\n" +
+          "workdir: /app\n" +
+          "env:\n" +
+          "  PORT: !n 8080\n" +
+          "copy:\n" +
+          "  - src: ./app\n" +
+          "    dst: /app/app\n" +
+          "run:\n" +
+          "  - |SH\n" +
+          "    echo ok\n" +
+          "  SH\n" +
+          "limits:\n" +
+          "  memory: !sz 128MiB\n" +
+          "  cpus: !f 1.5\n"
+    bst := core.parse_boxfile_xun(&bf) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(bst.len == 1 && bst[0].base_image == "alpine:3.20" && bst[0].mem_bytes == 134217728 && bst[0].cpus_milli == 1500, "Boxfile.xun parser & unit tags") { << false }
+
+    cf := "name: demo\n" +
+          "services:\n" +
+          "  web:\n" +
+          "    image: nginx:alpine\n" +
+          "    depends_on:\n" +
+          "      - db\n" +
+          "  db:\n" +
+          "    image: alpine:latest\n"
+    proj := core.parse_compose_file(&cf, "/tmp/demo", true) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    ord := core.topo_sort_services(&proj) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(ord.len == 2 && proj.services[ord[0]].name == "db" && proj.services[ord[1]].name == "web", "compose.xun topological DAG sort") { << false }
+
+    cyc := "name: cyc\nservices:\n  a:\n    image: x\n    depends_on:\n      - b\n  b:\n    image: y\n    depends_on:\n      - a\n"
+    pcyc := core.parse_compose_file(&cyc, "/tmp/cyc", true) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    cyc_ord := try_topo_sort(&pcyc)
+    if !st_ok(cyc_ord.len == 0, "compose.xun dependency cycle detection") { << false }
+
+    raw_ep := "80/tcp"
+    ep := core.parse_exposed_port_token(&raw_ep)
+    if !st_ok(ep.host_port == 0 && ep.container_port == 80 && ep.proto == "tcp", "parse_exposed_port_token") { << false }
+    sample_ports := [
+        core.PortMapping{host_ip: "0.0.0.0", host_port: 18080, container_port: 80, proto: "tcp"},
+        core.PortMapping{host_ip: "", host_port: 0, container_port: 443, proto: "tcp"}
+    ]
+    fmt_p := core.format_ports_display(&sample_ports)
+    if !st_ok(fmt_p == "0.0.0.0:18080->80/tcp, 443/tcp", "format_ports_display") { << false }
+
+    crun := "name: web-cfg\n" +
+            "image: nginx:alpine-slim\n" +
+            "hostname: web-h\n" +
+            "network: bridge\n" +
+            "restart: unless-stopped\n" +
+            "ports:\n" +
+            "  - \"18080:80\"\n" +
+            "env:\n" +
+            "  APP_MODE: prod\n" +
+            "dns:\n" +
+            "  - 1.1.1.1\n" +
+            "limits:\n" +
+            "  memory: !sz 128MiB\n" +
+            "  cpus: !f 1.5\n" +
+            "  pids: !i 64\n" +
+            "log_max_size: !sz 5MiB\n" +
+            "labels:\n" +
+            "  team: platform\n"
+    demo_dir := "/tmp/demo"
+    sp_run := core.parse_container_run_file(&crun, &demo_dir) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    ok_crun := sp_run.name == "web-cfg" && sp_run.image == "nginx:alpine-slim" &&
+               sp_run.restart_policy == "unless-stopped" && sp_run.ports.len == 1 &&
+               sp_run.ports[0].host_port == 18080 && sp_run.limits.memory_bytes == 134217728 &&
+               sp_run.limits.cpus_milli == 1500 && sp_run.limits.pids_limit == 64 &&
+               sp_run.log_max_bytes == 5242880 && sp_run.dns.len == 1 && sp_run.labels.len == 1
+    if !st_ok(ok_crun, "container.xun declarative parser") { << false }
+
+    enc_sp := core.encode_container_spec_xun(&sp_run)
+    fb_id := "test-id-1"
+    rt_sp := core.parse_container_spec_xun(&enc_sp, &fb_id) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    ok_rt := rt_sp.name == "web-cfg" && rt_sp.restart_policy == "unless-stopped" &&
+             rt_sp.log_max_bytes == 5242880 && rt_sp.dns.len == 1 && rt_sp.labels.len == 1
+    if !st_ok(ok_rt, "container config.xun encode/parse roundtrip") { << false }
+
+    ex_c := "examples/container.xun"
+    ex_c_raw := core.try_read_str(&ex_c)
+    if ex_c_raw.len > 0 {
+        ex_dir := "examples"
+        ex_sp := core.parse_container_run_file(&ex_c_raw, &ex_dir) >>> (e) {
+            eprintln("examples/container.xun: " + e.msg())
+            << false
+        }
+        if !st_ok(ex_sp.name == "xubox-nginx" && ex_sp.ports.len == 1, "examples/container.xun valid") { << false }
+    }
+    ex_cp := "examples/compose.xun"
+    ex_cp_raw := core.try_read_str(&ex_cp)
+    if ex_cp_raw.len > 0 {
+        ex_proj := core.parse_compose_file(&ex_cp_raw, "examples", true) >>> (e) {
+            eprintln("examples/compose.xun: " + e.msg())
+            << false
+        }
+        if !st_ok(ex_proj.services.len == 2, "examples/compose.xun valid") { << false }
+    }
+    ex_bf := "examples/Boxfile.xun"
+    ex_bf_raw := core.try_read_str(&ex_bf)
+    if ex_bf_raw.len > 0 {
+        ex_bst := core.parse_boxfile_xun(&ex_bf_raw) >>> (e) {
+            eprintln("examples/Boxfile.xun: " + e.msg())
+            << false
+        }
+        if !st_ok(ex_bst.len == 1 && ex_bst[0].base_image == "nginx:alpine-slim", "examples/Boxfile.xun valid") { << false }
+    }
+
+    s_a := "strat"
+    s_b := "start"
+    s_c := "xubox"
+    ed_ok := core.edit_distance(&s_a, &s_b) == 2 && core.edit_distance(&s_b, &s_b) == 0 && core.edit_distance(&s_a, &s_c) >= 4
+    t_hdr := ["NAME", "PORT"]
+    t_rows := [["web", "8080"], ["redis-cache", "6379"]]
+    tbl_s := core.format_aligned_table(&t_hdr, &t_rows)
+    tbl_ok := strings.contains(&tbl_s, "NAME         PORT") && strings.contains(&tbl_s, "redis-cache  6379")
+    mapped_p := [core.PortMapping{host_ip: "0.0.0.0", host_port: 18080, container_port: 80, proto: "tcp"}]
+    unmapped_p := [core.PortMapping{host_ip: "", host_port: 0, container_port: 443, proto: "tcp"}]
+    url_ok := core.first_published_http_url(&mapped_p) == "http://127.0.0.1:18080" &&
+              core.first_published_http_url(&unmapped_p).len == 0
+    if !st_ok(ed_ok && tbl_ok && url_ok, "core UX helpers (edit_distance, format_aligned_table, first_published_http_url)") { << false }
+    << true
+}
+
+fn test_store_whiteout_save_load(tmp_root &string) bool {
+    _ := core.ensure_store_dirs(tmp_root) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    k1 := ["etc/keep.txt", "etc/drop.txt", "var/old.txt"]
+    v1 := ["hello", "bye", "stale"]
+    k2 := ["etc/.wh.drop.txt", "var/.wh..wh..opq", "var/new.txt"]
+    v2 := ["", "", "fresh"]
+    l1_gz := make_test_layer_gz(&k1, &v1) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    l2_gz := make_test_layer_gz(&k2, &v2) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    mat_sub := "mat_test"
+    dest := core.path_join2(tmp_root, &mat_sub)
+    $whs := []string{}
+    _ := oci.unpack_oci_layer_tar(&l1_gz, &dest, true, $&whs) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    _ := oci.unpack_oci_layer_tar(&l2_gz, &dest, true, $&whs) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+
+    s_keep := "etc/keep.txt"
+    s_drop := "etc/drop.txt"
+    s_old := "var/old.txt"
+    s_new := "var/new.txt"
+    p_keep := core.path_join2(&dest, &s_keep)
+    p_drop := core.path_join2(&dest, &s_drop)
+    p_old := core.path_join2(&dest, &s_old)
+    p_new := core.path_join2(&dest, &s_new)
+    keep := core.try_read_str(&p_keep)
+    drop_s := core.try_read_str(&p_drop)
+    old_s := core.try_read_str(&p_old)
+    new_v := core.try_read_str(&p_new)
+    if !st_ok(keep == "hello" && drop_s.len == 0 && old_s.len == 0 && new_v == "fresh", "OCI layer whiteout (.wh.* & .wh..wh..opq)") { << false }
+
+    bad_path := "../../etc/passwd"
+    if !st_ok(!try_sanitize_path(&bad_path), "tar path traversal rejected") { << false }
+
+    empty_exp := ""
+    l1_dig := oci.store_put_blob(tmp_root, &l1_gz, &empty_exp) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    $cfg := core.empty_image_config()
+    cfg.diff_ids = ["sha256:" + sha256.sum256(l1_gz + "")]
+    cfg_raw := oci.encode_image_config_json(&cfg)
+    cfg_dig := oci.store_put_blob(tmp_root, &cfg_raw, &empty_exp) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    l_digs := [strings.clone(&l1_dig)]
+    l_szs := [l1_gz.len]
+    mf_raw := oci.encode_oci_manifest_json(&cfg_dig, cfg_raw.len, &l_digs, &l_szs)
+    mf_dig := oci.store_put_blob(tmp_root, &mf_raw, &empty_exp) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+
+    $im := core.empty_local_image()
+    im.id = core.short_id(&cfg_dig)
+    im.repo_tag = "demo:v1"
+    im.digest = mf_dig
+    im.config_digest = cfg_dig
+    im.size = l1_gz.len
+    im.layers = [strings.clone(&l1_dig)]
+    im.chain_ids = [strings.clone(&l1_dig)]
+    im.config = cfg
+    _ := oci.upsert_local_image(tmp_root, &im) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+
+    tar_sub := "demo_saved.tar"
+    tar_p := core.path_join2(tmp_root, &tar_sub)
+    _ := oci.image_save_tar(tmp_root, &im.repo_tag, &tar_p) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    _ := oci.remove_local_image(tmp_root, &im.repo_tag) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    loaded_tag := oci.image_load_tar(tmp_root, &tar_p) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(loaded_tag == "demo:v1", "OCI image save/load tar roundtrip") { << false }
+
+    _ := oci.xubox_sign_image(tmp_root, &loaded_tag) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    if !st_ok(try_verify_sig(tmp_root, &loaded_tag), "Hybrid PQ signature (Ed25519 + ML-DSA-65) verify") { << false }
+
+    loaded_im := oci.find_local_image(tmp_root, &loaded_tag) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    cp := oci.blob_path(tmp_root, &loaded_im.config_digest)
+    orig_c := core.try_read_str(&cp)
+    bad_c := orig_c + " "
+    _ := core.try_write_str(&cp, &bad_c)
+    tampered_ok := try_verify_sig(tmp_root, &loaded_tag)
+    _ := core.try_write_str(&cp, &orig_c)
+    if !st_ok(!tampered_ok, "Hybrid PQ verify rejects tampered blob on disk") { << false }
+    << true
+}
+
+fn test_mock_oci_registry(tmp_root &string) bool {
+    ks := ["hello.txt"]
+    vs := ["from-registry"]
+    l_gz := make_test_layer_gz(&ks, &vs) >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    l_dig := "sha256:" + sha256.sum256(l_gz + "")
+    $cfg := core.empty_image_config()
+    cfg.arch = "arm64"
+    cfg.os_name = "linux"
+    cfg_raw := oci.encode_image_config_json(&cfg)
+    cfg_dig := "sha256:" + sha256.sum256(cfg_raw + "")
+    l_digs := [strings.clone(&l_dig)]
+    l_szs := [l_gz.len]
+    mf_raw := oci.encode_oci_manifest_json(&cfg_dig, cfg_raw.len, &l_digs, &l_szs)
+    mf_dig := "sha256:" + sha256.sum256(mf_raw + "")
+    idx_raw := "{\"schemaVersion\":2,\"manifests\":[{\"digest\":" + json.quote(&mf_dig) + ",\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\"}}]}"
+
+    $lst := net.listen_on("tcp", "127.0.0.1:0") >>> (e) {
+        eprintln(e.msg())
+        << false
+    }
+    addr := lst.addr()
+    lfd := lst.detach_fd()
+    stop_ch := chan int{cap: 1}
+    xu mock_registry_server(lfd, l_dig, l_gz, cfg_dig, cfg_raw, mf_raw, idx_raw, stop_ch)
+    time.sleep(50 * 1000000)
+
+    iref := "http://" + addr + "/test/app:v1"
+    arch := "arm64"
+    proxy := ""
+    im := oci.registry_pull(tmp_root, &iref, &arch, &proxy) >>> (e) {
+        eprintln("pull err: " + e.msg())
+        stop_ch <- 1
+        core.wake_tcp_listener(&addr)
+        core.try_net_close(lfd)
+        << false
+    }
+    $push_ok := false
+    if im.layers.len == 1 {
+        dg := oci.registry_push(tmp_root, &im.repo_tag, &proxy) >>> (e) {
+            eprintln("push err: " + e.msg())
+            stop_ch <- 1
+            core.wake_tcp_listener(&addr)
+            core.try_net_close(lfd)
+            << false
+        }
+        push_ok = dg.len > 0
+    }
+    stop_ch <- 1
+    core.wake_tcp_listener(&addr)
+    core.try_net_close(lfd)
+    << st_ok(im.layers.len == 1 && push_ok, "Mock OCI Registry v2 (Bearer auth + Index + concurrent pull + push)")
+}

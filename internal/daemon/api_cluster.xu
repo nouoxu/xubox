@@ -1,0 +1,370 @@
+@internal/daemon
+
+#encoding/json
+#internal/cluster
+#internal/core
+#internal/oci
+xrt #internal/runtime
+#net/http
+#path/filepath
+#strconv
+#strings
+#time
+
+fn materialize_agent_config_files(root &string, spec $&core.ContainerSpec, d &json.Doc, node int) {
+    cf_n := d.get(node, "config_files")
+    if cf_n < 0 || !d.is_list(cf_n) { << }
+    msub := "cluster/mounts/agent_" + spec.name
+    mdir := core.path_join2(root, &msub)
+    _ := core.try_remove_all(&mdir)
+    _ := core.try_mkdir_all(&mdir)
+    for i in 0:d.count(cf_n) {
+        it := d.at(cf_n, i)
+        ck := core.json_get_str(d, it, "key", "cfg")
+        ct := core.json_get_str(d, it, "target", "")
+        cc := core.json_get_str(d, it, "content", "")
+        if ct.len > 0 {
+            fp := mdir + "/" + strconv.itoa(i) + "_" + filepath.base(&ck)
+            _ := core.try_write_str(&fp, &cc)
+            is_sec := core.json_get_bool(d, it, "is_secret", false)
+            if is_sec {
+                _ := core.try_chmod(&fp, 384) // 0600 secret file
+            } else {
+                _ := core.try_chmod(&fp, 420)
+            }
+            spec.volumes.push(core.VolumeMount{source: fp, target: ct, read_only: true, is_named: false})
+        }
+    }
+}
+
+fn handle_cluster_routes(ctx &DaemonReqCtx, req &http.Request, rt $&DaemonRuntime) int {
+    fd := ctx.fd
+    method := &ctx.method
+    path := &ctx.path
+    root := &ctx.root
+    proxy := &ctx.proxy
+
+    if !strings.has_prefix(path, "/xubox/v1/cluster/") {
+        << ROUTE_UNMATCHED
+    }
+    if *path == "/xubox/v1/cluster/status" && *method == "GET" {
+        st := cluster.load_cluster_state(root)
+        daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/apply" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        sync_daemon_mirrors_from_json(root, &d, d.root())
+        mf_xun := core.json_get_str(&d, d.root(), "manifest_xun", "")
+        bdir := core.json_get_str(&d, d.root(), "base_dir", "")
+        if mf_xun.len == 0 {
+            daemon_write_err(fd, 400, "missing manifest_xun")
+            << ROUTE_HANDLED
+        }
+        st := cluster.apply_manifest_raw(root, &mf_xun, &bdir, proxy) >>> (e) {
+            daemon_write_err(fd, 400, e.msg())
+            << ROUTE_HANDLED
+        }
+        notify_lb(ctx.lb_notify_ch)
+        daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/scale" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        ns := core.json_get_str(&d, d.root(), "namespace", "default")
+        nm := core.json_get_str(&d, d.root(), "name", "")
+        reps := core.json_get_int(&d, d.root(), "replicas", -1)
+        if nm.len == 0 || reps < 0 {
+            daemon_write_err(fd, 400, "missing name or replicas")
+            << ROUTE_HANDLED
+        }
+        st := cluster.scale_deployment(root, &ns, &nm, reps, proxy) >>> (e) {
+            daemon_write_err(fd, 400, e.msg())
+            << ROUTE_HANDLED
+        }
+        notify_lb(ctx.lb_notify_ch)
+        daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/reconcile" && *method == "POST" {
+        st := cluster.reconcile_once(root, proxy)
+        notify_lb(ctx.lb_notify_ch)
+        daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/delete" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        mf_xun := core.json_get_str(&d, d.root(), "manifest_xun", "")
+        bdir := core.json_get_str(&d, d.root(), "base_dir", "")
+        if mf_xun.len > 0 {
+            st := cluster.delete_by_manifest_raw(root, &mf_xun, &bdir, proxy) >>> (e) {
+                daemon_write_err(fd, 400, e.msg())
+                << ROUTE_HANDLED
+            }
+            notify_lb(ctx.lb_notify_ch)
+            daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+            << ROUTE_HANDLED
+        }
+        kind := core.json_get_str(&d, d.root(), "kind", "deployment")
+        ns := core.json_get_str(&d, d.root(), "namespace", "default")
+        nm := core.json_get_str(&d, d.root(), "name", "")
+        st := cluster.delete_resource(root, &kind, &ns, &nm, proxy) >>> (e) {
+            daemon_write_err(fd, 400, e.msg())
+            << ROUTE_HANDLED
+        }
+        notify_lb(ctx.lb_notify_ch)
+        daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/describe" && *method == "GET" {
+        ns := req.query_value("namespace")
+        nm := req.query_value("name")
+        txt := cluster.describe_cluster_resource(root, &ns, &nm) >>> (e) {
+            daemon_write_err(fd, 404, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, "{\"Text\":" + json.quote(&txt) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/init" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        $cname := "xubox-cluster"
+        $aurl := ""
+        $peers := []string{}
+        if d.ok() {
+            c2 := core.json_get_str(&d, d.root(), "cluster_name", "")
+            if c2.len > 0 { cname = c2 }
+            aurl = core.json_get_str(&d, d.root(), "advertise_url", "")
+            peers = core.json_get_str_list(&d, d.root(), "peers")
+        }
+        st := cluster.init_leader_cluster_with_peers(root, cname, aurl, &peers) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/raft/status" && *method == "GET" {
+        rs := cluster.load_raft_state(root)
+        daemon_write_json(fd, 200, cluster.encode_raft_status_json(&rs))
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/raft/vote" && *method == "POST" {
+        if !check_cluster_token(root, req) {
+            daemon_write_err(fd, 401, "invalid cluster token")
+            << ROUTE_HANDLED
+        }
+        metrics_inc_raft(rt)
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        vreq := cluster.parse_vote_req_json(&d, d.root())
+        vresp := cluster.raft_handle_vote(root, &vreq)
+        daemon_write_json(fd, 200, "{\"term\":" + strconv.itoa(vresp.term) + ",\"vote_granted\":" + core.bool_to_str(vresp.vote_granted) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/raft/append" && *method == "POST" {
+        if !check_cluster_token(root, req) {
+            daemon_write_err(fd, 401, "invalid cluster token")
+            << ROUTE_HANDLED
+        }
+        metrics_inc_raft(rt)
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        areq := cluster.parse_append_req_json(&d, d.root())
+        aresp := cluster.raft_handle_append(root, &areq)
+        daemon_write_json(fd, 200, "{\"term\":" + strconv.itoa(aresp.term) + ",\"success\":" + core.bool_to_str(aresp.success) + ",\"match_index\":" + strconv.itoa(aresp.match_index) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/join" && *method == "POST" {
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        lurl := core.json_get_str(&d, d.root(), "leader_url", "")
+        tok := core.json_get_str(&d, d.root(), "token", "")
+        nname := core.json_get_str(&d, d.root(), "node_name", "")
+        aurl := core.json_get_str(&d, d.root(), "advertise_url", "")
+        st := cluster.join_worker_to_leader(root, lurl, tok, nname, aurl) >>> (e) {
+            daemon_write_err(fd, 400, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/leave" && *method == "POST" {
+        st := cluster.leave_cluster(root) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, cluster.encode_cluster_status_json(&st))
+        << ROUTE_HANDLED
+    }
+    if (*path == "/xubox/v1/cluster/register" || *path == "/xubox/v1/cluster/heartbeat") && *method == "POST" {
+        tok := strings.trim_space(&req.header(cluster.CLUSTER_TOKEN_HEADER))
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        w := cluster.ClusterNode{
+            id: core.json_get_str(&d, d.root(), "id", ""),
+            name: core.json_get_str(&d, d.root(), "name", ""),
+            role: cluster.ROLE_WORKER,
+            api_url: core.json_get_str(&d, d.root(), "api_url", ""),
+            arch: core.json_get_str(&d, d.root(), "arch", core.default_container_arch()),
+            cpus: core.json_get_int(&d, d.root(), "cpus", 1),
+            memory_mb: core.json_get_int(&d, d.root(), "memory_mb", 1024),
+            running_pods: 0,
+            status: cluster.NODE_READY,
+            last_heartbeat_sec: time.now_time().sec,
+            labels: []core.KeyVal{},
+            pq_ek_hex: core.json_get_str(&d, d.root(), "pq_ek_hex", "")
+        }
+        reg := cluster.register_or_heartbeat_worker(root, &tok, &w) >>> (e) {
+            daemon_write_err(fd, 401, e.msg())
+            << ROUTE_HANDLED
+        }
+        daemon_write_json(fd, 200, "{\"Accepted\":true,\"Id\":" + json.quote(&reg.id) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/agent/run" && *method == "POST" {
+        if !check_cluster_token(root, req) {
+            daemon_write_err(fd, 401, "invalid cluster token")
+            << ROUTE_HANDLED
+        }
+        b := req.body()
+        d := json.parse(&b)
+        if !d.ok() {
+            daemon_write_err(fd, 400, "invalid JSON")
+            << ROUTE_HANDLED
+        }
+        drt := d.root()
+        $spec := core.empty_container_spec()
+        spec.name = core.json_get_str(&d, drt, "name", "")
+        _ := core.validate_safe_identifier("pod name", &spec.name) >>> (e) {
+            daemon_write_err(fd, 400, e.msg())
+            << ROUTE_HANDLED
+        }
+        spec.image = core.json_get_str(&d, drt, "image", "")
+        spec.hostname = core.json_get_str(&d, drt, "hostname", spec.name + "")
+        spec.workdir = core.json_get_str(&d, drt, "workdir", "")
+        spec.user = core.json_get_str(&d, drt, "user", "")
+        spec.network = core.json_get_str(&d, drt, "network", "bridge")
+        spec.entrypoint = core.json_get_str_list(&d, drt, "entrypoint")
+        spec.cmd = core.json_get_str_list(&d, drt, "cmd")
+        spec.env = core.json_get_str_list(&d, drt, "env")
+        spec.dns = core.json_get_str_list(&d, drt, "dns")
+        spec.limits.memory_bytes = core.json_get_int(&d, drt, "memory_bytes", 0)
+        spec.limits.cpus_milli = core.json_get_int(&d, drt, "cpus_milli", 0)
+        spec.limits.pids_limit = core.json_get_int(&d, drt, "pids_limit", 0)
+        spec.limits.io_read_bps = core.json_get_int(&d, drt, "io_read_bps", 0)
+        spec.limits.io_write_bps = core.json_get_int(&d, drt, "io_write_bps", 0)
+        pq_env := core.json_get_str(&d, drt, "pq_envelope", "")
+        if pq_env.len > 0 {
+            pt_json := cluster.pq_open_on_worker(root, &spec.name, &pq_env) >>> (e) {
+                daemon_write_err(fd, 400, "failed to decrypt post-quantum dispatch envelope: " + e.msg())
+                << ROUTE_HANDLED
+            }
+            pd := json.parse(&pt_json)
+            if pd.ok() && pd.root() >= 0 && pd.is_dict(pd.root()) {
+                spec.env = core.json_get_str_list(&pd, pd.root(), "env")
+                materialize_agent_config_files(root, $&spec, &pd, pd.root())
+            }
+        } else {
+            materialize_agent_config_files(root, $&spec, &d, drt)
+        }
+        old_id := core.try_find_container_id(root, &spec.name)
+        if old_id.len > 0 { _ := xrt.try_linux_remove_container(root, &old_id, true) }
+        existing_im := oci.try_find_local_image(root, &spec.image)
+        if existing_im.digest.len == 0 {
+            wa := core.default_container_arch()
+            _ := oci.registry_pull(root, &spec.image, &wa, proxy) >>> (e2) {
+                daemon_write_err(fd, 500, e2.msg())
+                << ROUTE_HANDLED
+            }
+        }
+        created := xrt.create_container_record(root, &spec) >>> (e) {
+            daemon_write_err(fd, 500, e.msg())
+            << ROUTE_HANDLED
+        }
+        if const @target_os == "linux" {
+            _ := xrt.linux_spawn_detached_shim(root, &created.id) >>> (e) {
+                daemon_write_err(fd, 500, e.msg())
+                << ROUTE_HANDLED
+            }
+        }
+        st := core.load_container_state(root, &created.id)
+        daemon_write_json(fd, 200, "{\"Id\":" + json.quote(&created.id) + ",\"Status\":" + json.quote(&st.status) + ",\"IpAddr\":" + json.quote(&st.ip_addr) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/agent/inspect" && *method == "POST" {
+        if !check_cluster_token(root, req) {
+            daemon_write_err(fd, 401, "invalid cluster token")
+            << ROUTE_HANDLED
+        }
+        b := req.body()
+        d := json.parse(&b)
+        q := core.json_get_str(&d, d.root(), "id", "")
+        id := core.try_find_container_id(root, &q)
+        if id.len == 0 {
+            daemon_write_err(fd, 404, "not found")
+            << ROUTE_HANDLED
+        }
+        st := xrt.heal_container_state_if_dead(root, &id)
+        daemon_write_json(fd, 200, "{\"Id\":" + json.quote(&id) + ",\"Status\":" + json.quote(&st.status) + ",\"IpAddr\":" + json.quote(&st.ip_addr) + "}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/agent/remove" && *method == "POST" {
+        if !check_cluster_token(root, req) {
+            daemon_write_err(fd, 401, "invalid cluster token")
+            << ROUTE_HANDLED
+        }
+        b := req.body()
+        d := json.parse(&b)
+        q := core.json_get_str(&d, d.root(), "id", "")
+        _ := xrt.try_linux_remove_container(root, &q, true)
+        daemon_write_json(fd, 200, "{\"Removed\":true}")
+        << ROUTE_HANDLED
+    }
+    if *path == "/xubox/v1/cluster/agent/exec" && *method == "POST" {
+        if !check_cluster_token(root, req) {
+            daemon_write_err(fd, 401, "invalid cluster token")
+            << ROUTE_HANDLED
+        }
+        b := req.body()
+        d := json.parse(&b)
+        cid := core.json_get_str(&d, d.root(), "id", "")
+        cmd := core.json_get_str_list(&d, d.root(), "cmd")
+        res := xrt.try_exec_container(root, &cid, &cmd)
+        daemon_write_json(fd, 200, "{\"ExitCode\":" + strconv.itoa(res.exit_code) + ",\"Output\":" + json.quote(&res.output) + "}")
+        << ROUTE_HANDLED
+    }
+    << ROUTE_UNMATCHED
+}

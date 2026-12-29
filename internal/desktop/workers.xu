@@ -1,0 +1,306 @@
+@internal/desktop
+
+#internal/core
+#internal/daemon
+#internal/updater
+#os
+#path/filepath
+#strconv
+#strings
+
+fn bg_refresh_worker(root_dir string, cfg core.EngineConfig, res_ch chan core.EngineSnapshot, async_ch chan string) {
+    sn := fetch_engine_snapshot(&root_dir, &cfg)
+    select { _ := <- res_ch { } else { } }
+    res_ch <- sn
+    select { async_ch <- "SNAP" { } else { } }
+}
+
+fn bg_start_vm_worker(cfg core.EngineConfig, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    ms := daemon.machine_start(&cfg) >>> (e) {
+        out_ch <- (tr.msg_vm_start_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_vm_ready + ms.api_url + " (accel=" + ms.accel + ")")
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_stop_vm_worker(cfg core.EngineConfig, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    _ := daemon.try_machine_stop(&cfg)
+    out_ch <- (tr.msg_vm_stopped + "")
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_ctr_lifecycle_worker(cfg core.EngineConfig, id_q string, action string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    if action == "restart" {
+        _ := daemon.engine_container_restart(&cfg, &id_q) >>> (e) {
+            out_ch <- ui_clean_line(&e.msg())
+            select { async_ch <- "MSG" { } else { } }
+            <<
+        }
+        out_ch <- (tr.msg_restarted + core.short_id(&id_q))
+        select { async_ch <- "MSG_REFRESH" { } else { } }
+        <<
+    }
+    _ := daemon.engine_container_lifecycle(&cfg, &id_q, &action) >>> (e) {
+        out_ch <- ui_clean_line(&e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    out_ch <- (action + ": " + core.short_id(&id_q))
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_pull_worker(cfg core.EngineConfig, img_ref string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    out := daemon.engine_pull_image(&cfg, &img_ref, false) >>> (e) {
+        out_ch <- (tr.msg_pull_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_pull_ok + out)
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_img_build_worker(cfg core.EngineConfig, ctx string, tag string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    abs_ctx := core.try_abs_path(&ctx)
+    file_p := ""
+    res := daemon.engine_build_image(&cfg, &abs_ctx, &file_p, &tag) >>> (e) {
+        out_ch <- (tr.msg_build_fail + ui_clean_line(&e.msg()))
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_build_ok + ui_clean_line(&res))
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_img_sign_verify_worker(cfg core.EngineConfig, target string, is_sign bool, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    res := daemon.engine_sign_verify_image(&cfg, &target, is_sign) >>> (e) {
+        if is_sign { out_ch <- (tr.msg_sign_fail + ui_clean_line(&e.msg())) }
+        else { out_ch <- (tr.msg_verify_fail + ui_clean_line(&e.msg())) }
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    if is_sign {
+        out_ch <- (tr.msg_sign_ok + target)
+        select { async_ch <- "MSG_REFRESH" { } else { } }
+    } else {
+        out_ch <- (tr.msg_verify_res + ui_clean_line(&res))
+        select { async_ch <- "MSG" { } else { } }
+    }
+}
+
+fn bg_compose_worker(cfg core.EngineConfig, fp string, is_up bool, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    abs_f := core.try_abs_path(&fp)
+    _ := daemon.engine_compose_action(&cfg, &abs_f, is_up) >>> (e) {
+        if is_up { out_ch <- (tr.msg_compose_up_fail + ui_clean_line(&e.msg())) }
+        else { out_ch <- ui_clean_line(&e.msg()) }
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    if is_up { out_ch <- (tr.msg_compose_up + "") }
+    else { out_ch <- (tr.msg_compose_down + "") }
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_run_worker(cfg core.EngineConfig, img_ref string, name string, ports string, vol string, mem_b int, cmd_str string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    $sp := core.empty_container_spec()
+    sp.image = img_ref
+    sp.name = name
+    sp.limits.memory_bytes = mem_b
+    sp.no_new_privs = cfg.default_no_new_privs
+    sp.seccomp_profile = cfg.default_seccomp + ""
+    if strings.trim_space(&cmd_str).len > 0 {
+        sp.cmd = core.split_cmdline_simple(&cmd_str)
+    }
+    if strings.trim_space(&ports).len > 0 {
+        pm := core.try_parse_port_spec(&ports)
+        if pm.container_port > 0 {
+            sp.ports.push(core.PortMapping{
+                host_ip: pm.host_ip + "",
+                host_port: pm.host_port,
+                container_port: pm.container_port,
+                proto: pm.proto + ""
+            })
+        }
+    }
+    if strings.trim_space(&vol).len > 0 {
+        vm := core.try_parse_volume_spec(&vol)
+        if vm.target.len > 0 {
+            sp.volumes.push(core.VolumeMount{
+                source: vm.source + "",
+                target: vm.target + "",
+                read_only: vm.read_only,
+                is_named: vm.is_named
+            })
+        }
+    }
+    res := daemon.engine_run_container_spec(&cfg, &sp, true) >>> (e) {
+        out_ch <- (tr.msg_run_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_run_res + ui_clean_line(&res))
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_run_config_file_worker(cfg core.EngineConfig, file_path string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    raw := os.read(file_path + "") >>> (e) {
+        out_ch <- (tr.msg_run_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    base_d := filepath.dir(&file_path)
+    sp := core.parse_container_run_file(&raw, &base_d) >>> (e) {
+        out_ch <- (tr.msg_run_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    if sp.image.len == 0 {
+        out_ch <- (tr.msg_cfg_missing_img + "")
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    _ := daemon.engine_run_container_spec(&cfg, &sp, true) >>> (e) {
+        out_ch <- (tr.msg_run_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_run_res + filepath.base(&file_path))
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_cluster_apply_worker(cfg core.EngineConfig, fp string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    raw := os.read(fp + "") >>> (e) {
+        out_ch <- (tr.msg_clu_apply_fail + e.msg())
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    bdir := filepath.dir(&fp)
+    _ := daemon.engine_cluster_apply(&cfg, &raw, &bdir) >>> (e) {
+        out_ch <- (tr.msg_clu_apply_fail + ui_clean_line(&e.msg()))
+        select { async_ch <- "MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_clu_applied + filepath.base(&fp))
+    select { async_ch <- "MSG_REFRESH" { } else { } }
+}
+
+fn bg_cluster_op_worker(
+    cfg core.EngineConfig,
+    op string,
+    arg1 string,
+    arg2 string,
+    reps int,
+    clu_ch chan string,
+    async_ch chan string
+) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    if op == "delete" {
+        raw := os.read(arg1 + "") >>> (e) {
+            clu_ch <- e.msg()
+            select { async_ch <- "CLU_OUT" { } else { } }
+            <<
+        }
+        bdir := filepath.dir(&arg1)
+        _ := daemon.engine_cluster_delete(&cfg, &raw, &bdir) >>> (e) {
+            clu_ch <- e.msg()
+            select { async_ch <- "CLU_OUT" { } else { } }
+            <<
+        }
+        clu_ch <- (tr.msg_clu_deleted + arg1)
+        select { async_ch <- "CLU_OUT_REFRESH" { } else { } }
+        <<
+    }
+    if op == "reconcile" {
+        _ := daemon.engine_cluster_reconcile(&cfg) >>> (e) {
+            clu_ch <- e.msg()
+            select { async_ch <- "CLU_OUT" { } else { } }
+            <<
+        }
+        clu_ch <- (tr.msg_clu_reconciled + "")
+        select { async_ch <- "CLU_OUT_REFRESH" { } else { } }
+        <<
+    }
+    if op == "init" {
+        peers := []string{}
+        cname := "xubox-cluster"
+        rb := daemon.engine_cluster_init(&cfg, &cname, &arg1, &peers) >>> (e) {
+            clu_ch <- e.msg()
+            select { async_ch <- "CLU_OUT" { } else { } }
+            <<
+        }
+        clu_ch <- rb
+        select { async_ch <- "CLU_OUT_REFRESH" { } else { } }
+        <<
+    }
+    if op == "scale" {
+        _ := daemon.engine_cluster_scale(&cfg, &arg1, &arg2, reps) >>> (e) {
+            clu_ch <- e.msg()
+            select { async_ch <- "CLU_OUT" { } else { } }
+            <<
+        }
+        clu_ch <- (tr.msg_clu_scaled + arg2 + " -> " + strconv.itoa(reps))
+        select { async_ch <- "CLU_OUT_REFRESH" { } else { } }
+        <<
+    }
+    if op == "describe" {
+        txt := daemon.engine_cluster_describe(&cfg, &arg1, &arg2) >>> (e) {
+            clu_ch <- e.msg()
+            select { async_ch <- "CLU_OUT" { } else { } }
+            <<
+        }
+        clu_ch <- txt
+        select { async_ch <- "CLU_OUT" { } else { } }
+    }
+}
+
+fn bg_check_update_worker(cfg core.EngineConfig, url_ov string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    empty := ""
+    info := updater.check_for_update(&cfg, &empty, &url_ov, false, false) >>> (e) {
+        out_ch <- (tr.msg_upd_fail + ui_clean_line(&e.msg()))
+        select { async_ch <- "UPD_MSG" { } else { } }
+        <<
+    }
+    if info.update_available {
+        out_ch <- (tr.msg_upd_available + info.latest_version + " (" + info.archive_name + ")")
+    } else {
+        out_ch <- (tr.msg_upd_up_to_date + info.latest_version + ")")
+    }
+    select { async_ch <- "UPD_MSG" { } else { } }
+}
+
+fn bg_apply_update_worker(cfg core.EngineConfig, url_ov string, out_ch chan string, async_ch chan string) {
+    eff := core.resolve_effective_lang(&cfg.language)
+    tr := ui_strings_for(&eff)
+    empty := ""
+    res := updater.perform_self_update(&cfg, &empty, &url_ov, &empty, false, false, true, false) >>> (e) {
+        out_ch <- (tr.msg_upd_fail + ui_clean_line(&e.msg()))
+        select { async_ch <- "UPD_MSG" { } else { } }
+        <<
+    }
+    out_ch <- (tr.msg_upd_done + res.to_version + " -> " + res.install_path)
+    select { async_ch <- "UPD_MSG" { } else { } }
+}

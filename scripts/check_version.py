@@ -102,12 +102,61 @@ def main() -> int:
             if token in content:
                 errors.append(f"{rel}: forbidden local/identity token {token!r}")
 
+    # Enforce strict acyclic layered package DAG
+    allowed_deps: dict[str, set[str]] = {
+        "internal/core": set(),
+        "internal/oci": {"internal/core"},
+        "internal/vmm": {"internal/core"},
+        "internal/runtime": {"internal/core", "internal/oci"},
+        "internal/cluster": {"internal/core", "internal/oci", "internal/runtime"},
+        "internal/daemon": {"internal/core", "internal/oci", "internal/vmm", "internal/runtime", "internal/cluster"},
+        "internal/updater": {"internal/core", "internal/daemon"},
+        "internal/cli": {"internal/core", "internal/oci", "internal/runtime", "internal/cluster", "internal/daemon", "internal/updater"},
+        "internal/desktop": {"internal/core", "internal/oci", "internal/runtime", "internal/cluster", "internal/daemon", "internal/updater"},
+        "internal/selftest": {"internal/core", "internal/oci", "internal/vmm", "internal/runtime", "internal/cluster", "internal/daemon", "internal/updater", "internal/desktop"},
+        "main": {"internal/core", "internal/vmm", "internal/runtime", "internal/daemon", "internal/cli", "internal/desktop", "internal/selftest"},
+    }
+    graph: dict[str, set[str]] = {k: set() for k in allowed_deps}
+    import_re = re.compile(r"^\s*(?:[A-Za-z0-9_]+\s+)?#(internal/[A-Za-z0-9_/]+)", re.MULTILINE)
+    xu_files = [ROOT / "main.xu"] + sorted((ROOT / "internal").rglob("*.xu"))
+    for p in xu_files:
+        if not p.is_file():
+            continue
+        rel = p.relative_to(ROOT).as_posix()
+        pkg = "main" if rel == "main.xu" else "/".join(rel.split("/")[:2])
+        if pkg not in allowed_deps:
+            errors.append(f"DAG: unknown package {pkg!r} ({rel})")
+            continue
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        for m in import_re.finditer(txt):
+            dep = m.group(1)
+            if dep == pkg:
+                continue
+            graph[pkg].add(dep)
+            if dep not in allowed_deps[pkg]:
+                errors.append(f"DAG violation: {pkg} ({rel}) imports forbidden dependency {dep}")
+
+    color: dict[str, int] = {k: 0 for k in graph}
+    def dfs(u: str, stack: list[str]) -> None:
+        color[u] = 1
+        for v in sorted(graph.get(u, set())):
+            if color.get(v, 0) == 1:
+                cycle = " -> ".join(stack[stack.index(v):] + [v])
+                errors.append(f"DAG cycle detected: {cycle}")
+            elif color.get(v, 0) == 0 and v in graph:
+                dfs(v, stack + [v])
+        color[u] = 2
+
+    for node in sorted(graph):
+        if color[node] == 0:
+            dfs(node, [node])
+
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    print(f"PASS: XuBox version {ver_file_val} (xu {xu_ver}), REFERENCES.md links, and hygiene verified")
+    print(f"PASS: XuBox version {ver_file_val} (xu {xu_ver}), strict acyclic package DAG, REFERENCES.md links, and hygiene verified")
     return 0
 
 
