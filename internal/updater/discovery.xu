@@ -11,9 +11,9 @@
 #strings
 #time
 
-pub const GITHUB_REPO = "xu-language/xubox"
-pub const GITHUB_API_BASE = "https://api.github.com/repos/xu-language/xubox/releases"
-pub const GITHUB_WEB_BASE = "https://github.com/xu-language/xubox/releases"
+pub const GITHUB_REPO = "nouoxu/xubox"
+pub const GITHUB_API_BASE = "https://api.github.com/repos/nouoxu/xubox/releases"
+pub const GITHUB_WEB_BASE = "https://github.com/nouoxu/xubox/releases"
 pub const MIRROR_ENV = "XUBOX_UPDATE_MIRROR"
 pub const ED25519_PUB_ENV = "XUBOX_UPDATE_ED25519_PUB"
 pub const UPD_SIG_DOMAIN = "xu-release-sums-v1"

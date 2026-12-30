@@ -2,7 +2,7 @@
 
 > **Maintenance Rule**: Audit and update this file before every release (and whenever new algorithms, papers, protocols, or technical standards are added).
 
-`XuBox` (`github.com/xu-language/xubox`) builds on open container, networking, archive, virtualization, and cryptographic specifications. All implementations are written in pure Xu using the Xu standard library.
+`XuBox` (`github.com/nouoxu/xubox`) builds on open container, networking, archive, virtualization, and cryptographic specifications. All implementations are written in pure Xu using the Xu standard library.
 
 ## Container & Image Specifications
 
@@ -24,7 +24,7 @@
 - **Linux Netlink (RFC 3549) & BSD Socket `ioctl`**: J. Salim, H. Khosravi, A. Kleen, A. Kuznetsov (IETF RFC 3549, 2003), [*Linux Netlink as an IP Services Protocol*](https://www.rfc-editor.org/rfc/rfc3549) — container bridge/loopback setup via pure-Xu `socket` + `ioctl` (`internal/runtime/net_linux.xu`).
 - **Domain Name System (RFC 1035)**: P. Mockapetris (IETF RFC 1035, 1987), [*Domain Names - Implementation and Specification*](https://www.rfc-editor.org/rfc/rfc1035) — embedded container service-discovery DNS responder (`internal/runtime/net_linux.xu`).
 - **HTTP Semantics — Range Requests (RFC 9110, Section 14)**: R. Fielding, M. Nottingham, & J. Reschke (IETF RFC 9110, 2022), [*HTTP Semantics*](https://www.rfc-editor.org/rfc/rfc9110) — 4 MiB HTTP `206 Partial Content` / `Content-Range` chunked download of Alpine micro-VM netboot assets (`internal/daemon/machine.xu`).
-- **X Unquoted Notation (XUN)**: Xu Authors, [*XUN Specification*](https://github.com/xu-language/xun) — `config.xun`, `index.xun`, `Boxfile.xun`, and `compose.xun` (`internal/core/config.xu`, `internal/core/index_store.xu`, `internal/core/spec_parser.xu`, `internal/runtime/builder.xu`, `internal/runtime/compose.xu`).
+- **X Unquoted Notation (XUN)**: Xu Authors, [*XUN Specification*](https://github.com/ripetap/xun) — `config.xun`, `index.xun`, `Boxfile.xun`, and `compose.xun` (`internal/core/config.xu`, `internal/core/index_store.xu`, `internal/core/spec_parser.xu`, `internal/runtime/builder.xu`, `internal/runtime/compose.xu`).
 
 ## Distributed Consensus, Cryptography & Post-Quantum Security
 

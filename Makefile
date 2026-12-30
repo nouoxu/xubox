@@ -1,7 +1,7 @@
 PATH := /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:$(PATH)
 export PATH
 
-XU_DEV_ROOT ?= $(abspath ../xu)
+XU_DEV_ROOT ?= $(if $(wildcard ../xu/bin/xu),$(abspath ../xu),$(abspath ../../ripetap/xu))
 XU_CACHE ?= /tmp/xubox_xu_cache
 # XU_NO_SLP=1 avoids ARM64 SLP miscompilation in ui/widgets
 ifneq ($(wildcard $(XU_DEV_ROOT)/bin/xu),)
