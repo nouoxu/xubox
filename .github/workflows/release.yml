@@ -311,10 +311,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/install_xu_sdk.py --target linux-x64 --dest "${{ runner.temp }}/xu-sdk" --github-env
 
-      - name: Fetch Windows ARM64 Xu SDK for installer stub
+      - name: Fetch Windows ARM64 installer stub from pinned Xu Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/install_xu_sdk.py --target windows-arm64 --dest "${{ runner.temp }}/xu-sdk-win-arm64"
+        run: |
+          XU_VER="$(python3 -c 'import pathlib, re; t = pathlib.Path("xu.xun").read_text(encoding="utf-8"); print(re.search(r"^xu:\s*!ver\s+([^\s]+)$", t, re.M).group(1))')"
+          XU_TAG="v${XU_VER}"
+          rm -rf "${{ runner.temp }}/xu-win-arm64-stub"
+          mkdir -p "${{ runner.temp }}/xu-win-arm64-stub"
+          gh release download "$XU_TAG" --repo ripetap/xu --pattern "xu-${XU_TAG}-windows-arm64.zip" --dir "${{ runner.temp }}/xu-win-arm64-stub" --clobber
+          python3 - "${{ runner.temp }}/xu-win-arm64-stub/xu-${XU_TAG}-windows-arm64.zip" "${{ runner.temp }}/xu-setup-stub-arm64.exe" <<'PY'
+          import sys, zipfile
+          zpath, out_path = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(zpath) as zf:
+              match = next((n for n in zf.namelist() if n.endswith("/bin/xu-setup-stub.exe") or n == "bin/xu-setup-stub.exe"), None)
+              if not match:
+                  raise SystemExit(f"xu-setup-stub.exe not found in {zpath}")
+              with zf.open(match) as src, open(out_path, "wb") as dst:
+                  dst.write(src.read())
+          print(f"Extracted {match} -> {out_path}")
+          PY
+          test -s "${{ runner.temp }}/xu-setup-stub-arm64.exe"
 
       - name: Install cross-desktop tools & llvm-mingw
         run: |
@@ -350,7 +367,7 @@ jobs:
 
           python3 scripts/package.py --target linux-riscv64 --bin build/xubox-linux-riscv64 --out-dir dist/staged --cli --archive
           python3 scripts/package.py --target linux-loongarch64 --bin build/xubox-linux-loongarch64 --out-dir dist/staged --cli --archive
-          python3 scripts/package.py --target windows-arm64 --bin build/xubox-windows-arm64.exe --guest-bin build/xubox-linux-x64 --desktop-path build/XuBox-arm64.exe --out-dir dist/staged --desktop --windows-installer --stub "${{ runner.temp }}/xu-sdk-win-arm64/bin/xu-setup-stub.exe" --archive
+          python3 scripts/package.py --target windows-arm64 --bin build/xubox-windows-arm64.exe --guest-bin build/xubox-linux-x64 --desktop-path build/XuBox-arm64.exe --out-dir dist/staged --desktop --windows-installer --stub "${{ runner.temp }}/xu-setup-stub-arm64.exe" --archive
 
       - name: Upload staged cross-target archives
         uses: actions/upload-artifact@v4
