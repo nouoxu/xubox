@@ -19,8 +19,7 @@ pub fn layout_desktop_ui(m $&DesktopUI, s $&widgets.Screen) int {
 
     // ===== Left Sidebar =====
     s.place(m.card_sidebar, -1.0, -1.0, sw + 1.0, h + 2.0) >>>
-    s.place(m.card_brand_mark, 16.0, 18.0, 34.0, 34.0) >>>
-    s.place(m.ic_brand, 24.0, 26.0, 18.0, 18.0) >>>
+    s.place(m.wc_win, 16.0, 16.0, 32.0, 32.0) >>>
     s.place(m.lbl_brand, 58.0, 16.0, sw - 74.0, 24.0) >>>
     s.place(m.lbl_subtitle, 58.0, 39.0, sw - 74.0, 18.0) >>>
     s.place(m.div_brand, 16.0, 66.0, sw - 32.0, 1.0) >>>

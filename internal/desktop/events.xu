@@ -108,6 +108,35 @@ pub fn handle_shell_event(m $&DesktopUI, s $&widgets.Screen, ev &ui.Event) {
     }
 }
 
+fn win_controls_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
+    kind := int(a.value)
+    if kind == widgets.WIN_BTN_CLOSE {
+        m.quit_requested = true
+        _ := ui.native_quit()
+    } else if kind == widgets.WIN_BTN_MIN {
+        _ := ui.native_minimize()
+    } else if kind == widgets.WIN_BTN_MAX {
+        m.window_maximized = !m.window_maximized
+        $flag := 0
+        if m.window_maximized { flag = 1 }
+        _ := ui.native_set_maximized(flag)
+        s.set_window_controls_maximized(m.wc_win, m.window_maximized) >>> (e) {
+            _ := e.msg()
+            << ""
+        }
+    } else if kind == widgets.WIN_BTN_PIN {
+        m.window_pinned = !m.window_pinned
+        $flag := 0
+        if m.window_pinned { flag = 1 }
+        _ := ui.native_set_floating(flag)
+        s.set_window_controls_pinned(m.wc_win, m.window_pinned) >>> (e) {
+            _ := e.msg()
+            << ""
+        }
+    }
+    << ""
+}
+
 fn nav_ctrs_cb(m $&DesktopUI, s $&widgets.Screen, a &widgets.Action) string {
     _ := a
     _ := switch_desktop_tab(m, s, UI_TAB_CONTAINERS)
@@ -684,6 +713,7 @@ pub fn register_desktop_events(
     s &widgets.Screen
 ) widgets.ActionDispatcher#DesktopUI, widgets.Screen, widgets.Action {
     $d := widgets.action_dispatcher(m, s)
+    d.on(m.wc_win, widgets.ACTION_ACTIVATE, win_controls_cb) >>>
     d.on(m.btn_nav_ctrs, widgets.ACTION_ACTIVATE, nav_ctrs_cb) >>>
     d.on(m.btn_nav_imgs, widgets.ACTION_ACTIVATE, nav_imgs_cb) >>>
     d.on(m.btn_nav_net, widgets.ACTION_ACTIVATE, nav_net_cb) >>>

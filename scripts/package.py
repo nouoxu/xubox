@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import tarfile
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,6 +105,114 @@ def desktop_archive_name(version: str, target: str) -> str:
     if target.startswith("windows-"):
         return f"XuBox-{version}-{target}-desktop.zip"
     return f"XuBox-{version}-{target}-desktop.tar.gz"
+
+
+def macos_dmg_name(version: str, target: str) -> str:
+    return f"XuBox-{version}-{target}.dmg"
+
+
+def macos_pkg_name(version: str, target: str) -> str:
+    return f"XuBox-{version}-{target}.pkg"
+
+
+def windows_installer_name(version: str, target: str) -> str:
+    return f"XuBox-{version}-{target}-setup.exe"
+
+
+def find_xu_compiler() -> str:
+    env_xu = os.environ.get("XU")
+    if env_xu and Path(env_xu).is_file():
+        return env_xu
+    for rel in ("../xu/bin", "../../ripetap/xu/bin"):
+        cand = (ROOT / rel / ("xu.exe" if platform.system() == "Windows" else "xu")).resolve()
+        if cand.is_file():
+            return str(cand)
+    which_xu = shutil.which("xu")
+    if which_xu:
+        return which_xu
+    raise SystemExit("Xu compiler not found; set XU or add xu to PATH")
+
+
+def xu_build_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if "XU_ROOT" not in env:
+        for rel in ("../xu", "../../ripetap/xu"):
+            cand = (ROOT / rel).resolve()
+            if (cand / "src").is_dir():
+                env["XU_ROOT"] = str(cand)
+                env["XU_STDLIB_ROOT"] = str(cand / "src")
+                env["XUPATH"] = str(cand / "src")
+                break
+    return env
+
+
+def verify_pe_xupack_installer(setup_exe: Path, target: str, xu_bin: str, env: dict[str, str]) -> None:
+    if not setup_exe.is_file() or setup_exe.stat().st_size <= 0:
+        raise SystemExit(f"Expected Windows installer not produced: {setup_exe}")
+    data = setup_exe.read_bytes()
+    if len(data) < 0x80 or data[:2] != b"MZ":
+        raise SystemExit(f"Windows installer is not a valid PE/MZ executable: {setup_exe}")
+    pe_off = int.from_bytes(data[0x3C:0x40], "little")
+    if pe_off + 6 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+        raise SystemExit(f"Invalid PE header in Windows installer: {setup_exe}")
+    machine = int.from_bytes(data[pe_off + 4:pe_off + 6], "little")
+    exp_machine = 0xAA64 if target == "windows-arm64" else 0x8664
+    if machine != exp_machine:
+        raise SystemExit(f"Unexpected PE machine {hex(machine)} for {target} (expected {hex(exp_machine)}) in {setup_exe}")
+    if not data.endswith(b"XUPACK02"):
+        raise SystemExit(f"Windows installer missing XUPACK02 trailer: {setup_exe}")
+    res = subprocess.run(
+        [xu_bin, "setup", "inspect", str(setup_exe.resolve()), "--verify", "--json"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise SystemExit(
+            f"xu setup inspect --verify failed (rc={res.returncode}) for {setup_exe}:\n"
+            f"{res.stdout}\n{res.stderr}"
+        )
+    stdout = res.stdout.strip()
+    if stdout.startswith("{"):
+        info = json.loads(stdout)
+        verify_msg = str(info.get("verify", ""))
+        if not verify_msg.startswith("OK"):
+            raise SystemExit(f"xu setup inspect verification failed for {setup_exe}: {verify_msg!r}")
+
+
+def build_windows_installer(
+    out_dir: Path,
+    target: str,
+    version: str,
+    stage_dir: Path,
+    archive: bool,
+    stub_path: Path | None = None,
+) -> Path:
+    xu_bin = find_xu_compiler()
+    env = xu_build_env()
+    setup_exe = (out_dir / windows_installer_name(version, target)).resolve()
+    cmd = [
+        xu_bin, "setup", "pack", str((ROOT / "setup.xun").resolve()),
+        "--version", version,
+        "--target", target,
+        "--format", "exe",
+        "--source", str(stage_dir.resolve()),
+        "--icon", str((ROOT / "brand" / "icon.png").resolve()),
+        "--license", str((ROOT / "LICENSE").resolve()),
+        "--path-dir", "",
+        "--bin", "XuBox.exe",
+        "--bin", "xubox-cli.exe",
+        "-o", str(setup_exe),
+    ]
+    if stub_path is not None:
+        cmd.extend(["--stub", str(stub_path.resolve())])
+    subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+    verify_pe_xupack_installer(setup_exe, target, xu_bin, env)
+    if archive:
+        write_sha256_entry(out_dir / "SHA256SUMS.txt", setup_exe)
+    print(f"PASS: created Windows XUPACK02 installer {setup_exe.name}")
+    return setup_exe
 
 
 def file_sha256(path: Path) -> str:
@@ -266,6 +375,8 @@ def package_desktop(
     cli_bin: Path | None,
     guest_bin: Path | None,
     archive: bool,
+    windows_installer: bool = False,
+    stub_path: Path | None = None,
 ) -> None:
     if target not in DESKTOP_TARGETS:
         raise SystemExit(f"Desktop packaging is not supported for target {target!r}")
@@ -307,6 +418,48 @@ def package_desktop(
             subprocess.run(cmd, check=True)
         if archive:
             make_archive(out_dir, stage_app, desktop_archive_name(version, target))
+        if archive and platform.system() == "Darwin" and shutil.which("hdiutil"):
+            sums_file = out_dir / "SHA256SUMS.txt"
+            with tempfile.TemporaryDirectory(prefix="xubox-dmg-stage-") as tmp:
+                dmg_stage = Path(tmp) / "dmg"
+                dmg_stage.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(stage_app, dmg_stage / "XuBox.app", symlinks=True)
+                (dmg_stage / "Applications").symlink_to("/Applications")
+                dmg_out = out_dir / macos_dmg_name(version, target)
+                if dmg_out.exists():
+                    dmg_out.unlink()
+                subprocess.run(
+                    [
+                        "hdiutil", "create",
+                        "-volname", "XuBox",
+                        "-srcfolder", str(dmg_stage),
+                        "-ov", "-format", "UDZO",
+                        str(dmg_out),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+                write_sha256_entry(sums_file, dmg_out)
+                print(f"PASS: created macOS disk image {dmg_out.name}")
+        if archive and platform.system() == "Darwin" and shutil.which("pkgbuild"):
+            sums_file = out_dir / "SHA256SUMS.txt"
+            pkg_out = out_dir / macos_pkg_name(version, target)
+            if pkg_out.exists():
+                pkg_out.unlink()
+            subprocess.run(
+                [
+                    "pkgbuild",
+                    "--component", str(stage_app),
+                    "--install-location", "/Applications",
+                    "--identifier", "org.xulang.XuBox",
+                    "--version", version,
+                    str(pkg_out),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            write_sha256_entry(sums_file, pkg_out)
+            print(f"PASS: created macOS installer package {pkg_out.name}")
         return
 
     stage = out_dir / f"XuBox-{version}-{target}-desktop"
@@ -356,8 +509,13 @@ def package_desktop(
         validate_binary(guest_bin, f"linux-{g_arch}", is_desktop=False)
         shutil.copy2(guest_bin, stage / f"xubox-linux-{g_arch}")
     copy_common_docs_and_examples(stage)
+    icon_ico = ROOT / "brand" / "XuBox.ico"
+    if icon_ico.is_file():
+        shutil.copy2(icon_ico, stage / "XuBox.ico")
     if archive:
         make_archive(out_dir, stage, desktop_archive_name(version, target))
+    if windows_installer:
+        build_windows_installer(out_dir, target, version, stage, archive, stub_path=stub_path)
 
 
 def assemble_release(
@@ -381,7 +539,7 @@ def assemble_release(
     for p in sorted(staged_dir.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
-        if p.name.endswith(".tar.gz") or p.suffix == ".zip":
+        if p.name.endswith(".tar.gz") or p.suffix in (".zip", ".dmg", ".pkg") or p.name.endswith("-setup.exe"):
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", p.name):
                 raise SystemExit(f"Unsafe archive name: {p.name!r}")
             if p.stat().st_size <= 0:
@@ -395,6 +553,11 @@ def assemble_release(
         expected.append((f"{TARGET_LABELS[t]} CLI", cli_archive_name(version, t)))
     for t in DESKTOP_TARGETS:
         expected.append((f"{TARGET_LABELS[t]} Desktop", desktop_archive_name(version, t)))
+        if t.startswith("macos-"):
+            expected.append((f"{TARGET_LABELS[t]} Disk Image", macos_dmg_name(version, t)))
+            expected.append((f"{TARGET_LABELS[t]} Installer Package", macos_pkg_name(version, t)))
+        if t.startswith("windows-"):
+            expected.append((f"{TARGET_LABELS[t]} Setup Installer", windows_installer_name(version, t)))
 
     missing = [name for _, name in expected if name not in discovered]
     if missing:
@@ -471,7 +634,9 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=ROOT / "build" / "dist", help="Output directory")
     parser.add_argument("--cli", action="store_true", help="Package CLI artifact")
     parser.add_argument("--desktop", action="store_true", help="Package Desktop artifact")
-    parser.add_argument("--archive", action="store_true", help="Create .tar.gz / .zip archive and SHA256SUMS.txt")
+    parser.add_argument("--archive", action="store_true", help="Create .tar.gz / .zip / .dmg / .pkg artifacts and SHA256SUMS.txt")
+    parser.add_argument("--windows-installer", action="store_true", help="Build Windows XUPACK02 single-file setup.exe via xu setup pack")
+    parser.add_argument("--stub", type=Path, default=None, help="Optional xu-setup-stub binary path for --windows-installer")
     parser.add_argument("--assemble", action="store_true", help="Assemble all staged release archives")
     parser.add_argument("--staged-dir", type=Path, default=None, help="Input directory with staged archives")
     parser.add_argument("--tag", default=None, help="Release tag (e.g. v0.1.1)")
@@ -513,7 +678,17 @@ def main() -> int:
         package_cli(out_dir, target, version, cli_bin, guest_bin, args.archive)
     if args.desktop:
         dpath = args.desktop_path.resolve() if args.desktop_path else resolve_default_desktop(target)
-        package_desktop(out_dir, target, version, dpath, cli_bin, guest_bin, args.archive)
+        package_desktop(
+            out_dir,
+            target,
+            version,
+            dpath,
+            cli_bin,
+            guest_bin,
+            args.archive,
+            windows_installer=args.windows_installer,
+            stub_path=args.stub.resolve() if args.stub else None,
+        )
     return 0
 
 

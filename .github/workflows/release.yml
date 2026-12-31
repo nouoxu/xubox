@@ -233,7 +233,7 @@ jobs:
               EXTRA_ARGS+=(--desktop --desktop-path build/XuBox.app)
             elif [ "${{ runner.os }}" = "Windows" ]; then
               "$XU" build . --target "${{ matrix.target }}" --desktop --no-webview -o build/XuBox.exe
-              EXTRA_ARGS+=(--desktop --desktop-path build/XuBox.exe)
+              EXTRA_ARGS+=(--desktop --desktop-path build/XuBox.exe --windows-installer)
             else
               "$XU" build . --target "${{ matrix.target }}" --desktop --no-webview -o build/xubox-desktop
               EXTRA_ARGS+=(--desktop --desktop-path build/xubox-desktop)
@@ -247,6 +247,29 @@ jobs:
             --out-dir dist/staged \
             --archive
 
+      - name: Verify Windows installer silent install & uninstall
+        if: matrix.target == 'windows-x64'
+        run: |
+          SETUP_EXE="$(ls dist/staged/XuBox-*-windows-x64-setup.exe | head -n 1)"
+          test -f "$SETUP_EXE"
+          SETUP_WIN="$(cygpath -w "$(realpath "$SETUP_EXE")")"
+          "$XU" setup inspect "$SETUP_WIN" --verify
+          VERIFY_DIR="$RUNNER_TEMP/xubox-verify"
+          INST_POSIX="$RUNNER_TEMP/xubox-inst-test"
+          rm -rf "$VERIFY_DIR" "$INST_POSIX"
+          mkdir -p "$VERIFY_DIR"
+          cp "$SETUP_EXE" "$VERIFY_DIR/setup.exe"
+          INST_WIN="$(cygpath -w "$INST_POSIX")"
+          VERIFY_EXE_WIN="$(cygpath -w "$VERIFY_DIR/setup.exe")"
+          MSYS_NO_PATHCONV=1 "$VERIFY_DIR/setup.exe" --yes --current-user --prefix "$INST_WIN" --no-modify-path --no-shortcuts
+          test -f "$INST_POSIX/XuBox.exe"
+          test -f "$INST_POSIX/xubox-cli.exe"
+          test -f "$INST_POSIX/uninstall.cmd"
+          "$INST_POSIX/xubox-cli.exe" version
+          MSYS_NO_PATHCONV=1 "$VERIFY_DIR/setup.exe" --uninstall --yes --prefix "$INST_WIN" --no-modify-path --no-shortcuts
+          test ! -d "$INST_POSIX"
+          echo "PASS: verified $VERIFY_EXE_WIN silent install and uninstall"
+
       - name: Upload staged native archive
         uses: actions/upload-artifact@v4
         with:
@@ -254,6 +277,9 @@ jobs:
           path: |
             dist/staged/*.tar.gz
             dist/staged/*.zip
+            dist/staged/*.dmg
+            dist/staged/*.pkg
+            dist/staged/*-setup.exe
           if-no-files-found: error
 
   build-cross:
@@ -284,6 +310,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/install_xu_sdk.py --target linux-x64 --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Fetch Windows ARM64 Xu SDK for installer stub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/install_xu_sdk.py --target windows-arm64 --dest "${{ runner.temp }}/xu-sdk-win-arm64"
 
       - name: Install cross-desktop tools & llvm-mingw
         run: |
@@ -319,7 +350,7 @@ jobs:
 
           python3 scripts/package.py --target linux-riscv64 --bin build/xubox-linux-riscv64 --out-dir dist/staged --cli --archive
           python3 scripts/package.py --target linux-loongarch64 --bin build/xubox-linux-loongarch64 --out-dir dist/staged --cli --archive
-          python3 scripts/package.py --target windows-arm64 --bin build/xubox-windows-arm64.exe --guest-bin build/xubox-linux-x64 --desktop-path build/XuBox-arm64.exe --out-dir dist/staged --desktop --archive
+          python3 scripts/package.py --target windows-arm64 --bin build/xubox-windows-arm64.exe --guest-bin build/xubox-linux-x64 --desktop-path build/XuBox-arm64.exe --out-dir dist/staged --desktop --windows-installer --stub "${{ runner.temp }}/xu-sdk-win-arm64/bin/xu-setup-stub.exe" --archive
 
       - name: Upload staged cross-target archives
         uses: actions/upload-artifact@v4
@@ -328,6 +359,7 @@ jobs:
           path: |
             dist/staged/*.tar.gz
             dist/staged/*.zip
+            dist/staged/*-setup.exe
           if-no-files-found: error
 
   assemble-release:

@@ -228,12 +228,15 @@ fn update_http_get(raw_url &string, proxy &string, allow_insecure_http bool, acc
     if accept_hdr.len > 0 {
         hdrs = "Accept: " + accept_hdr + "\r\n"
     }
+    raw_low := strings.to_lower(raw_url)
+    is_loopback := is_loopback_http_url(&raw_low)
     $last_err := "unreachable"
     for attempt in 0:3 {
         $c := http.new_client()
         c.set_timeout(timeout_sec * 1000000000)
         c.set_dial_timeout(12 * 1000000000)
         c.set_disable_compression(true)
+        if attempt == 2 && !is_loopback { c.set_enable_http2(true) }
         if proxy.len > 0 { c.set_proxy(proxy + "") }
         $err_s := ""
         r := do_http_get_once($&c, raw_url, &hdrs, $&err_s)
@@ -409,7 +412,7 @@ fn try_fetch_sums_from_candidates(
     for i in 0:cands.len {
         $sb := ""
         $se := ""
-        st := try_http_get_ok(&cands[i], proxy, allow_insecure_http, "text/plain", 25, $&sb, $&se)
+        st := try_http_get_ok(&cands[i], proxy, allow_insecure_http, "*/*", 25, $&sb, $&se)
         if st == 200 && sb.len >= 66 {
             *sums_out = sb
             *sums_url_out = cands[i] + ""
@@ -512,7 +515,7 @@ pub fn check_for_update(
         sig_u := info.checksums_url + ".sig"
         $sig_b := ""
         $sig_e := ""
-        sig_st := try_http_get_ok(&sig_u, &cfg.proxy, allow_insecure_http, "text/plain", 15, $&sig_b, $&sig_e)
+        sig_st := try_http_get_ok(&sig_u, &cfg.proxy, allow_insecure_http, "*/*", 15, $&sig_b, $&sig_e)
         if sig_st == 200 && strings.trim_space(&sig_b).len > 0 {
             if !verify_sums_ed25519(&sums_raw, &sig_b, &ep) {
                 >> errors.new("Ed25519 signature verification FAILED for " + info.checksums_url)

@@ -79,6 +79,13 @@ fn strconv_itoa_safe(n int) string {
     << "" + str(n)
 }
 
+fn try_input_of(ev &ui.Event) ui.InputEvent {
+    << ui.input_of(ev) >>> (e) {
+        _ := e.msg()
+        << ui.InputEvent{kind: 0, window_id: 0, canvas_id: 0, generation: 0, x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, button: 0, buttons: 0, modifiers: 0, key: 0, scan: 0, repeat: 0, click_count: 0, time_ns: 0}
+    }
+}
+
 fn run_xubox_ui_loop(events chan ui.Event, m $&DesktopUI, s $&widgets.Screen) int {
     $disp := register_desktop_events(&*m, &*s) >>>
     _ := sync_snapshot_to_ui(m, s)
@@ -107,6 +114,16 @@ fn run_xubox_ui_loop(events chan ui.Event, m $&DesktopUI, s $&widgets.Screen) in
         }
         if res.has_ui {
             handle_shell_event(m, s, &res.ev)
+            if !m.is_hostless && res.ev.kind == ui.EV_POINTER_DOWN && !s.is_visible(m.modal_confirm) {
+                inp := try_input_of(&res.ev)
+                if inp.kind == ui.EV_POINTER_DOWN && inp.button == ui.BUTTON_LEFT {
+                    in_sidebar_hdr := inp.y >= 0.0 && inp.y < 64.0 && inp.x >= 52.0 && inp.x < 244.0
+                    in_top_strip := inp.y >= 0.0 && inp.y < 20.0 && inp.x >= 244.0
+                    if in_sidebar_hdr || in_top_strip {
+                        _ := ui.native_begin_drag()
+                    }
+                }
+            }
             acts := try_screen_event(s, &res.ev)
             for i in 0:acts.len {
                 _ := disp.dispatch(&acts[i], m, s)
@@ -291,6 +308,7 @@ pub fn cmd_desktop(args &[]string, auto_fallback_help bool) int {
         eprintln("Failed to attach native Draw backend")
         << 1
     }
+    _ := ui.native_set_titlebar_visible(0)
     done_ch := chan int{cap: 2}
     xu xubox_scene_worker(app.event_ch, root, cfg, dump_ui_dir, lang_override, done_ch)
     _ := app.run() >>> (e) {

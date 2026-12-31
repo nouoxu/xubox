@@ -1,6 +1,7 @@
 @internal/desktop
 
 #internal/core
+#os
 #strconv
 #strings
 #ui
@@ -98,8 +99,9 @@ pub struct DesktopUI {
 
     // Left Sidebar & Global Status Dock
     pub card_sidebar int
-    pub card_brand_mark int
-    pub ic_brand int
+    pub wc_win int
+    pub window_maximized bool
+    pub window_pinned bool
     pub lbl_brand int
     pub lbl_subtitle int
     pub div_brand int
@@ -257,6 +259,51 @@ pub struct DesktopUI {
     pub btn_modal_ok int
 }
 
+fn try_read_wc_conf(path string) string {
+    << os.read(path) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+fn try_set_wc_logo_file(s $&widgets.Screen, wc_id int) int {
+    << s.set_window_controls_logo_file(wc_id, "brand/icon.png") >>> (e) {
+        _ := e.msg()
+        << 0
+    }
+}
+
+fn try_load_wc_logo(s $&widgets.Screen, wc_id int) int {
+    << s.set_window_controls_logo_embedded(wc_id, "brand/icon.png") >>> (e) {
+        _ := e.msg()
+        << try_set_wc_logo_file(s, wc_id)
+    }
+}
+
+fn load_xubox_win_ctrl_policy() widgets.WindowControlPolicy {
+    $pol := widgets.window_control_policy_default()
+    $conf := os.getenv("XU_SYSTEM_WIN_CTRL_CONF")
+    if conf.len == 0 {
+        if const @target_os == "windows" {
+            ad := os.getenv("APPDATA")
+            if ad.len > 0 { conf = ad + "\\xu\\window_controls.conf" }
+        } else {
+            hm := os.getenv("HOME")
+            if hm.len > 0 { conf = hm + "/.config/xu/window_controls.conf" }
+        }
+    }
+    if conf.len > 0 {
+        txt := try_read_wc_conf(conf)
+        if txt.len > 0 {
+            pol = widgets.parse_window_control_policy_text(&txt, &pol)
+        }
+    }
+    e_min := os.getenv("XU_WIN_CTRL_MIN")
+    e_max := os.getenv("XU_WIN_CTRL_MAX")
+    e_pin := os.getenv("XU_WIN_CTRL_PIN")
+    << widgets.window_control_policy_apply_env(&pol, &e_min, &e_max, &e_pin)
+}
+
 pub fn create_desktop_ui(
     s $&widgets.Screen,
     root_dir string,
@@ -278,12 +325,12 @@ pub fn create_desktop_ui(
     s.set_hit_test_enabled(card_sidebar, false) >>>
     patch_sidebar_card(s, card_sidebar)
 
-    card_brand_mark := s.card() >>>
-    s.set_hit_test_enabled(card_brand_mark, false) >>>
-    patch_brand_mark_card(s, card_brand_mark)
-
-    ic_brand := s.icon(draw.ICON_TERMINAL, 18.0) >>>
-    s.set_icon_color(ic_brand, draw.rgb(96, 165, 250)) >>>
+    wc_win := s.window_controls() >>>
+    wc_pol := load_xubox_win_ctrl_policy()
+    s.set_window_controls_policy(wc_win, &wc_pol) >>>
+    if !is_hostless {
+        _ := try_load_wc_logo(s, wc_win)
+    }
     lbl_brand := s.label("XuBox", 20.0, false) >>>
     patch_label_role(s, lbl_brand, 700, draw.rgb(248, 250, 252), 0.0, 0.5)
     sub_txt := "Pure Xu · " + core.current_host_backend()
@@ -751,8 +798,9 @@ pub fn create_desktop_ui(
         folder_req: ui.Request{id: 0, window_id: 0, canvas_id: 0, generation: 0, kind: 0},
         folder_req_target: 0,
         card_sidebar: card_sidebar,
-        card_brand_mark: card_brand_mark,
-        ic_brand: ic_brand,
+        wc_win: wc_win,
+        window_maximized: false,
+        window_pinned: false,
         lbl_brand: lbl_brand,
         lbl_subtitle: lbl_subtitle,
         div_brand: div_brand,
