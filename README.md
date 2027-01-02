@@ -2,30 +2,21 @@
 
 English | [简体中文](README.zh-CN.md) | [Website](https://xubox.xulang.org)
 
-**Zero-GC, Single-Binary, Cross-Platform Container Engine & Native Desktop App Written in Pure Xu.**
+**Lightweight, all-in-one container & multi-service app manager with a clean desktop interface for macOS, Linux, and Windows.**
 
-XuBox is a Docker/OCI-compatible container engine built with the [Xu](https://xulang.org) programming language (`v0.21.3+`), targeting **macOS**, **Linux**, and **Windows** with a native zero-WebView Desktop GUI (`XuBox.app`, `XuBox.exe`, Linux desktop).
+XuBox lets you pull, build, run, and manage Docker/OCI containers and multi-node deployments — with **no extra VM suites to install** (no QEMU, no WSL setup), saving disk space, memory, and startup time.
 
 > Academic papers, protocols, and standards acknowledgments: see [REFERENCES.md](REFERENCES.md).
 
-## Key Features
+## What It's For & Key Benefits
 
-- **Single-Binary Pure-Xu Architecture (Zero GC, Zero QEMU, Zero Third-Party Subprocesses)**: Xu starts strictly single-threaded (`G_MT_ACTIVE == 0`), allowing `xubox __shim` to call Linux namespace / `pivot_root` / `ioctl` syscalls directly in pure Xu, while macOS/Windows run a built-in pure-Xu hardware-accelerated micro-VMM (`xubox __vmm`) with zero external binaries (`no QEMU`, `no wsl.exe`, `no nsenter`, `no ip`).
-- **Compile-Time Resource Safety (`@obligation`) & Xu-Native Concurrency**: File locks (`StoreLock`), mount leases (`MountObligation`), and weighted semaphore API permits (`SemPermit`) must be explicitly released, committed, or rolled back on every control-flow path (`XU024`). Uses `xu.scope` + `split_mut` (`$&[$]int`) for lock-free 4-way parallel OCI layer SHA-256 verification, `#sync/singleflight`-backed `OciFlightGroup` pull/extract coalescing, `#rate` token-bucket auth throttling (`HTTP 429`), and live Prometheus/JSON `/metrics`.
-- **Route-A Cross-Platform Execution**:
-  - **Linux**: Native kernel isolation (`__shim` -> forked PID 1, namespaces, OverlayFS with CoW fallback, `pivot_root`, cgroups v2 incl. `io.max` `--io-read-bps`/`--io-write-bps`, pure-Xu `ioctl` bridge/loopback setup, built-in container DNS, M:N TCP port forwarding).
-  - **macOS**: Built-in pure-Xu ARM64 micro-VMM (`Hypervisor.framework` `hv_vcpu_run` + hardware `GICv3`, pure-Xu FDT v17 builder, 16550A UART, 5 VirtIO-MMIO v2 devices incl. persistent RW `machine/disk.raw` `/dev/vdb` formatted by a **pure-Xu sparse `ext2` formatter**, 9P2000.L, Net, RNG, user-mode ARP/ICMP/UDP-DNS/TCP-NAT, HTTP `101` TCP port tunneling, and pure-Xu `070701` `cpio.gz` initramfs overlay).
-  - **Windows**: Built-in pure-Xu `WinHvPlatform.dll` (WHPX) VMM backend architecture with direct 64-bit `bzImage` loader and the same pure-Xu VirtIO-MMIO / 9P / NAT stack.
-- **3-Layer XUN Configuration & Host Persistence**:
-  - Global engine & container defaults in `config.xun` (`registry_mirrors`, `alpine_mirrors`, VM settings, and `containers:` defaults).
-  - Declarative single-container (`container.xun` via `xubox run -c`), image build (`Boxfile.xun`), and multi-container Compose (`compose.xun` / `docker-compose.yml`).
-  - Per-container `containers/<id>/config.xun` and `state.xun` persisted directly on the host filesystem (even across micro-VM restarts) and viewable via `xubox inspect` or the Desktop App inspector.
-- **OCI Registry v1.1 + Multi-Stage Builds + Compose**:
-  - Direct pull/push against Docker Hub, GHCR, and local registries (Bearer auth, cross-host redirect header stripping, multi-arch manifest index, concurrent `xu.scope` blob downloads, SHA-256 verification, PAX tar + GZIP/ZSTD + `.wh.*` whiteout handling).
-- **Hybrid Post-Quantum Image Signing (`Ed25519 + ML-DSA-65`) & Secret Encryption (`ML-KEM-768 + ChaCha20-Poly1305`)**: Sign/verify OCI manifests with RFC 8032 Ed25519 + NIST FIPS 204 ML-DSA-65 (`xubox sign` / `xubox verify`). Cluster `Secret` items are encrypted at rest (`xubox-enc:v1:`) with `ChaCha20-Poly1305 + BLAKE3` and AAD binding, redacted in status JSON, and sealed over the wire (`xubox-pq1:`) using `ML-KEM-768` during Leader-to-Worker dispatch.
-- **Pure-Xu K8s-Style Cluster Orchestration & Raft HA**: Declarative `.xun` cluster manifests (`configs`, `secrets`, `deployments`, `services`, `probe`), desired-state reconciler loop with canary-safe rolling updates, readiness probes (`http`/`tcp`/`exec`), Pod-IP alias networking, built-in M:N L4 `least-conn`/`round-robin`/`random` Service load balancing with `3s` passive outlier circuit-breaking, and multi-node Raft-lite control-plane consensus (`xubox cluster init --peers url1,url2`).
-- **Docker-Compatible REST API (`xubox serve`)**: `/_ping`, `/metrics` (Prometheus), `/xubox/v1/metrics` (JSON), `/version`, `/info`, `/images/*`, `/containers/*`, `/networks`, `/volumes`, plus `/xubox/v1/*` structured RPC (including config/container sync, inspect, Raft consensus RPCs, and cluster control plane/agent routes) and `/xubox/v1/tunnel` raw TCP upgrade.
-- **Native Zero-WebView Desktop Workbench GUI**: Left-sidebar Ocean-Slate workbench built with Xu `#ui` + `#ui/draw` + `#ui/widgets` (`--desktop --no-webview`), featuring live search/filtering, vector icons, collapsible quick-create, `.xun` config launch, multi-line log/config/exec console, container default policy settings, and live hot-switchable multi-language UI (`auto`, `zh-CN`, `zh-TW`, `en-US`, `ja-JP`).
+- **Ready in one download — no heavy setup**: Works out of the box on macOS, Windows, and Linux as a single lightweight app with a built-in container environment. No Docker Desktop bloat, QEMU, or WSL setup required.
+- **Friendly native desktop app**: Clean desktop workbench (`XuBox.app`, `XuBox.exe`, Linux desktop) with search & filters, quick container creation, live logs, config viewer, interactive terminal, and hot-switchable languages (`auto`, `zh-CN`, `zh-TW`, `en-US`, `ja-JP`).
+- **Compatible with the images you already use**: Pull and push straight from Docker Hub, GHCR, and private registries, build images from simple config files, and launch multi-container stacks (`compose.xun` / `docker-compose.yml`).
+- **Easy, readable configs that stay safe**: Keep engine defaults, single containers, and Compose stacks in clear plain-text `.xun` files stored right on your computer so settings survive restarts.
+- **Built-in image safety & private secrets**: Verify image signatures before running, protect cluster secrets both on disk and over the network, and avoid accidental resource leaks.
+- **Scales from one laptop to a cluster**: Deploy multi-node services with rolling updates, health checks, built-in load balancing, and automatic failover from the very same tool.
+- **Works with existing Docker tools**: Exposes a Docker-compatible REST API and live health/metrics endpoints so existing scripts and dashboards keep working.
 
 ## Project Structure
 

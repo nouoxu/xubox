@@ -2,30 +2,21 @@
 
 [English](README.md) | 简体中文 | [官网](https://xubox.xulang.org/zh/)
 
-**使用纯 Xu 语言编写的零 GC、单二进制、跨平台容器引擎与原生桌面端。**
+**轻量省心的一体化容器管理与原生桌面应用，覆盖 macOS、Linux 与 Windows。**
 
-XuBox 是一个兼容 Docker/OCI 标准的容器引擎，基于 [Xu](https://xulang.org) 语言（`v0.21.3+`）构建，面向 **macOS**、**Linux** 与 **Windows**，并提供零 WebView 的原生桌面应用（`XuBox.app`、`XuBox.exe` 及 Linux 桌面端）。
+XuBox 让你无需额外安装笨重的虚拟机套件（免装 QEMU、免配 WSL），就能直接拉取、构建、运行和编排 Docker/OCI 容器与多节点服务，省内存、启动快、打开即用。
 
 > 学术论文、协议与技术标准致谢：请参阅 [REFERENCES.md](REFERENCES.md)。
 
-## 核心特性
+## 主要用途与优点
 
-- **单二进制纯 Xu 架构（零 GC、零 QEMU、零第三方子进程）**：Xu 启动阶段严格单线程（`G_MT_ACTIVE == 0`），使 `xubox __shim` 能够在纯 Xu 中直接调用 Linux namespace / `pivot_root` / `ioctl` 系统调用；macOS 与 Windows 运行内置的纯 Xu 硬件加速 micro-VMM（`xubox __vmm`），不依赖外部二进制（无 QEMU、无 `wsl.exe`、无 `nsenter`、无 `ip`）。
-- **编译期资源安全（`@obligation`）与纯 Xu 原生并发**：文件锁（`StoreLock`）、挂载租约（`MountObligation`）与加权信号量许可（`SemPermit`）必须在每条控制流路径上显式释放、提交或回滚（`XU024`）。深度利用 `xu.scope` + `split_mut`（`$&[$]int`）无锁 4 路并行校验 OCI 层 SHA-256、基于 `#sync/singleflight` 的 `OciFlightGroup` 拉取/解压请求合并、`#rate` 令牌桶认证限流（`HTTP 429`）以及实时 Prometheus/JSON `/metrics`。
-- **路线 A 跨平台执行架构**：
-  - **Linux**：原生内核隔离（`__shim` -> fork PID 1、namespace、OverlayFS 与 CoW 回退、`pivot_root`、cgroups v2 含 `io.max` `--io-read-bps`/`--io-write-bps`、纯 Xu `ioctl` 网桥/回环配置、内置容器 DNS、M:N TCP 端口转发）。
-  - **macOS**：内置纯 Xu ARM64 micro-VMM（`Hypervisor.framework` `hv_vcpu_run` + 硬件 `GICv3`、纯 Xu FDT v17 构建器、16550A UART、5 个 VirtIO-MMIO v2 设备含由**纯 Xu 稀疏 `ext2` 格式化器**生成的持久化可读写磁盘 `machine/disk.raw` `/dev/vdb`、9P2000.L、Net、RNG、用户态 ARP/ICMP/UDP-DNS/TCP-NAT、HTTP `101` TCP 端口隧道以及纯 Xu `070701` `cpio.gz` initramfs 叠加层）。
-  - **Windows**：内置纯 Xu `WinHvPlatform.dll`（WHPX）VMM 后端架构，直接加载 64 位 `bzImage` 并复用同一套纯 Xu VirtIO-MMIO / 9P / NAT 协议栈。
-- **三层 XUN 配置与宿主机持久化**：
-  - 全局引擎与容器默认策略位于 `config.xun`（`registry_mirrors`、`alpine_mirrors`、VM 配置与 `containers:` 默认项）。
-  - 支持声明式单容器配置（`container.xun`，通过 `xubox run -c`）、镜像构建（`Boxfile.xun`）与多容器编排（`compose.xun` / `docker-compose.yml`）。
-  - 每个容器的 `containers/<id>/config.xun` 与 `state.xun` 直接持久化在宿主机文件系统中（跨 micro-VM 重启保留），可通过 `xubox inspect` 或桌面端检查器查看。
-- **OCI Registry v1.1 + 多阶段构建 + Compose**：
-  - 直连 Docker Hub、GHCR 与私有仓库拉取/推送（Bearer 鉴权、跨主机重定向脱敏、多架构 Manifest Index、`xu.scope` 并发 Blob 下载、SHA-256 校验、PAX tar + GZIP/ZSTD + `.wh.*` whiteout 处理）。
-- **混合后量子镜像签名（`Ed25519 + ML-DSA-65`）与 Secret 后量子加密（`ML-KEM-768 + ChaCha20-Poly1305`）**：使用 RFC 8032 Ed25519 与 NIST FIPS 204 ML-DSA-65 对 OCI Manifest 进行签名与验签（`xubox sign` / `xubox verify`）。集群 `Secret` 落盘使用 `ChaCha20-Poly1305 + BLAKE3` 带 AAD 绑定加密（`xubox-enc:v1:`），状态接口自动脱敏，Leader 下发至 Worker 时使用 `ML-KEM-768` 后量子信封加密（`xubox-pq1:`）。
-- **纯 Xu 类 Kubernetes 集群编排与 Raft 高可用**：声明式 `.xun` 集群清单（`configs`、`secrets`、`deployments`、`services`、`probe`），期望状态协调循环支持金丝雀安全滚动更新、就绪探针（`http`/`tcp`/`exec`）、Pod-IP 别名网络、内置 M:N L4 `least-conn`/`round-robin`/`random` Service 负载均衡与 `3s` 被动熔断，以及纯 Xu Raft-lite 控制面多节点共识与自动选主（`xubox cluster init --peers url1,url2`）。
-- **Docker 兼容 REST API（`xubox serve`）**：提供 `/_ping`、`/metrics`（Prometheus）、`/xubox/v1/metrics`（JSON）、`/version`、`/info`、`/images/*`、`/containers/*`、`/networks`、`/volumes`，以及 `/xubox/v1/*` 结构化 RPC（含配置/容器同步、inspect、Raft 共识 RPC 与集群控制面/节点路由）和 `/xubox/v1/tunnel` 原始 TCP 升级隧道。
-- **原生零 WebView 桌面工作台 GUI**：基于 Xu `#ui` + `#ui/draw` + `#ui/widgets`（`--desktop --no-webview`）构建的 Ocean-Slate 左侧边栏工作台，支持实时搜索过滤、矢量图标、可折叠快捷创建、`.xun` 配置启动、多行日志/配置/Exec 控制台、容器默认策略设置，以及实时热切换多语言界面（`auto`、`zh-CN`、`zh-TW`、`en-US`、`ja-JP`）。
+- **开箱即用，免装额外虚拟机**：单个轻量应用即可在 macOS、Windows 与 Linux 上运行容器，不用折腾 QEMU 或 WSL，显著节省磁盘与内存。
+- **清爽流畅的原生桌面端**：内置桌面工作台（`XuBox.app`、`XuBox.exe` 及 Linux 桌面端），支持搜索筛选、快捷创建、实时日志、配置查看与交互终端，并支持多语言即时切换（`auto`、`zh-CN`、`zh-TW`、`en-US`、`ja-JP`）。
+- **兼容你现有的镜像与习惯**：直连 Docker Hub、GHCR 与私有仓库拉取/推送镜像，支持多阶段构建和多容器编排（`compose.xun` / `docker-compose.yml`）。
+- **配置清晰可读，重启不丢失**：全局默认值、单容器与多容器编排均采用易读的 `.xun` 文本配置，直接保存在本机，重启后依然保留。
+- **安全校验与密钥加密**：内置镜像签名验证机制，集群密钥在落盘与跨节点传输时均自动加密保护。
+- **从本机开发平滑扩展到多节点**：同一个工具即可管理声明式集群部署、滚动更新、健康检查、负载均衡与多节点高可用。
+- **兼容现有 Docker 接口**：提供兼容 Docker 的 REST API 与实时监控指标，方便接入已有脚本和面板。
 
 ## 项目结构
 

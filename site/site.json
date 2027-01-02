@@ -7,22 +7,22 @@
   "status": "active",
   "accent_dark": "#2DD4BF",
   "short_title": {
-    "en": "Zero-GC Container Engine, K8s Orchestrator & Native Desktop App",
-    "zh": "零 GC 单二进制容器引擎、集群编排器与原生桌面端"
+    "en": "Lightweight Container Manager & Desktop App",
+    "zh": "轻量省心的一体化容器管理与原生桌面端"
   },
   "eyebrow": {
-    "en": "v{{version}} · Xu SDK v{{xu_sdk}} · MIT · Zero QEMU",
-    "zh": "v{{version}} · Xu SDK v{{xu_sdk}} · MIT 开源 · 零 QEMU"
+    "en": "v{{version}} · No Extra VM Setup · Desktop App · MIT",
+    "zh": "v{{version}} · 免装额外虚拟机 · 原生桌面端 · MIT 开源"
   },
   "headline_html": {
     "en": "Xu<span class=\"accent\">Box</span>",
     "zh": "Xu<span class=\"accent\">Box</span>"
   },
   "tagline": {
-    "en": "Zero-GC, single-binary cross-platform container engine, pure-Xu K8s orchestrator & native desktop app.",
-    "zh": "零 GC 单二进制跨平台容器引擎、纯 Xu K8s 风格编排器与原生零 WebView 桌面端。"
+    "en": "Run, build, and manage containers and multi-service stacks on macOS, Windows, and Linux — with a clean desktop app and zero extra VM setup.",
+    "zh": "在 macOS、Windows 与 Linux 上轻松运行、构建与编排容器和多节点服务 —— 自带清爽桌面端，免装额外虚拟机，更省内存。"
   },
-  "og_badges": ["Zero QEMU", "HVF / WHPX VMM", "PQ Sign (ML-DSA-65)", "XUN K8s"],
+  "og_badges": ["No Extra VM", "Desktop App", "Docker-Compatible", "Safe & Simple"],
   "mark_path": "/assets/xubox_mark.svg",
   "favicon_path": "/assets/xubox_mark.svg",
   "nav": [
@@ -39,82 +39,82 @@
   ],
   "showcase": {
     "type": "gallery",
-    "title": { "en": "Native Zero-WebView Desktop Workbench · Built in Pure Xu", "zh": "原生零 WebView 桌面工作台 · Pure Xu 实机截图" },
+    "title": { "en": "XuBox Desktop App", "zh": "XuBox 桌面工作台预览" },
     "items": [
       {
         "label": { "en": "Containers Workbench", "zh": "容器管理" },
         "image": "/assets/showcase-containers.webp",
         "caption": {
-          "en": "Ocean-Slate desktop workbench rendered via pure-Xu #ui/draw & #ui/widgets with live logs, config.xun inspector, and exec console.",
-          "zh": "纯 Xu #ui/draw 自绘桌面工作台：实时搜索筛选、快速创建、config.xun 查看与交互终端。"
+          "en": "Fast native desktop workbench with instant search, quick container creation, live logs, config view, and built-in terminal.",
+          "zh": "轻快原生桌面工作台：实时搜索筛选、快捷创建、日志查看、配置检查与内置终端。"
         },
-        "tags": ["Zero WebView", "XuBox.app / .exe", "Live i18n"]
+        "tags": ["Fast Desktop", "Live Logs", "Multi-Language"]
       },
       {
         "label": { "en": "Cluster Orchestration", "zh": "集群编排" },
         "image": "/assets/showcase-cluster.webp",
         "caption": {
-          "en": "Declarative cluster.xun deployments, rolling updates, readiness probes, anti-affinity scheduling, and L4 round-robin Service LB.",
-          "zh": "声明式 cluster.xun 部署、滚动更新、就绪探针、跨节点反亲和调度与内置 L4 轮询负载均衡。"
+          "en": "Manage multi-service deployments, rolling updates, health checks, and automatic load balancing from one simple config file.",
+          "zh": "用一份清晰配置即可管理多服务部署、滚动更新、健康检查与自动负载均衡。"
         },
-        "tags": ["xubox apply", "Rolling Updates", "L4 Round-Robin"]
+        "tags": ["Simple Config", "Rolling Updates", "Load Balancing"]
       },
       {
         "label": { "en": "Engine Settings", "zh": "引擎设置" },
         "image": "/assets/showcase-settings.webp",
         "caption": {
-          "en": "3-layer XUN configuration persisted directly on the host filesystem and synced live with the micro-VM.",
-          "zh": "三层 XUN 配置宿主机持久化，修改后自动与运行中的微虚拟机实时同步。"
+          "en": "Configure mirrors, resources, and defaults once — saved locally and kept in sync automatically.",
+          "zh": "统一管理镜像源、资源配额与默认策略，本地持久保存并自动同步生效。"
         },
-        "tags": ["config.xun", "Registry Mirrors", "VM Resources"]
+        "tags": ["Saved Locally", "Registry Mirrors", "Easy Setup"]
       }
     ]
   },
   "metrics": [
-    { "value": "0 QEMU", "label": { "en": "Built-In HVF / WHPX VMM", "zh": "内置纯 Xu 微虚拟机" } },
-    { "value": "PQ Sign", "label": { "en": "Ed25519 + ML-DSA-65", "zh": "后量子镜像签名" } },
-    { "value": "8 Targets", "label": { "en": "CLI & Zero-WebView GUI", "zh": "全端 CLI 与原生桌面端" } },
-    { "value": "XUN K8s", "label": { "en": "Declarative Cluster LB", "zh": "声明式集群与负载均衡" } }
+    { "value": "No Setup", "label": { "en": "No QEMU or WSL Required", "zh": "免装 QEMU 与 WSL" } },
+    { "value": "Verified", "label": { "en": "Image Signing & Encrypted Secrets", "zh": "镜像验签与密钥加密" } },
+    { "value": "3 OSes", "label": { "en": "macOS · Windows · Linux", "zh": "全端 CLI 与桌面端" } },
+    { "value": "All-in-One", "label": { "en": "Containers & Multi-Node Apps", "zh": "单机容器到多节点编排" } }
   ],
   "cards": [
     {
-      "kicker": { "en": "Single Binary", "zh": "单二进制" },
-      "title": { "en": "Route-A Native Isolation", "zh": "原生隔离与零外部依赖" },
+      "kicker": { "en": "Simple Setup", "zh": "开箱即用" },
+      "title": { "en": "Built-In Environment, Less Bloat", "zh": "免装额外虚拟机，省心省内存" },
       "body_html": {
-        "en": "Linux namespaces/cgroups v2/<code>pivot_root</code> in pure Xu, plus built-in macOS HVF and Windows WHPX micro-VMMs — no QEMU or <code>wsl.exe</code>.",
-        "zh": "Linux 端直调命名空间与 cgroups v2，macOS/Windows 内置纯 Xu HVF/WHPX 微虚拟机，零 QEMU / <code>wsl.exe</code>。"
+        "en": "Download one lightweight app and start running containers on macOS, Windows, or Linux — no QEMU, WSL setup, or heavy suites needed.",
+        "zh": "下载一个轻量应用即可在三大系统上直接跑容器，免装 QEMU 或 WSL，启动更快、占用更小。"
       },
-      "tags": ["Linux __shim", "macOS HVF", "Win WHPX"],
+      "tags": ["macOS", "Windows", "Linux"],
       "href": "/vmm/"
     },
     {
-      "kicker": { "en": "OCI & Security", "zh": "镜像与安全" },
-      "title": { "en": "OCI v1.1 + PQ Signing", "zh": "OCI v1.1 与后量子签名" },
+      "kicker": { "en": "Safe & Compatible", "zh": "兼容又安全" },
+      "title": { "en": "Existing Images + Built-In Security", "zh": "直连常用仓库与安全校验" },
       "body_html": {
-        "en": "Direct Docker Hub/GHCR pull &amp; push, multi-stage <code>Boxfile.xun</code> builds, and hybrid <code>Ed25519 + ML-DSA-65</code> manifest verification.",
-        "zh": "直连 Docker Hub / GHCR、多阶段 <code>Boxfile.xun</code> 构建与混合后量子镜像签名校验。"
+        "en": "Pull &amp; push with Docker Hub and GHCR, build from readable configs, and verify image signatures before running.",
+        "zh": "直连 Docker Hub 与 GHCR，支持易读配置构建镜像，运行前可验证镜像签名并保护敏感配置。"
       },
-      "tags": ["ML-DSA-65", "Ed25519", "@obligation"],
+      "tags": ["Docker Hub", "GHCR", "Signed Images"],
       "href": "/docs/overview/"
     },
     {
-      "kicker": { "en": "Orchestration", "zh": "集群编排" },
-      "title": { "en": "Pure-Xu K8s Control Plane", "zh": "轻量级 K8s 风格编排" },
+      "kicker": { "en": "Scale Easily", "zh": "轻松扩展" },
+      "title": { "en": "Multi-Service & Multi-Node Ready", "zh": "从单机容器到集群部署" },
       "body_html": {
-        "en": "Manage <code>configs</code>, <code>secrets</code>, <code>deployments</code>, <code>services</code>, probes, and multi-node scheduling via <code>cluster.xun</code>.",
-        "zh": "使用声明式 <code>cluster.xun</code> 管理配置、密钥、部署、服务、探针与多节点调度。"
+        "en": "Manage configs, secrets, rolling updates, health checks, and traffic balancing declaratively from the same lightweight tool.",
+        "zh": "用同一个工具声明式管理配置、密钥、滚动更新、健康检查与负载均衡，无需额外搭建复杂平台。"
       },
-      "tags": ["xubox apply", "scale / describe", "L4 LB"],
+      "tags": ["Easy Deploy", "Health Checks", "Load Balancing"],
       "href": "/cluster/"
     },
     {
-      "kicker": { "en": "Desktop GUI", "zh": "原生桌面端" },
-      "title": { "en": "Zero-WebView Workbench", "zh": "零 WebView 自绘工作台" },
+      "kicker": { "en": "Desktop App", "zh": "原生桌面端" },
+      "title": { "en": "Clean, Fast Visual Workbench", "zh": "清爽流畅的可视化工作台" },
       "body_html": {
-        "en": "Fast native GUI rendered directly with Xu <code>#ui/draw</code> &amp; <code>#ui/widgets</code> across macOS, Linux, and Windows with hot-switchable i18n.",
-        "zh": "基于 Xu <code>#ui/draw</code> 原生自绘的跨平台工作台，支持多语言热切换与实时容器控制台。"
+        "en": "Inspect logs, configs, and live container shells in a responsive desktop app with instant multi-language switching.",
+        "zh": "在响应迅速的桌面界面里查看日志、管理配置、打开终端，支持多语言即时切换。"
       },
-      "tags": ["XuBox.app", "XuBox.exe", "4 Locales"],
+      "tags": ["XuBox.app", "XuBox.exe", "5 Languages"],
       "href": "/install/"
     }
   ],
@@ -141,9 +141,9 @@
     "cta": { "en": "Explore XUN", "zh": "探索 XUN 规范" }
   },
   "docs": [
-    { "slug": "overview", "source": "README.md", "source_zh": "README.zh-CN.md", "group": { "en": "Core", "zh": "概览" }, "title": { "en": "Overview & Quick Start", "zh": "项目概览与快速开始" }, "summary": { "en": "Features, architecture layout, CLI commands, and config.xun schema.", "zh": "核心特性、目录结构、CLI 子命令与 config.xun 配置说明。" } },
-    { "slug": "references", "source": "REFERENCES.md", "group": { "en": "Standards", "zh": "标准" }, "title": { "en": "References & Standards", "zh": "协议与标准致谢" }, "summary": { "en": "OCI v1.1/v1.2, VirtIO v1.2, GICv3, FDT, 9P2000.L, and ML-DSA-65 specs.", "zh": "OCI v1.1/v1.2、VirtIO v1.2、GICv3、FDT、9P2000.L 与 ML-DSA-65 规范。" } },
-    { "slug": "contributing", "source": "CONTRIBUTING.md", "group": { "en": "Community", "zh": "贡献" }, "title": { "en": "Contributing", "zh": "参与贡献" }, "summary": { "en": "Contribution workflow, checks, and coding guidelines.", "zh": "贡献流程、校验脚本与代码规范。" } }
+    { "slug": "overview", "source": "README.md", "source_zh": "README.zh-CN.md", "group": { "en": "Core", "zh": "概览" }, "title": { "en": "Overview & Quick Start", "zh": "项目概览与快速开始" }, "summary": { "en": "What XuBox is for, key benefits, quick start, and config guide.", "zh": "主要用途、核心优点、快速开始与配置说明。" } },
+    { "slug": "references", "source": "REFERENCES.md", "group": { "en": "Standards", "zh": "标准" }, "title": { "en": "References & Standards", "zh": "协议与标准致谢" }, "summary": { "en": "Open container, virtualization, and security standards used by XuBox.", "zh": "XuBox 遵循的容器、虚拟化与安全开放标准。" } },
+    { "slug": "contributing", "source": "CONTRIBUTING.md", "group": { "en": "Community", "zh": "贡献" }, "title": { "en": "Contributing", "zh": "参与贡献" }, "summary": { "en": "How to report issues and contribute improvements.", "zh": "问题反馈与参与贡献的方式。" } }
   ],
   "pages": [
     {
