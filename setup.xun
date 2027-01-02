@@ -1,7 +1,7 @@
 # Universal installer manifest for xu setup (XUPACK02)
 name: XuBox
 id: org.xulang.xubox
-version: !ver 0.3.9
+version: !ver 0.3.10
 publisher: Xu Language Project
 description: Pure-Xu Cross-Platform Container Engine & Desktop Workbench
 homepage: https://xubox.xulang.org
@@ -15,7 +15,7 @@ bins:
   - xubox-cli.exe
 add_to_path: !b true
 shortcuts: !b true
-desktop_shortcut: !b false
+desktop_shortcut: !b true
 terminal: !b false
 app_category: Development;System;
 prefix:
