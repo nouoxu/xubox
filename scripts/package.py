@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -117,6 +119,28 @@ def macos_pkg_name(version: str, target: str) -> str:
 
 def windows_installer_name(version: str, target: str) -> str:
     return f"XuBox-{version}-{target}-setup.exe"
+
+
+LINUX_ARCH_MAP = {
+    "linux-x64": ("amd64", "x86_64"),
+    "linux-arm64": ("arm64", "aarch64"),
+    "linux-riscv64": ("riscv64", "riscv64"),
+    "linux-loongarch64": ("loong64", "loongarch64"),
+}
+
+
+def linux_installer_name(version: str, target: str) -> str:
+    return f"XuBox-{version}-{target}-setup"
+
+
+def linux_deb_name(version: str, target: str) -> str:
+    deb_arch, _ = LINUX_ARCH_MAP[target]
+    return f"xubox_{version}_{deb_arch}.deb"
+
+
+def linux_rpm_name(version: str, target: str) -> str:
+    _, rpm_arch = LINUX_ARCH_MAP[target]
+    return f"xubox-{version}-1.{rpm_arch}.rpm"
 
 
 def find_xu_compiler() -> str:
@@ -334,7 +358,284 @@ def resolve_default_desktop(target: str) -> Path:
     raise SystemExit(f"Could not locate Desktop binary/bundle for {target}; pass --desktop-path")
 
 
-def package_cli(out_dir: Path, target: str, version: str, cli_bin: Path, guest_bin: Path | None, archive: bool) -> None:
+def _write_ar_archive(out_path: Path, members: list[tuple[str, bytes]]) -> None:
+    chunks = [b"!<arch>\n"]
+    for name, data in members:
+        header = f"{name:<16}{0:<12}{0:<6}{0:<6}{0o100644:<8o}{len(data):<10}`\n".encode("ascii")
+        chunks.append(header)
+        chunks.append(data)
+        if len(data) % 2 == 1:
+            chunks.append(b"\n")
+    out_path.write_bytes(b"".join(chunks))
+
+
+def _tar_gz_root_dir(src_dir: Path, skip_top: set[str] | None = None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for p in sorted(src_dir.rglob("*")):
+            rel = p.relative_to(src_dir)
+            if skip_top and rel.parts[0] in skip_top:
+                continue
+            arc = "./" + rel.as_posix()
+            st = p.lstat()
+            ti = tarfile.TarInfo(name=arc)
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "root"
+            ti.mtime = 0
+            if p.is_symlink():
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = os.readlink(p)
+                ti.mode = 0o777
+                tf.addfile(ti)
+            elif p.is_dir():
+                ti.type = tarfile.DIRTYPE
+                ti.mode = 0o755
+                tf.addfile(ti)
+            elif p.is_file():
+                data = p.read_bytes()
+                ti.type = tarfile.REGTYPE
+                ti.size = len(data)
+                ti.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                tf.addfile(ti, io.BytesIO(data))
+    out = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=out, mtime=0) as gz:
+        gz.write(buf.getvalue())
+    return out.getvalue()
+
+
+def _populate_linux_fhs(stage_dir: Path, pkg_root: Path, include_desktop: bool) -> None:
+    if pkg_root.exists():
+        shutil.rmtree(pkg_root)
+    lib_dir = pkg_root / "usr/lib/xubox"
+    usr_bin = pkg_root / "usr/bin"
+    doc_dir = pkg_root / "usr/share/doc/xubox"
+    for d in (lib_dir, usr_bin, doc_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    dst_cli = lib_dir / "xubox"
+    shutil.copy2(stage_dir / "xubox", dst_cli)
+    dst_cli.chmod(0o755)
+    (usr_bin / "xubox").symlink_to("../lib/xubox/xubox")
+    if (stage_dir / "config.xun").is_file():
+        shutil.copy2(stage_dir / "config.xun", lib_dir / "config.xun")
+    if (stage_dir / "examples").is_dir():
+        shutil.copytree(stage_dir / "examples", lib_dir / "examples")
+    for doc in ("LICENSE", "README.md", "README.zh-CN.md", "REFERENCES.md"):
+        p = ROOT / doc
+        if p.is_file():
+            shutil.copy2(p, doc_dir / doc)
+    if include_desktop and (stage_dir / "xubox-desktop").is_file():
+        dst_app = lib_dir / "xubox-desktop"
+        shutil.copy2(stage_dir / "xubox-desktop", dst_app)
+        dst_app.chmod(0o755)
+        (usr_bin / "xubox-desktop").symlink_to("../lib/xubox/xubox-desktop")
+        apps_dir = pkg_root / "usr/share/applications"
+        icon_svg_dir = pkg_root / "usr/share/icons/hicolor/scalable/apps"
+        icon_png_dir = pkg_root / "usr/share/icons/hicolor/256x256/apps"
+        for d in (apps_dir, icon_svg_dir, icon_png_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        svg = ROOT / "site/assets/xubox_mark.svg"
+        if svg.is_file():
+            shutil.copy2(svg, icon_svg_dir / "org.xulang.xubox.svg")
+        png = ROOT / "brand/icon.png"
+        if png.is_file():
+            shutil.copy2(png, icon_png_dir / "org.xulang.xubox.png")
+        desktop = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=XuBox\n"
+            "GenericName=Container Engine\n"
+            "Comment=Pure-Xu Cross-Platform Container Engine & Desktop Workbench\n"
+            "Exec=/usr/bin/xubox-desktop\n"
+            "Icon=org.xulang.xubox\n"
+            "Terminal=false\n"
+            "Categories=Development;System;\n"
+        )
+        (apps_dir / "org.xulang.xubox.desktop").write_text(desktop, encoding="utf-8")
+
+
+def build_linux_installer(
+    out_dir: Path,
+    target: str,
+    version: str,
+    stage_dir: Path,
+    archive: bool,
+    include_desktop: bool,
+) -> Path:
+    xu_bin = find_xu_compiler()
+    env = xu_build_env()
+    setup_bin = (out_dir / linux_installer_name(version, target)).resolve()
+    with tempfile.TemporaryDirectory(prefix="xubox-linux-setup-") as tmp:
+        payload_dir = Path(tmp) / "payload"
+        shutil.copytree(stage_dir, payload_dir, ignore=shutil.ignore_patterns("xubox.desktop"))
+        cmd = [
+            xu_bin, "setup", "pack", str((ROOT / "setup.xun").resolve()),
+            "--version", version,
+            "--target", target,
+            "--format", "bin",
+            "--source", str(payload_dir.resolve()),
+            "--icon", str((ROOT / "brand/icon.png").resolve()),
+            "--license", str((ROOT / "LICENSE").resolve()),
+            "--path-dir", "",
+        ]
+        if include_desktop and (payload_dir / "xubox-desktop").is_file():
+            cmd.extend(["--bin", "xubox-desktop", "--bin", "xubox"])
+        else:
+            cmd.extend(["--bin", "xubox"])
+        cmd.extend(["-o", str(setup_bin)])
+        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+    setup_bin.chmod(0o755)
+    res = subprocess.run(
+        [xu_bin, "setup", "inspect", str(setup_bin), "--verify", "--json"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise SystemExit(
+            f"xu setup inspect --verify failed (rc={res.returncode}) for {setup_bin}:\n"
+            f"{res.stdout}\n{res.stderr}"
+        )
+    stdout = res.stdout.strip()
+    if stdout.startswith("{"):
+        info = json.loads(stdout)
+        verify_msg = str(info.get("verify", ""))
+        if not verify_msg.startswith("OK"):
+            raise SystemExit(f"xu setup inspect verification failed for {setup_bin}: {verify_msg!r}")
+    if archive:
+        write_sha256_entry(out_dir / "SHA256SUMS.txt", setup_bin)
+    print(f"PASS: created Linux installer {setup_bin.name}")
+    return setup_bin
+
+
+def build_deb(
+    out_dir: Path,
+    target: str,
+    version: str,
+    stage_dir: Path,
+    archive: bool,
+    include_desktop: bool,
+) -> Path:
+    deb_arch, _ = LINUX_ARCH_MAP[target]
+    deb_path = out_dir / linux_deb_name(version, target)
+    with tempfile.TemporaryDirectory(prefix="xubox-deb-") as tmp:
+        pkg_root = Path(tmp) / "pkg"
+        _populate_linux_fhs(stage_dir, pkg_root, include_desktop=include_desktop)
+        total_bytes = sum(p.stat().st_size for p in pkg_root.rglob("*") if p.is_file() and not p.is_symlink())
+        installed_kb = max(1, (total_bytes + 1023) // 1024)
+        debian_dir = pkg_root / "DEBIAN"
+        debian_dir.mkdir(parents=True, exist_ok=True)
+        control = (
+            "Package: xubox\n"
+            f"Version: {version}\n"
+            "Section: utils\n"
+            "Priority: optional\n"
+            f"Architecture: {deb_arch}\n"
+            f"Installed-Size: {installed_kb}\n"
+            "Maintainer: Xu Language Project <nouoxu@gmail.com>\n"
+            "Homepage: https://xubox.xulang.org\n"
+            "Description: Pure-Xu Cross-Platform Container Engine & Desktop Workbench\n"
+            " Zero-GC, single-binary container runtime, OCI image tooling,\n"
+            " micro-VM engine, and optional Desktop Workbench written in pure Xu.\n"
+        )
+        (debian_dir / "control").write_text(control, encoding="utf-8")
+        if shutil.which("dpkg-deb"):
+            subprocess.run(["dpkg-deb", "--root-owner-group", "--build", str(pkg_root), str(deb_path)], check=True)
+        else:
+            ctrl_tgz = _tar_gz_root_dir(debian_dir)
+            data_tgz = _tar_gz_root_dir(pkg_root, skip_top={"DEBIAN"})
+            _write_ar_archive(
+                deb_path,
+                [
+                    ("debian-binary", b"2.0\n"),
+                    ("control.tar.gz", ctrl_tgz),
+                    ("data.tar.gz", data_tgz),
+                ],
+            )
+    if archive:
+        write_sha256_entry(out_dir / "SHA256SUMS.txt", deb_path)
+    print(f"PASS: created Debian package {deb_path.name}")
+    return deb_path
+
+
+def build_rpm(
+    out_dir: Path,
+    target: str,
+    version: str,
+    stage_dir: Path,
+    archive: bool,
+    include_desktop: bool,
+) -> Path:
+    if not shutil.which("rpmbuild"):
+        raise SystemExit("rpmbuild not found; install rpm package first")
+    _, rpm_arch = LINUX_ARCH_MAP[target]
+    rpm_path = out_dir / linux_rpm_name(version, target)
+    with tempfile.TemporaryDirectory(prefix="xubox-rpm-") as tmp:
+        topdir = Path(tmp) / "rpmbuild"
+        for sub in ("BUILD", "BUILDROOT", "RPMS", "SOURCES", "SPECS", "SRPMS"):
+            (topdir / sub).mkdir(parents=True, exist_ok=True)
+        pkg_root = topdir / "SOURCES/root"
+        _populate_linux_fhs(stage_dir, pkg_root, include_desktop=include_desktop)
+        file_lines = [
+            "/" + p.relative_to(pkg_root).as_posix()
+            for p in sorted(pkg_root.rglob("*"))
+            if p.is_file() or p.is_symlink()
+        ]
+        dir_lines = ["%dir /usr/lib/xubox", "%dir /usr/share/doc/xubox"]
+        if (pkg_root / "usr/lib/xubox/examples").is_dir():
+            dir_lines.append("%dir /usr/lib/xubox/examples")
+        spec_lines = [
+            "%global debug_package %{nil}",
+            "%define __os_install_post %{nil}",
+            "%define _binaries_in_noarch_packages_terminate_build 0",
+            "AutoReqProv: no",
+            "Name: xubox",
+            f"Version: {version}",
+            "Release: 1",
+            "Summary: Pure-Xu Cross-Platform Container Engine & Desktop Workbench",
+            "License: MIT",
+            "URL: https://xubox.xulang.org",
+            "",
+            "%description",
+            "Zero-GC, single-binary container runtime, OCI image tooling,",
+            "micro-VM engine, and optional Desktop Workbench written in pure Xu.",
+            "",
+            "%install",
+            f"cp -a {pkg_root}/. %{{buildroot}}/",
+            "",
+            "%files",
+            *dir_lines,
+            *file_lines,
+        ]
+        spec_path = topdir / "SPECS/xubox.spec"
+        spec_path.write_text("\n".join(spec_lines) + "\n", encoding="utf-8")
+        subprocess.run(
+            ["rpmbuild", "--define", f"_topdir {topdir}", "--target", f"{rpm_arch}-linux", "-bb", str(spec_path)],
+            check=True,
+        )
+        built = sorted((topdir / "RPMS").rglob("*.rpm"))
+        if not built:
+            raise SystemExit("rpmbuild produced no .rpm output")
+        shutil.copy2(built[0], rpm_path)
+    if archive:
+        write_sha256_entry(out_dir / "SHA256SUMS.txt", rpm_path)
+    print(f"PASS: created RPM package {rpm_path.name}")
+    return rpm_path
+
+
+def package_cli(
+    out_dir: Path,
+    target: str,
+    version: str,
+    cli_bin: Path,
+    guest_bin: Path | None,
+    archive: bool,
+    linux_installer: bool = False,
+    deb: bool = False,
+    rpm: bool = False,
+) -> None:
     validate_binary(cli_bin, target, is_desktop=False)
     stage = out_dir / f"xubox-{version}-{target}"
     if stage.exists():
@@ -357,6 +658,12 @@ def package_cli(out_dir: Path, target: str, version: str, cli_bin: Path, guest_b
     copy_common_docs_and_examples(stage)
     if archive:
         make_archive(out_dir, stage, cli_archive_name(version, target))
+    if linux_installer:
+        build_linux_installer(out_dir, target, version, stage, archive, include_desktop=False)
+    if deb:
+        build_deb(out_dir, target, version, stage, archive, include_desktop=False)
+    if rpm:
+        build_rpm(out_dir, target, version, stage, archive, include_desktop=False)
 
 
 def ensure_plist_no_app_sleep(plist_path: Path) -> None:
@@ -377,6 +684,9 @@ def package_desktop(
     archive: bool,
     windows_installer: bool = False,
     stub_path: Path | None = None,
+    linux_installer: bool = False,
+    deb: bool = False,
+    rpm: bool = False,
 ) -> None:
     if target not in DESKTOP_TARGETS:
         raise SystemExit(f"Desktop packaging is not supported for target {target!r}")
@@ -495,6 +805,12 @@ def package_desktop(
         copy_common_docs_and_examples(stage)
         if archive:
             make_archive(out_dir, stage, desktop_archive_name(version, target))
+        if linux_installer:
+            build_linux_installer(out_dir, target, version, stage, archive, include_desktop=True)
+        if deb:
+            build_deb(out_dir, target, version, stage, archive, include_desktop=True)
+        if rpm:
+            build_rpm(out_dir, target, version, stage, archive, include_desktop=True)
         return
 
     # Windows desktop bundle
@@ -539,7 +855,7 @@ def assemble_release(
     for p in sorted(staged_dir.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
-        if p.name.endswith(".tar.gz") or p.suffix in (".zip", ".dmg", ".pkg") or p.name.endswith("-setup.exe"):
+        if p.name.endswith((".tar.gz", ".zip", ".dmg", ".pkg", ".deb", ".rpm", "-setup.exe", "-setup")):
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", p.name):
                 raise SystemExit(f"Unsafe archive name: {p.name!r}")
             if p.stat().st_size <= 0:
@@ -551,6 +867,10 @@ def assemble_release(
     expected: list[tuple[str, str]] = []
     for t in CLI_TARGETS:
         expected.append((f"{TARGET_LABELS[t]} CLI", cli_archive_name(version, t)))
+        if t.startswith("linux-"):
+            expected.append((f"{TARGET_LABELS[t]} Setup Installer", linux_installer_name(version, t)))
+            expected.append((f"{TARGET_LABELS[t]} Debian Package", linux_deb_name(version, t)))
+            expected.append((f"{TARGET_LABELS[t]} RPM Package", linux_rpm_name(version, t)))
     for t in DESKTOP_TARGETS:
         expected.append((f"{TARGET_LABELS[t]} Desktop", desktop_archive_name(version, t)))
         if t.startswith("macos-"):
@@ -636,6 +956,10 @@ def main() -> int:
     parser.add_argument("--desktop", action="store_true", help="Package Desktop artifact")
     parser.add_argument("--archive", action="store_true", help="Create .tar.gz / .zip / .dmg / .pkg artifacts and SHA256SUMS.txt")
     parser.add_argument("--windows-installer", action="store_true", help="Build Windows XUPACK02 single-file setup.exe via xu setup pack")
+    parser.add_argument("--linux-installer", action="store_true", help="Build single-file Linux XUPACK02 setup installer via xu setup pack")
+    parser.add_argument("--deb", action="store_true", help="Build Linux Debian (.deb) package")
+    parser.add_argument("--rpm", action="store_true", help="Build Linux RPM (.rpm) package")
+    parser.add_argument("--linux-packages", action="store_true", help="Build Linux setup installer, .deb, and .rpm")
     parser.add_argument("--stub", type=Path, default=None, help="Optional xu-setup-stub binary path for --windows-installer")
     parser.add_argument("--assemble", action="store_true", help="Assemble all staged release archives")
     parser.add_argument("--staged-dir", type=Path, default=None, help="Input directory with staged archives")
@@ -672,10 +996,26 @@ def main() -> int:
     guest_bin = args.guest_bin.resolve() if args.guest_bin else None
     cli_bin = args.bin.resolve() if args.bin else None
 
+    linux_installer = args.linux_installer or args.linux_packages
+    deb = args.deb or args.linux_packages
+    rpm = args.rpm or args.linux_packages
+    if (linux_installer or deb or rpm) and not target.startswith("linux-"):
+        raise SystemExit("--linux-installer/--deb/--rpm/--linux-packages require a linux-* target")
+
     if args.cli:
         if cli_bin is None:
             cli_bin = resolve_default_cli(target)
-        package_cli(out_dir, target, version, cli_bin, guest_bin, args.archive)
+        package_cli(
+            out_dir,
+            target,
+            version,
+            cli_bin,
+            guest_bin,
+            args.archive,
+            linux_installer=linux_installer if not args.desktop else False,
+            deb=deb if not args.desktop else False,
+            rpm=rpm if not args.desktop else False,
+        )
     if args.desktop:
         dpath = args.desktop_path.resolve() if args.desktop_path else resolve_default_desktop(target)
         package_desktop(
@@ -688,6 +1028,9 @@ def main() -> int:
             args.archive,
             windows_installer=args.windows_installer,
             stub_path=args.stub.resolve() if args.stub else None,
+            linux_installer=linux_installer,
+            deb=deb,
+            rpm=rpm,
         )
     return 0
 

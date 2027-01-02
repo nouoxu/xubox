@@ -3,7 +3,7 @@
 #strconv
 #strings
 
-pub const XUBOX_VERSION = "0.3.8"
+pub const XUBOX_VERSION = "0.3.9"
 
 pub const XUBOX_DOCKER_API_VERSION = "1.45"
 

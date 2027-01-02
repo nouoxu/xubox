@@ -172,7 +172,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config xxd libgtk-4-dev
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config xxd libgtk-4-dev rpm
 
       - name: Setup Windows shell, xxd & MinGW toolchain
         if: runner.os == 'Windows'
@@ -236,7 +236,7 @@ jobs:
               EXTRA_ARGS+=(--desktop --desktop-path build/XuBox.exe --windows-installer)
             else
               "$XU" build . --target "${{ matrix.target }}" --desktop --no-webview -o build/xubox-desktop
-              EXTRA_ARGS+=(--desktop --desktop-path build/xubox-desktop)
+              EXTRA_ARGS+=(--desktop --desktop-path build/xubox-desktop --linux-installer --deb --rpm)
             fi
           fi
           python3 scripts/package.py \
@@ -270,6 +270,28 @@ jobs:
           test ! -d "$INST_POSIX"
           echo "PASS: verified $VERIFY_EXE_WIN silent install and uninstall"
 
+      - name: Verify Linux native installer, .deb & .rpm [Linux]
+        if: runner.os == 'Linux'
+        run: |
+          DEB="$(ls dist/staged/xubox_*_*.deb | head -n 1)"
+          RPM="$(ls dist/staged/xubox-*.rpm | head -n 1)"
+          SETUP="$(ls dist/staged/XuBox-*-${{ matrix.target }}-setup | head -n 1)"
+          dpkg-deb --info "$DEB"
+          dpkg-deb --contents "$DEB" | grep -F "/usr/lib/xubox/xubox" >/dev/null
+          dpkg-deb --contents "$DEB" | grep -F "/usr/lib/xubox/xubox-desktop" >/dev/null
+          rpm -qip "$RPM"
+          rpm -qlp "$RPM" | grep -F "/usr/lib/xubox/xubox" >/dev/null
+          rpm -qlp "$RPM" | grep -F "/usr/lib/xubox/xubox-desktop" >/dev/null
+          sudo dpkg -i "$DEB"
+          /usr/bin/xubox version
+          sudo dpkg -r xubox
+          INST="$RUNNER_TEMP/xubox-linux-inst"
+          rm -rf "$INST"
+          XU_SETUP_SKIP_ASSETS=1 "$SETUP" --yes --prefix "$INST" --no-modify-path --no-shortcuts
+          test -f "$INST/xubox" && test -f "$INST/xubox-desktop" && "$INST/xubox" version
+          "$SETUP" --uninstall --yes --prefix "$INST" --no-modify-path --no-shortcuts
+          test ! -d "$INST"
+
       - name: Upload staged native archive
         uses: actions/upload-artifact@v4
         with:
@@ -279,7 +301,10 @@ jobs:
             dist/staged/*.zip
             dist/staged/*.dmg
             dist/staged/*.pkg
+            dist/staged/*.deb
+            dist/staged/*.rpm
             dist/staged/*-setup.exe
+            dist/staged/*-setup
           if-no-files-found: error
 
   build-cross:
@@ -336,7 +361,7 @@ jobs:
       - name: Install cross-desktop tools & llvm-mingw
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends xxd imagemagick xz-utils
+          sudo apt-get install -y --no-install-recommends xxd imagemagick xz-utils rpm
 
       - name: Cache llvm-mingw
         uses: actions/cache@v4
@@ -365,8 +390,12 @@ jobs:
           "$XU" build . --target windows-arm64 -o build/xubox-windows-arm64.exe
           "$XU" build . --target windows-arm64 --desktop --no-webview -o build/XuBox-arm64.exe
 
-          python3 scripts/package.py --target linux-riscv64 --bin build/xubox-linux-riscv64 --out-dir dist/staged --cli --archive
-          python3 scripts/package.py --target linux-loongarch64 --bin build/xubox-linux-loongarch64 --out-dir dist/staged --cli --archive
+          python3 scripts/package.py --target linux-riscv64 --bin build/xubox-linux-riscv64 --out-dir dist/staged --cli --archive --linux-installer --deb --rpm
+          python3 scripts/package.py --target linux-loongarch64 --bin build/xubox-linux-loongarch64 --out-dir dist/staged --cli --archive --linux-installer --deb --rpm
+          dpkg-deb --info dist/staged/xubox_*_riscv64.deb
+          dpkg-deb --info dist/staged/xubox_*_loong64.deb
+          rpm -qip dist/staged/xubox-*-1.riscv64.rpm
+          rpm -qip dist/staged/xubox-*-1.loongarch64.rpm
           python3 scripts/package.py --target windows-arm64 --bin build/xubox-windows-arm64.exe --guest-bin build/xubox-linux-x64 --desktop-path build/XuBox-arm64.exe --out-dir dist/staged --desktop --windows-installer --stub "${{ runner.temp }}/xu-setup-stub-arm64.exe" --archive
 
       - name: Upload staged cross-target archives
@@ -376,7 +405,10 @@ jobs:
           path: |
             dist/staged/*.tar.gz
             dist/staged/*.zip
+            dist/staged/*.deb
+            dist/staged/*.rpm
             dist/staged/*-setup.exe
+            dist/staged/*-setup
           if-no-files-found: error
 
   assemble-release:
